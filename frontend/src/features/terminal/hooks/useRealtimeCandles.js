@@ -3,11 +3,14 @@ import { useEnums } from '@/shared/context/EnumsContext';
 import { useWebSocket } from '@/shared/hooks/useWebSocket';
 import terminalApi from '../services/tradingTerminalApi';
 import { getApiErrorMessage } from '@/shared/utils/apiErrors';
+import { mergeCandles } from '../charts/chartModel';
 
-export default function useRealtimeCandles(symbol, interval, onCandle, onTick) {
+export default function useRealtimeCandles(symbol, interval, onCandle, onTick, { includeSession, minimumBars }) {
   const { values } = useEnums();
   const key = JSON.stringify([symbol, interval]);
-  const limit = interval === values.ChartTimeframe.MN1 ? 60 : interval === values.ChartTimeframe.W1 ? 104 : 200;
+  const minutes = Number.parseInt(interval, 10) * (interval.endsWith('H') ? 60 : 1);
+  const pageSize = interval === values.ChartTimeframe.MN1 ? 60 : interval === values.ChartTimeframe.W1 ? 104 : 200;
+  const limit = Math.max(pageSize, minimumBars, includeSession ? Math.min(1000, Math.ceil(960 / minutes)) : 0);
   const [history, setHistory] = useState({ key: '', rows: [] });
   const [status, setStatus] = useState('idle'), [error, setError] = useState('');
   const [session, setSession] = useState(null), [revision, setRevision] = useState(0);
@@ -20,22 +23,18 @@ export default function useRealtimeCandles(symbol, interval, onCandle, onTick) {
     let data;
     for (let page = 0; page < 2; page++) {
       if (controller.signal.aborted) return null;
-      const { data: pageData } = await terminalApi.getCandles({ symbol, interval, limit, before,
+      const { data: pageData } = await terminalApi.getCandles({ symbol, interval, limit: before ? pageSize : limit, before,
         fetchMissing: page > 0, signal: controller.signal });
       if (controller.signal.aborted) return null;
       data = pageData;
       setError(pageData.history_error);
-      setHistory((current) => {
-        const rows = new Map((current.key === key ? current.rows : []).map((row) => [row.time, row]));
-        pageData.candles.forEach((row) => { if (!rows.has(row.time) || row.revision >= rows.get(row.time).revision) rows.set(row.time, row); });
-        return { key, rows: [...rows.values()].sort((a, b) => a.time - b.time) };
-      });
+      setHistory((current) => ({ key, rows: mergeCandles(current.key === key ? current.rows : [], pageData.candles) }));
       if (!before) { setSession(data.session); setStatus(data.candles.length ? 'ready' : 'loading'); }
       if (!data.backfill_requested || data.history_error) break;
       setFetchingHistory(true);
     }
     return data;
-  }, [symbol, interval, key, limit]);
+  }, [symbol, interval, key, pageSize, limit]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -86,15 +85,21 @@ export default function useRealtimeCandles(symbol, interval, onCandle, onTick) {
 
   useEffect(() => {
     if (!symbol || !isConnected) return undefined;
-    let frame = null, candle, mounted = true;
+    let frame = null, mounted = true, sawTick = false;
+    const candles = new Map();
     const offChart = subscribeChart(symbol, interval, (next) => {
-      candle = next;
-      if (frame === null) frame = requestAnimationFrame(() => { onCandle?.(candle); frame = null; });
+      const prior = candles.get(next.time);
+      if (!prior || next.revision >= prior.revision) candles.set(next.time, next);
+      if (frame === null) frame = requestAnimationFrame(() => {
+        frame = null;
+        for (const candle of [...candles.values()].sort((a, b) => a.time - b.time)) onCandle?.(candle, key);
+        candles.clear();
+      });
     });
-    const offTick = subscribe(symbol, onTick);
-    getLatestPrice(symbol).then((tick) => { if (mounted && tick) onTick?.(tick); });
+    const offTick = subscribe(symbol, (tick) => { sawTick = true; onTick?.(tick, key); });
+    getLatestPrice(symbol).then((tick) => { if (mounted && tick && !sawTick) onTick?.(tick, key); }).catch(() => {});
     return () => { mounted = false; offChart(); offTick(); if (frame !== null) cancelAnimationFrame(frame); };
-  }, [symbol, interval, isConnected, subscribeChart, subscribe, getLatestPrice, onCandle, onTick]);
+  }, [symbol, interval, key, isConnected, subscribeChart, subscribe, getLatestPrice, onCandle, onTick]);
 
   return { historicalData: history.key === key ? history.rows : [], status, error, session,
     hasMoreHistory, fetchingHistory, isLoadingOlder, loadOlder, reload };

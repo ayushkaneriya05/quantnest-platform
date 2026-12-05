@@ -64,6 +64,10 @@ class ChartDataService:
                         or live["time"] == rows[-1]["time"] and live["revision"] >= rows[-1]["revision"]):
                     rows = [row for row in rows if row["time"] < live["time"]] + [live]
                     rows = rows[-limit:]
+        if minutes:
+            for row in rows:
+                stamp = datetime.fromtimestamp(row["time"], timezone.utc)
+                row["session_open"] = int(calendar.session_bounds(stamp)[0].timestamp())
         transitions = [boundary.timestamp() for offset in range(15)
                        for left, right in calendar.trading_periods(now.astimezone(calendar.zone).date() + timedelta(days=offset))
                        for boundary in (left, right) if boundary > now]
@@ -157,10 +161,12 @@ class LiveChartPublisher:
             self.prefixes[symbol] = marker, self._prepare_prefixes(
                 instrument, calendar, starts, instant, read_observations(symbol, 0))
         redis = runtime_redis()
+        session_open = int(calendar.session_bounds(instant)[0].timestamp())
         for interval, start in starts.items():
             prefix = self.prefixes[symbol][1][interval]
             candle = {
                 "time": int(start.timestamp()), "open": float(prefix["open"]) if prefix else float(raw[0]),
+                "session_open": session_open,
                 "high": max(float(prefix["high"]), float(raw[1])) if prefix else float(raw[1]),
                 "low": min(float(prefix["low"]), float(raw[2])) if prefix else float(raw[2]),
                 "close": float(raw[3]), "volume": int(prefix["volume"] if prefix else 0) + int(raw[4]),
@@ -169,5 +175,5 @@ class LiveChartPublisher:
             }
             MarketDataStreamer.publish(MarketDataStreamer.chart_group(symbol, interval), {
                 "type": "chart.candle", "symbol": symbol, "interval": interval,
-                "candle": {key: candle[key] for key in ("time", *OHLCV, "revision")}})
+                "candle": {key: candle[key] for key in ("time", *OHLCV, "revision", "session_open")}})
             redis.set(f"quantnest:chart-live:{symbol}:{interval}", json.dumps(candle), ex=90)

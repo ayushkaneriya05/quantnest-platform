@@ -35,10 +35,21 @@ subject to those tools' stock restrictions.
 
 ## Read charts and resize the workspace
 
-Choose a chart timeframe and Candlesticks or Line. Available stored candles load
-first; missing requested history is fetched when the source permits it. Scroll
-left for older data and use chart reload after resolving a reported history error.
-Provider access and historical depth affect what can be retrieved.
+Choose a timeframe and select Candlesticks, OHLC bars, Line or Area. Stored
+candles load first, then QuantNest requests missing data when the provider allows
+it. Pan toward earlier times or use **Load older bars**. Use the wheel or
+pinch to zoom, or drag the time axis to adjust candle spacing. Double-click
+the time axis to reset spacing and return to the latest bar. Hover over a bar
+to read its timestamp in IST.
+
+Choose a drawing tool from the left rail, then click the chart to place its
+anchors. Select drawings with the crosshair to move, edit or delete them. Your
+browser saves drawings for each instrument. Open **Indicators** to add averages,
+Bollinger Bands, Session VWAP, volume, RSI or MACD. Add the same moving average
+more than once to compare periods, such as EMA 50 and EMA 200. Each overlay has
+its own row at the top left with settings, hide and remove controls. RSI, MACD
+and volume display their values inside their own panes. The crosshair shows
+values at the selected candle. VWAP requires intraday history from the session open.
 
 Received market prices update the current chart candle and displayed price.
 Completed-candle Close used by Studio is a different input from that forming

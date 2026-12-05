@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import cast
 
 from django.conf import settings
-from django.db import transaction
+from django.db import OperationalError, transaction
 from django.db.models import Q
 from django.utils import timezone as django_timezone
 from redis.exceptions import LockError, RedisError
@@ -227,11 +227,16 @@ def ensure_history(request: HistoryRequest, *, refresh: bool = False, max_reques
                 gaps = [(chunk.start, chunk.end)] if refresh else missing_history(chunk)
                 if gaps:
                     chunk = replace(chunk, start=gaps[0][0], end=gaps[-1][1])
+                    result.requests += 1
                     candles = adapter.history(chunk)
                     prepared, rejected = _prepare_rows(chunk, candles)
-                    result.changed += _save_history(chunk, prepared, rejected)
+                    try:
+                        result.changed += _save_history(chunk, prepared, rejected)
+                    except OperationalError as exc:
+                        if not str(exc).startswith("tuple decompression limit exceeded by operation"):
+                            raise
+                        raise ProviderError("History could not be saved within the database write limit.") from exc
                     result.fetched += len(prepared)
-                    result.requests += 1
             if refresh:
                 pending.pop()
                 if left < chunk_start:

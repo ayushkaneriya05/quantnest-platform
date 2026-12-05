@@ -53,11 +53,6 @@ To begin:
 5. Enter a small valid size and order type; review funds and confirm the ticket.
 6. Follow its actual order state. An accepted API request is not already a fill.
 
-The current simplified workspace intentionally omits price alerts, studies/
-indicators, entry/sell price lines, order-validity controls, stop-based risk amount
-calculators and the old Journal/Reports shortcut buttons. Those are not hidden
-requirements to place a manual simulated order.
-
 ## Account and configuration
 
 The account model initializes a new simulated account with **1,000,000** monetary
@@ -112,6 +107,41 @@ mark should not require clicking it to open a chart. Subscription sets are share
 and stable across row refreshes; opening the chart adds candle demand separately.
 
 ## Chart history and live candles
+
+### Use the chart workspace
+
+The Terminal renders its price chart in a QuantNest canvas. Use the quick
+timeframes or open the timeframe menu for the full list. Switch between candles,
+OHLC bars, line and area from the chart-style menu. Drag the chart to pan, use
+the wheel or pinch to zoom. Drag the time axis to change bar spacing or the
+price axis to change its scale. Double-click either axis to reset that axis.
+The time axis marks session boundaries. Move the crosshair over a candle to see
+its date and time in IST. The footer can load older
+bars, jump back to the latest bar, or reset the view. The header expands the
+chart within the workspace.
+
+Use the left tool strip for a trend line, ray, horizontal level, vertical
+marker, rectangle, Fibonacci retracement or price-and-bar measurement. Select
+a drawing with the crosshair tool and drag it or its handles. The magnet snaps
+anchors to candle prices. Use Delete to remove the selected drawing, and Ctrl+Z
+or Cmd+Z to undo. Drawings are saved in this browser for the signed-in user and
+exact instrument ticker. They use timestamps and prices across timeframes.
+
+Open **Indicators** to add SMA, EMA, Bollinger Bands, Session VWAP, volume, RSI
+or MACD. Add EMA twice to compare two lookbacks, such as 50 and 200. Each overlay
+has its own row at the top left, with settings, visibility and removal controls.
+The settings include lookback and price source for moving averages, Bollinger Bands
+and RSI. Volume, RSI and MACD show their values and controls in their own panes.
+Move the crosshair to read indicator values for the selected candle. Session
+VWAP uses intraday bars and starts at
+the exchange session open. When the opening bar is unavailable, the chart leaves
+the corresponding VWAP blank. Calculations use the loaded candle history, so
+loading older bars can change warm-up values. Use the download button to save a
+PNG of the chart.
+
+Ctrl-click or Cmd-click the price pane with the crosshair active to copy a
+tick-rounded price into the simulated order ticket. Confirm the order in the
+ticket when ready.
 
 ### Search to historical chart
 

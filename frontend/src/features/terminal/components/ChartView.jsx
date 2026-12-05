@@ -1,182 +1,244 @@
-import RefreshButton from "@/shared/components/RefreshButton";
-import { GlobalLoader } from '@/shared/components/ui/global-loader';
-import PropTypes from 'prop-types';
-import { useEnums } from '@/shared/context/EnumsContext';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { CandlestickSeries, LineSeries, ColorType, TickMarkType, createChart } from 'lightweight-charts';
-
+import PropTypes from 'prop-types';
+import { useSelector } from 'react-redux';
+import {
+  ArrowDownToLine, CandlestickChart, ChevronDown, ChevronsLeft, ChevronsRight, Crosshair, Expand, Globe2,
+  Layers, ListFilter, Magnet, Minimize, Minus, MoveUpRight, MoveVertical, Ruler, Scan, Square, TrendingUp, Trash2, Undo2,
+} from 'lucide-react';
+import RefreshButton from '@/shared/components/RefreshButton';
+import { GlobalLoader } from '@/shared/components/ui/global-loader';
 import { Button } from '@/shared/components/ui/button';
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/shared/components/ui/select';
+import { Popover, PopoverContent, PopoverTrigger } from '@/shared/components/ui/popover';
+import { TooltipHint } from '@/shared/components/ui/tooltip';
+import { useEnums } from '@/shared/context/EnumsContext';
 import { useTheme } from '@/shared/context/theme';
 import { getChartPalette } from '@/shared/lib/chartTheme';
-import { formatDate, formatDateKey, formatDateTime, formatNumber, formatTime } from '@/shared/utils/formatters';
+import { formatNumber } from '@/shared/utils/formatters';
 import useRealtimeCandles from '../hooks/useRealtimeCandles';
+import { DRAWING_TOOLS } from '../charts/drawings';
+import { INDICATOR_BY_TYPE, indicatorHistoryDepth, isIntraday, normalizeIndicators } from '../charts/chartModel';
+import TradingChart from '../charts/TradingChart';
+import { IndicatorLegend, IndicatorLibrary } from './ChartIndicators';
+import '../charts/chart.css';
 
-const intraday = (interval) => interval.endsWith('m') || interval.endsWith('H');
-const chartTime = (stamp, interval) => intraday(interval) ? stamp : formatDateKey(new Date(stamp * 1000));
+const tools = { cursor: Crosshair, trend: TrendingUp, ray: MoveUpRight, level: Minus,
+  time: MoveVertical, box: Square, fib: ListFilter, measure: Ruler };
+const chartTypes = { candles: 'Candlesticks', bars: 'OHLC bars', line: 'Line', area: 'Area' };
+const INDICATOR_KEY = 'terminal.chartIndicators';
 
-// Lightweight Charts supplies an epoch, date string, or BusinessDay object.
-function chartDate(value) {
-  if (typeof value === 'number') return new Date(value * 1000);
-  if (typeof value === 'string') return new Date(value + 'T00:00:00Z');
-  return new Date(Date.UTC(value.year, value.month - 1, value.day));
+function readSetting(key, fallback) {
+  try { return JSON.parse(localStorage.getItem(key)) ?? fallback; }
+  catch { return fallback; }
 }
-function axisLabel(value, type) {
-  const date = chartDate(value);
-  if (type === TickMarkType.Year) return formatDate(date, { year: 'numeric' });
-  if (type === TickMarkType.Month) return formatDate(date, { month: 'short', year: '2-digit' });
-  if (type === TickMarkType.DayOfMonth) return formatDate(date, { day: 'numeric', month: 'short' });
-  return formatTime(date, type === TickMarkType.TimeWithSeconds ? { second: '2-digit' } : {});
+
+function saveSetting(key, value) {
+  try { localStorage.setItem(key, JSON.stringify(value)); }
+  catch { /* The workspace remains usable with browser storage disabled. */ }
 }
+
+function loadDrawings(key) {
+  const stored = readSetting(key, []);
+  return Array.isArray(stored) ? stored.filter((item) => item && Array.isArray(item.points) && DRAWING_TOOLS[item.type]?.points === item.points.length &&
+    item.points.every((point) => Number.isFinite(point?.time) && Number.isFinite(point?.price))) : [];
+}
+
+function IconButton({ icon: Icon, label, onClick, active, disabled }) {
+  return <TooltipHint content={label}><Button type="button" variant="ghost" size="icon" className="terminal-chart-icon"
+    aria-label={label} aria-pressed={active} disabled={disabled} onClick={onClick}><Icon size={15} /></Button></TooltipHint>;
+}
+IconButton.propTypes = { icon: PropTypes.elementType.isRequired, label: PropTypes.string.isRequired, onClick: PropTypes.func,
+  active: PropTypes.bool, disabled: PropTypes.bool };
+
+function ChartMenu({ label, icon: Icon, text, children }) {
+  const [open, setOpen] = useState(false);
+  return <Popover open={open} onOpenChange={setOpen}><PopoverTrigger asChild><Button type="button" aria-label={label} size="sm" variant="ghost" className="terminal-chart-menu">
+    {Icon && <Icon size={14} />}{text}<ChevronDown size={11} className="opacity-60" />
+  </Button></PopoverTrigger><PopoverContent align="start" className="w-auto min-w-32 p-1.5"
+    onClick={(event) => { if (event.target.closest('[data-chart-choice]')) setOpen(false); }}>{children}</PopoverContent></Popover>;
+}
+ChartMenu.propTypes = { label: PropTypes.string.isRequired, icon: PropTypes.elementType, text: PropTypes.node, children: PropTypes.node.isRequired };
 
 export default function ChartView({ symbol, instrument, onBuyClick, onSellClick, onSessionChange, onPriceSelect, className = '' }) {
-  const { enums, values } = useEnums();
-  const [interval, setInterval] = useState(() => localStorage.getItem('terminal.interval') || values.ChartTimeframe.M1);
-  const [kind, setKind] = useState(() => localStorage.getItem('terminal.chartType') || 'candles');
-  const [hover, setHover] = useState(null);
-  const container = useRef(null), chart = useRef(null), series = useRef({}), rows = useRef([]);
-  const settings = useRef({ interval }); settings.current = { interval };
-  const priceNode = useRef(null), older = useRef(null), navigating = useRef(false), fit = useRef(true);
-  const { resolvedTheme } = useTheme();
-  const onTick = useCallback((tick) => {
-    if (priceNode.current && tick.price) priceNode.current.textContent = formatNumber(tick.price);
+  const { enums, values } = useEnums(), { resolvedTheme } = useTheme();
+  const userId = useSelector((state) => state.auth.user?.id);
+  const [interval, setInterval] = useState(() => {
+    const saved = localStorage.getItem('terminal.interval');
+    return enums.ChartTimeframe.some(({ value }) => value === saved) ? saved : values.ChartTimeframe.M1;
+  });
+  const [kind, setKind] = useState(() => {
+    const saved = localStorage.getItem('terminal.chartType');
+    return Object.hasOwn(chartTypes, saved) ? saved : 'candles';
+  });
+  const [indicators, setIndicators] = useState(() => normalizeIndicators(readSetting(INDICATOR_KEY, { volume: true })));
+  const [showLegend, setShowLegend] = useState(true);
+  const [tool, setTool] = useState('cursor'), [snap, setSnap] = useState(false);
+  const [log, setLog] = useState(false), [expanded, setExpanded] = useState(false), [follow, setFollow] = useState(true);
+  const [readout, setReadout] = useState(null);
+  const canvas = useRef(null), priceNode = useRef(null), chart = useRef(null), latest = useRef({});
+  const dataKey = JSON.stringify([symbol, interval]);
+  const drawingKey = `terminal.drawings:${userId ?? 'local'}:${symbol ?? ''}`;
+  const tickDecimals = String(instrument?.tick_size ?? '').split('.')[1]?.replace(/0+$/, '').length ?? 0;
+  const precision = Math.max(2, Math.min(8, tickDecimals));
+  const intraday = isIntraday(interval);
+  const showVwap = intraday && indicators.some(({ type, visible }) => type === 'vwap' && visible);
+  const overlays = indicators.filter(({ type }) => !INDICATOR_BY_TYPE[type].pane && (intraday || !INDICATOR_BY_TYPE[type].intraday));
+  const updatePrice = useCallback(() => {
+    const price = chart.current?.latestPrice();
+    if (priceNode.current && Number.isFinite(price)) priceNode.current.textContent = formatNumber(price);
   }, []);
-  const onCandle = useCallback((candle) => {
-    if (!chart.current) return;
-    const last = rows.current.at(-1);
-    if (last && (candle.time < last.time || candle.time === last.time && candle.revision < last.revision)) return;
-    if (last?.time === candle.time) rows.current[rows.current.length - 1] = candle; else rows.current.push(candle);
-    const time = chartTime(candle.time, settings.current.interval);
-    series.current.candles.update({ ...candle, time });
-    series.current.line.update({ time, value: candle.close });
-  }, []);
-  const data = useRealtimeCandles(symbol, interval, onCandle, onTick);
-  older.current = data.hasMoreHistory && !data.isLoadingOlder ? data.loadOlder : null;
-  useEffect(() => { onSessionChange?.(data.session); }, [onSessionChange, data.session]);
+  const onCandle = useCallback((candle, key) => {
+    if (latest.current.dataKey !== key) return;
+    chart.current?.updateCandle(candle);
+    updatePrice();
+  }, [updatePrice]);
+  const onTick = useCallback((tick, key) => {
+    if (latest.current.dataKey !== key || !(tick.price > 0)) return;
+    chart.current?.updateQuote(tick);
+    updatePrice();
+  }, [updatePrice]);
+  const data = useRealtimeCandles(symbol, interval, onCandle, onTick, {
+    includeSession: showVwap, minimumBars: indicatorHistoryDepth(indicators),
+  });
+  latest.current = { dataKey, drawingKey, name: symbol, instrument, onPriceSelect,
+    older: data.hasMoreHistory && !data.fetchingHistory && !data.isLoadingOlder ? data.loadOlder : null };
 
   useLayoutEffect(() => {
-    const palette = getChartPalette();
-    const instance = createChart(container.current, {
-      width: container.current.clientWidth, height: container.current.clientHeight,
-      layout: { background: { type: ColorType.Solid, color: palette.background }, textColor: palette.text, fontSize: 11 },
-      grid: { vertLines: { color: palette.grid }, horzLines: { color: palette.grid } },
-      timeScale: { timeVisible: true, secondsVisible: false, rightOffset: 4, tickMarkFormatter: axisLabel },
-      localization: { locale: 'en-IN', priceFormatter: formatNumber, timeFormatter: (value) => formatDateTime(chartDate(value)) },
-      rightPriceScale: { borderColor: palette.border, scaleMargins: { top: 0.08, bottom: 0.08 } },
+    const instance = new TradingChart(canvas.current, {
+      onReadout: setReadout, onFollow: setFollow, onTool: setTool, name: () => latest.current.name,
+      onDrawings: (drawings) => saveSetting(latest.current.drawingKey, drawings),
+      loadOlder: () => {
+        if (!latest.current.older) return false;
+        latest.current.older(); return true;
+      },
+      onPrice: (price) => {
+        const { instrument, onPriceSelect } = latest.current, step = Number(instrument?.tick_size);
+        if (instrument?.orderable && price > 0 && step > 0 && onPriceSelect) {
+          setExpanded(false);
+          onPriceSelect({ price: Number((Math.round(price / step) * step).toFixed(8)) });
+        }
+      },
     });
     chart.current = instance;
-    series.current.candles = instance.addSeries(CandlestickSeries, {
-      upColor: palette.up, downColor: palette.down, wickUpColor: palette.up, wickDownColor: palette.down, borderVisible: false,
-    });
-    series.current.line = instance.addSeries(LineSeries, { color: palette.line, visible: false, lineWidth: 2 });
-    instance.subscribeCrosshairMove((event) => {
-      const point = event.seriesData.get(series.current.candles);
-      setHover(point || null);
-    });
-    instance.timeScale().subscribeVisibleLogicalRangeChange((range) => {
-      if (range && range.from < 20 && navigating.current) older.current?.();
-    });
-    const node = container.current;
-    const navigate = () => { navigating.current = true; };
-    node.addEventListener('wheel', navigate, { passive: true });
-    node.addEventListener('pointerdown', navigate);
-    const observer = new ResizeObserver(([entry]) => {
-      // Expanding the bottom panel hides this chart. Keep its visible range intact.
-      const { width, height } = entry.contentRect;
-      if (width > 0 && height > 0) instance.resize(width, height);
-    });
-    observer.observe(node);
-    return () => {
-      observer.disconnect(); node.removeEventListener('wheel', navigate); node.removeEventListener('pointerdown', navigate);
-      instance.remove(); chart.current = null;
-    };
+    return () => { instance.destroy(); chart.current = null; };
   }, []);
 
   useLayoutEffect(() => {
-    rows.current = []; fit.current = true; navigating.current = false; setHover(null);
-    Object.values(series.current).forEach((item) => item.setData([]));
+    chart.current.reset(loadDrawings(drawingKey), interval);
+    setTool('cursor');
     if (priceNode.current) priceNode.current.textContent = '—';
-    chart.current?.applyOptions({ timeScale: { timeVisible: intraday(interval) } });
-    localStorage.setItem('terminal.interval', interval);
-  }, [interval, symbol]);
+  }, [drawingKey, interval]);
 
   useEffect(() => {
-    if (!chart.current || !data.historicalData.length) return;
-    const merged = new Map(rows.current.map((row) => [row.time, row]));
-    data.historicalData.forEach((row) => {
-      if (!merged.has(row.time) || row.revision >= merged.get(row.time).revision) merged.set(row.time, row);
-    });
-    const range = chart.current.timeScale().getVisibleLogicalRange(), previousFirst = rows.current[0]?.time;
-    const previousCount = rows.current.length;
-    rows.current = [...merged.values()].sort((a, b) => a.time - b.time);
-    const candles = rows.current.map((row) => ({ ...row, time: chartTime(row.time, interval) }));
-    series.current.candles.setData(candles);
-    series.current.line.setData(candles.map((row) => ({ time: row.time, value: row.close })));
-    if (fit.current) { chart.current.timeScale().fitContent(); fit.current = false; }
-    else if (range && previousFirst && rows.current[0]?.time < previousFirst) {
-      const added = rows.current.length - previousCount;
-      chart.current.timeScale().setVisibleLogicalRange({ from: range.from + added, to: range.to + added });
-    }
-    if (priceNode.current && priceNode.current.textContent === '—') priceNode.current.textContent = formatNumber(rows.current.at(-1).close);
-  }, [data.historicalData, interval]);
+    const palette = getChartPalette(), dark = resolvedTheme === 'dark';
+    Object.assign(palette, { accent: dark ? '#eac563' : '#9a670e', crosshair: '#334155', axisStrong: dark ? '#e2e8f0' : '#1e293b' });
+    const active = indicators.filter(({ type }) => intraday || !INDICATOR_BY_TYPE[type].intraday);
+    chart.current.configure({ palette, kind, log, indicators: active, tool, snap, precision });
+  }, [resolvedTheme, kind, log, indicators, intraday, tool, snap, precision]);
 
   useEffect(() => {
-    series.current.candles.applyOptions({ visible: kind === 'candles' });
-    series.current.line.applyOptions({ visible: kind === 'line' });
-    localStorage.setItem('terminal.chartType', kind);
-  }, [kind]);
+    chart.current.setHistory(data.historicalData);
+    updatePrice();
+  }, [data.historicalData, drawingKey, updatePrice]);
+  useEffect(() => { onSessionChange?.(data.session); }, [onSessionChange, data.session]);
+  useEffect(() => { localStorage.setItem('terminal.interval', interval); }, [interval]);
+  useEffect(() => { localStorage.setItem('terminal.chartType', kind); }, [kind]);
+  useEffect(() => { saveSetting(INDICATOR_KEY, indicators); }, [indicators]);
   useEffect(() => {
-    const palette = getChartPalette();
-    chart.current?.applyOptions({
-      layout: { background: { type: ColorType.Solid, color: palette.background }, textColor: palette.text },
-      grid: { vertLines: { color: palette.grid }, horzLines: { color: palette.grid } },
-    });
-  }, [resolvedTheme]);
-  useEffect(() => {
-    if (!instrument) return undefined;
-    const precision = String(instrument.tick_size).replace(/0+$/, '').split('.')[1]?.length || 0;
-    Object.values(series.current).forEach((item) => item.applyOptions({ priceFormat: { type: 'price', precision, minMove: Number(instrument.tick_size) } }));
-    const select = (event) => {
-      if (!event.point || !event.sourceEvent?.ctrlKey || !instrument.orderable) return;
-      const value = series.current.candles.coordinateToPrice(event.point.y), step = Number(instrument.tick_size);
-      if (value > 0) onPriceSelect?.({ price: Number((Math.round(value / step) * step).toFixed(8)) });
-    };
-    chart.current.subscribeClick(select);
-    return () => chart.current?.unsubscribeClick(select);
-  }, [instrument, onPriceSelect]);
+    if (!expanded) return undefined;
+    const escape = (event) => { if (event.key === 'Escape' && tool === 'cursor' && !event.defaultPrevented) setExpanded(false); };
+    window.addEventListener('keydown', escape);
+    return () => window.removeEventListener('keydown', escape);
+  }, [expanded, tool]);
 
-  return <section className={'flex min-h-0 flex-col overflow-hidden rounded-xl border bg-card ' + className}>
-    <header className="shrink-0 border-b px-3 py-2">
-      <div className="flex items-center gap-3">
-        <div className="min-w-0 flex-1"><h2 className="line-clamp-2 break-words text-sm font-semibold leading-5" title={instrument?.name}>{instrument?.name || 'Select an instrument'}</h2>
-          <p className="mt-0.5 truncate text-xs text-muted-foreground">{instrument ? instrument.exchange + ' · ' + enums.InstrumentType.find((choice) => choice.value === instrument.instrument_type)?.label : 'Add an instrument to your watchlist'}</p></div>
-        <div className="shrink-0 text-right"><strong ref={priceNode} className="text-lg leading-6 tabular-nums">—</strong>
-          <p className="text-[11px] text-muted-foreground">{data.session?.is_open ? 'Session open' : 'Session closed'}</p></div>
-        <div className="flex shrink-0 flex-col gap-1 sm:flex-row xl:hidden"><Button variant="success" className="px-2 text-xs" size="sm" onClick={onBuyClick}>Buy</Button><Button className="px-2 text-xs" size="sm" variant="outline" onClick={onSellClick}>Sell</Button></div>
-      </div>
-      <div className="mt-2 flex flex-wrap items-center gap-2">
-        <Select value={interval} onValueChange={setInterval}><SelectTrigger aria-label="Chart timeframe" className="w-24"><SelectValue /></SelectTrigger>
-          <SelectContent>{enums.ChartTimeframe.map(({ value, label }) => <SelectItem key={value} value={value} title={label}>{value}</SelectItem>)}</SelectContent></Select>
-        <Select value={kind} onValueChange={setKind}><SelectTrigger aria-label="Chart type" className="w-36"><SelectValue /></SelectTrigger>
-          <SelectContent><SelectItem value="candles">Candlesticks</SelectItem><SelectItem value="line">Line</SelectItem></SelectContent></Select>
-        <div className="ml-auto hidden flex-wrap items-center gap-x-2 gap-y-1 text-[11px] tabular-nums text-muted-foreground sm:flex">
-          {hover && ['open','high','low','close'].map((key) => <span key={key} className="inline-flex items-center gap-1 whitespace-nowrap">
-            <strong className="font-bold text-primary">{key[0].toUpperCase()}</strong>
-            <span>{formatNumber(hover[key])}</span>
-          </span>)}
-        </div>
-      </div>
+  const loading = data.status === 'loading' && !data.historicalData.length;
+  const busy = loading || data.fetchingHistory || data.isLoadingOlder;
+  const quick = ['M1', 'M5', 'M15', 'H1', 'D1'].map((key) => values.ChartTimeframe[key]).filter(Boolean);
+  return <section aria-label="Price chart" className={`terminal-chart ${className} ${expanded ? 'terminal-chart-expanded' : ''}`}>
+    <header className="terminal-chart-header">
+      <h2 title={instrument?.name}>{instrument?.name || 'Select an instrument'}</h2>
+      <span className="terminal-chart-exchange">{instrument?.exchange}</span>
+      <strong ref={priceNode} className="ml-auto shrink-0 font-mono text-sm tabular-nums">—</strong>
+      {data.session && <span className="terminal-chart-session" title={data.session.is_open ? 'Session open' : 'Session closed'}>
+        <span aria-hidden="true" className={`size-1.5 rounded-full ${data.session.is_open ? 'bg-success' : 'bg-muted-foreground'}`} />
+        {data.session.is_open ? 'Open' : 'Closed'}</span>}
+      {instrument?.orderable && <div className={`flex shrink-0 gap-1 ${expanded ? '' : 'xl:hidden'}`}>
+        <Button type="button" size="sm" variant="success" className="h-6 px-1.5 text-xs" onClick={() => { setExpanded(false); onBuyClick?.(); }}>Buy</Button>
+        <Button type="button" size="sm" variant="outline" className="h-6 px-1.5 text-xs" onClick={() => { setExpanded(false); onSellClick?.(); }}>Sell</Button>
+      </div>}
+      <IconButton icon={expanded ? Minimize : Expand} label={expanded ? 'Restore chart size' : 'Expand chart'} active={expanded} onClick={() => setExpanded((value) => !value)} />
     </header>
-    <div className="relative flex min-h-[96px] flex-1 flex-col">
-      <div ref={container} className="absolute inset-0" />
-      {data.status === 'loading' && !data.historicalData.length && <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-card/80"><GlobalLoader text="Loading chart…" fullHeight={false} /></div>}
-      {data.status === 'empty' && <div className="pointer-events-none absolute inset-0 z-10 grid place-items-center text-sm text-muted-foreground">No candles returned for this range.</div>}
+    <div className="terminal-chart-toolbar" aria-label="Chart settings">
+      <div className="terminal-chart-intervals">
+        {quick.map((value) => <Button key={value} type="button" variant="ghost" size="sm" className="terminal-chart-button"
+          aria-pressed={interval === value} onClick={() => setInterval(value)}>{value}</Button>)}
+      </div>
+      <ChartMenu label="Chart timeframe" text={<span className={quick.includes(interval) ? 'terminal-chart-current-quick' : undefined}>{interval}</span>}>
+        <div className="grid w-48 grid-cols-3 gap-0.5">
+          {enums.ChartTimeframe.map(({ value, label }) => <Button key={value} type="button" title={label} data-chart-choice
+            aria-pressed={interval === value} variant={interval === value ? 'selected' : 'ghost'} size="sm" className="h-7 text-xs"
+            onClick={() => setInterval(value)}>{value}</Button>)}
+        </div>
+      </ChartMenu>
+      <ChartMenu label="Chart type" icon={CandlestickChart}>
+        <div className="grid gap-0.5">{Object.entries(chartTypes).map(([type, label]) => <Button key={type} type="button" data-chart-choice
+          aria-pressed={kind === type} variant={kind === type ? 'selected' : 'ghost'} size="sm" className="h-7 justify-start text-xs"
+          onClick={() => setKind(type)}>{label}</Button>)}</div>
+      </ChartMenu>
+      <ChartMenu label="Chart indicators" text="Indicators" icon={TrendingUp}>
+        <IndicatorLibrary indicators={indicators} onChange={setIndicators} intraday={intraday} />
+      </ChartMenu>
+      <div className="terminal-chart-toolbar-end">
+        <Button type="button" variant="ghost" size="sm" className="terminal-chart-button" aria-label="Logarithmic price scale"
+          title="Logarithmic price scale" aria-pressed={log} onClick={() => setLog((value) => !value)}>Log</Button>
+        <IconButton icon={ArrowDownToLine} label="Download chart image" disabled={!readout} onClick={() => chart.current.saveImage()} />
+      </div>
     </div>
-    <footer className="flex min-h-7 shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-t px-3 py-1 text-[11px] text-muted-foreground">
-      {data.fetchingHistory || data.isLoadingOlder ? <GlobalLoader inline text="Fetching provider history…" className="text-[11px]" /> : <><span className="hidden sm:inline">Scroll left for older history · IST</span><span className="sm:hidden">History · IST</span></>}
-      {symbol && <Button variant="ghost" size="sm" className="px-2" disabled={data.status === 'loading' || data.fetchingHistory || data.isLoadingOlder} onClick={data.loadOlder}>Older history</Button>}
-      {data.error && <span role="alert" className="min-w-0 flex-1 text-destructive">{data.error}</span>}
-      <RefreshButton onClick={data.reload} label="Reload chart" disabled={!symbol || data.isLoadingOlder} loading={data.status === 'loading' || data.fetchingHistory} className="ml-auto" />
+    <div className="terminal-chart-body">
+      <div className="terminal-chart-tools" aria-label="Drawing tools">
+        {Object.entries(tools).map(([id, icon]) => <IconButton key={id} icon={icon} disabled={!symbol}
+          label={DRAWING_TOOLS[id]?.label || 'Crosshair and pan'} active={tool === id} onClick={() => setTool(id)} />)}
+        <div className="terminal-chart-tool-divider" />
+        <IconButton icon={Magnet} label="Snap drawings to candles" active={snap} disabled={!symbol} onClick={() => setSnap((value) => !value)} />
+        <IconButton icon={Undo2} label="Undo drawing change" disabled={!symbol} onClick={() => chart.current.undo()} />
+        <ChartMenu label="Remove drawings" icon={Trash2}>
+          <Button type="button" data-chart-choice variant="ghost" size="sm" onClick={() => chart.current.deleteSelected()}>Delete selected</Button>
+          <Button type="button" data-chart-choice variant="ghost" size="sm" onClick={() => chart.current.clearDrawings()}>Clear drawings</Button>
+        </ChartMenu>
+      </div>
+      <div className="terminal-chart-plot">
+        <canvas ref={canvas} tabIndex={0} aria-label={`${instrument?.name || 'Instrument'} ${interval} price chart. Use arrows to pan, plus and minus to zoom.`} />
+        {readout && <>
+          <div className="terminal-chart-legend" style={{ maxHeight: readout.priceBottom }}>
+            <div className="terminal-chart-readout" aria-label="Candle values">
+              {['open', 'high', 'low', 'close'].map((key) => <span key={key}><b>{key[0].toUpperCase()}</b> {formatNumber(readout.row[key])}</span>)}
+              {overlays.length > 0 && <Button type="button" variant="ghost" size="icon" className="terminal-chart-legend-action"
+                aria-label={showLegend ? 'Collapse overlay legends' : 'Expand overlay legends'} aria-expanded={showLegend}
+                title={showLegend ? 'Collapse overlay legends' : 'Expand overlay legends'}
+                onClick={() => setShowLegend((value) => !value)}><Layers size={12} /></Button>}
+            </div>
+            {showLegend && overlays.map((study) => <IndicatorLegend key={study.id} study={study} values={readout.values[study.id]} onChange={setIndicators} />)}
+          </div>
+          {readout.panes.map(({ id, top }) => {
+            const study = indicators.find((row) => row.id === id);
+            return study?.visible && <div key={id} className="terminal-chart-pane-legend" style={{ top }}>
+              <IndicatorLegend study={study} values={readout.values[id]} onChange={setIndicators} />
+            </div>;
+          })}
+        </>}
+        {loading && <div className="terminal-chart-message"><GlobalLoader text="Loading chart…" fullHeight={false} /></div>}
+        {!loading && !readout && <div className="terminal-chart-message">{!symbol ? 'Choose an instrument from your watchlist.'
+          : data.status === 'error' ? 'Chart history is unavailable.' : 'No candles returned for this range.'}</div>}
+      </div>
+    </div>
+    <footer className="terminal-chart-footer">
+      <IconButton icon={ChevronsLeft} label="Load older bars" disabled={busy || !data.hasMoreHistory} onClick={data.loadOlder} />
+      <IconButton icon={ChevronsRight} label="Jump to latest bar" active={follow} disabled={!symbol} onClick={() => chart.current.jumpToLive()} />
+      <IconButton icon={Scan} label="Reset chart view" disabled={!symbol} onClick={() => chart.current.resetView()} />
+      {busy && !loading && <GlobalLoader inline text="Loading history…" className="text-[11px]" />}
+      {tool !== 'cursor' && !busy && <span className="truncate">{DRAWING_TOOLS[tool].label} · {DRAWING_TOOLS[tool].points === 1 ? 'Choose a point' : 'Choose two points'}</span>}
+      {data.error && <span role="alert" title={data.error} className="min-w-0 truncate text-destructive">{data.error}</span>}
+      <span className="ml-auto flex shrink-0 items-center gap-1" title="India Standard Time"><Globe2 size={12} /> IST</span>
+      <RefreshButton onClick={data.reload} label="Reload chart" disabled={!symbol || data.isLoadingOlder} loading={busy} className="terminal-chart-icon" />
     </footer>
   </section>;
 }

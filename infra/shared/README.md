@@ -127,7 +127,10 @@ PostgreSQL 16 and TimescaleDB. The `postgres` volume keeps all durable applicati
 
 The initializer runs only for a fresh database volume. Editing an env password
 does not rotate an existing PostgreSQL role. `deploy.py` runs `setup_timescale`
-after migrations to convert candle storage and set its compression policy.
+after migrations to configure candle storage and its compression policy. The
+candle primary key includes time and the columnstore segment columns
+(`symbol`, `timeframe`) so historical inserts can skip unrelated instruments
+during uniqueness checks.
 
 ### Redis
 
