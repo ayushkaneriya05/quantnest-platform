@@ -1,7 +1,7 @@
 """
 Views for the backtesting app.
 """
-from typing import cast
+from typing import Any, cast
 from rest_framework.request import Request
 from common.validation import validate_value, validate_data
 from rest_framework import viewsets, permissions, status
@@ -30,18 +30,24 @@ class BacktestRunViewSet(viewsets.ModelViewSet):
     permission_classes = [permissions.IsAuthenticated]
     http_method_names = ['get', 'post', 'delete', 'head', 'options']
 
-    def get_queryset(self):
+    def get_queryset(self) -> Any:
         queryset = BacktestRun.objects.filter(user=self.request.user).select_related('strategy')
         if self.action == 'list':
-            queryset = queryset.only('id', 'name', 'strategy', 'strategy__name', 'strategy_version',
-                'start_date', 'end_date', 'initial_capital', 'status', 'progress_pct', 'progress_message', 'created_at')
+            queryset = queryset.select_related('metrics').only(
+                'id', 'name', 'strategy', 'strategy__name', 'strategy_version',
+                'start_date', 'end_date', 'initial_capital', 'status', 'progress_pct', 'progress_message', 'created_at',
+                'metrics__total_return_pct', 'metrics__final_capital', 'metrics__max_drawdown_pct',
+                'metrics__win_rate', 'metrics__total_trades',
+            )
         elif self.action == 'retrieve':
             queryset = queryset.select_related('strategy_version')
         if self.action in {'list', 'summary'} and self.request.query_params.get('search'):
             query = self.request.query_params['search'][:100]
             queryset = queryset.filter(Q(name__icontains=query) | Q(strategy__name__icontains=query))
         if self.action == 'list' and self.request.query_params.get('status'):
-            queryset = queryset.filter(status=self.request.query_params['status'])
+            from rest_framework.fields import ChoiceField
+            status_val = cast(str, validate_value(ChoiceField(choices=BacktestStatus.values), self.request.query_params['status']))
+            queryset = queryset.filter(status=status_val)
         return queryset.order_by('-created_at', '-id')
 
     @action(detail=False, methods=['get'])
@@ -50,7 +56,7 @@ class BacktestRunViewSet(viewsets.ModelViewSet):
         counts = {row['status']: row['count'] for row in rows}
         return Response({'total': sum(counts.values()), 'statuses': counts})
 
-    def get_serializer_class(self):
+    def get_serializer_class(self) -> Any:
         if self.action == 'list':
             return BacktestRunListSerializer
         if self.action == 'retrieve':
@@ -109,10 +115,16 @@ class BacktestRunViewSet(viewsets.ModelViewSet):
         serializer = BacktestRunSerializer(data={"strategy": run.strategy_id, "name": f"{run.name} (Rerun)",
             "start_date": run.start_date, "end_date": run.end_date, "initial_capital": run.initial_capital,
             "slippage_pct": run.slippage_pct, "charge_profile": run.charge_profile_id,
-            "include_charges": run.include_charges, "estimate_token": request.data.get("estimate_token", "")},
+            "include_charges": run.include_charges, "parameters": run.parameters or {},
+            "estimate_token": request.data.get("estimate_token", "")},
             context={"request": request, "charge_profile_snapshot": run.charge_profile_snapshot})
         serializer.is_valid(raise_exception=True)
-        new_run = create_backtest(serializer, request.user, approved_snapshot=backtest_configuration(run), charge_profile_snapshot=run.charge_profile_snapshot)
+        new_run = create_backtest(
+            serializer, request.user,
+            approved_snapshot=backtest_configuration(run),
+            charge_profile_snapshot=run.charge_profile_snapshot,
+            strategy_version=run.strategy_version,
+        )
         start_backtest(new_run)
 
         serializer = self.get_serializer(new_run)
@@ -127,7 +139,7 @@ class BacktestRunViewSet(viewsets.ModelViewSet):
             return Response({'error': 'Backtest is no longer active'}, status=400)
 
         updated = BacktestRun.objects.filter(pk=run.pk, status__in=[BacktestStatus.PENDING, BacktestStatus.QUEUED, BacktestStatus.RUNNING]).update(
-            status=BacktestStatus.CANCELLED, completed_at=None if run.started_at else timezone.now(), progress_message="Backtest cancelled."
+            status=BacktestStatus.CANCELLED, completed_at=timezone.now(), progress_message="Backtest cancelled."
         )
         if not updated:
             return Response({'error': 'Backtest is no longer running.'}, status=status.HTTP_409_CONFLICT)
@@ -171,17 +183,27 @@ class BacktestRunViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['get'], url_path='equity_curve')
     def equity_curve(self, request, pk=None):
-        """Get equity curve data for charting."""
+        """Get equity curve data for charting without slow id__in PK slicing."""
         run = self.get_object()
-        points = run.equity_curve.order_by('timestamp')
+        rows = list(
+            run.equity_curve.order_by('timestamp').values('id', 'timestamp', 'equity_value', 'drawdown_pct')
+        )
+        total = len(rows)
+        if total > 1000:
+            # Preserve first, last, peak, max-drawdown trough, and uniform interior stride
+            keep = {0, total - 1}
+            peak_idx = max(range(total), key=lambda i: rows[i]['equity_value'])
+            trough_idx = max(range(total), key=lambda i: rows[i]['drawdown_pct'])
+            keep.add(peak_idx)
+            keep.add(trough_idx)
+            step = max(1.0, (total - 1) / 996.0)
+            pos = 0.0
+            while pos < total:
+                keep.add(int(pos))
+                pos += step
+            rows = [rows[i] for i in sorted(keep)]
 
-        count = points.count()
-        if count > 1000:
-            step = count // 1000
-            ids = list(points.values_list('id', flat=True))[::step]
-            points = points.filter(id__in=ids).order_by('timestamp')
-
-        serializer = EquityCurvePointSerializer(points, many=True)
+        serializer = EquityCurvePointSerializer(rows, many=True)
         return Response(serializer.data)
 
     @action(detail=True, methods=['get'])
@@ -202,13 +224,13 @@ class MonteCarloRunViewSet(viewsets.ModelViewSet):
     permission_classes = [permissions.IsAuthenticated]
     http_method_names = ["get", "post", "head", "options"]
 
-    def get_serializer_class(self):
+    def get_serializer_class(self) -> Any:
         if self.action == 'list':
             from .serializers import MonteCarloListSerializer
             return MonteCarloListSerializer
         return MonteCarloRunSerializer
 
-    def get_queryset(self):
+    def get_queryset(self) -> Any:
         qs = MonteCarloRun.objects.filter(backtest_run__user=self.request.user).select_related('backtest_run')
         if self.request.query_params.get('backtest_run'):
             from rest_framework.fields import IntegerField
@@ -259,10 +281,11 @@ class MonteCarloRunViewSet(viewsets.ModelViewSet):
     @transaction.atomic
     def cancel(self, request, pk=None):
         run = self.get_object()
-        updated = MonteCarloRun.objects.filter(pk=run.pk, status__in=['PENDING', 'QUEUED']).update(
-            status=BacktestStatus.CANCELLED, completed_at=timezone.now())
+        updated = MonteCarloRun.objects.filter(
+            pk=run.pk, status__in=[BacktestStatus.PENDING, BacktestStatus.QUEUED, BacktestStatus.RUNNING]
+        ).update(status=BacktestStatus.CANCELLED, completed_at=timezone.now())
         if not updated:
-            return Response({'error': 'Only pending or queued simulations can be cancelled.'}, status=409)
+            return Response({'error': 'Simulation is no longer active.'}, status=409)
         from commercial.usage import complete_usage
         complete_usage('monte_carlo', run.pk, BacktestStatus.CANCELLED)
         return Response({'success': True, 'status': BacktestStatus.CANCELLED})

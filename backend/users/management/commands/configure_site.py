@@ -16,7 +16,19 @@ class Command(BaseCommand):
         if origin.scheme not in {"http", "https"} or not origin.netloc or origin.username or origin.password:
             raise CommandError("Configure FRONTEND_URL as the browser's HTTP(S) origin")
         with transaction.atomic():
-            Site.objects.update_or_create(pk=settings.SITE_ID, defaults={"domain": origin.netloc, "name": settings.QUANTNEST_LEGAL_NAME})
+            conflict = Site.objects.exclude(pk=settings.SITE_ID).filter(domain=origin.netloc).first()
+            if conflict is not None:
+                conflict.domain = f"superseded-{conflict.pk}.{origin.netloc}"
+                conflict.save(update_fields=["domain"])
+            site, _ = Site.objects.update_or_create(
+                pk=settings.SITE_ID,
+                defaults={"domain": origin.netloc, "name": settings.QUANTNEST_LEGAL_NAME},
+            )
+            if conflict is not None:
+                from allauth.socialaccount.models import SocialApp
+
+                for app in SocialApp.objects.filter(sites=conflict):
+                    app.sites.add(site)
             with connection.cursor() as cursor:
                 for statement in connection.ops.sequence_reset_sql(no_style(), [Site]):
                     cursor.execute(statement)

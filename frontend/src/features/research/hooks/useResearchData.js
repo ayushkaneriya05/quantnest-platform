@@ -1,31 +1,43 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ensureFreshAccessToken, getWebSocketUrl } from "@/shared/services/api";
+import { wsManager } from "@/shared/realtime/wsManager";
 import { researchApi } from "@/shared/services/researchApi";
 import { useNotifications } from "@/shared/hooks/useNotifications";
 import { getApiErrorMessage } from "@/shared/utils/apiErrors";
 
+const MAX_CACHED_RUNS = 200;
+const RECOVERY_DELAY_MS = 10000;
 
 export const isResearchActive = (run) => ["PENDING", "RUNNING"].includes(run?.status);
+
+function mergeResearchRun(current, run, full) {
+  const merged = { ...current, ...run, ...(full ? { loadedRevision: run.revision } : {}) };
+  // A progress update can carry an older saved text checkpoint than the socket's latest delta.
+  if (isResearchActive(merged) && current?.partial_answer?.startsWith(run.partial_answer ?? "")) {
+    merged.partial_answer = current.partial_answer;
+  }
+  return merged;
+}
 
 export function mergeResearchRuns(previous, incoming, full = true) {
   const records = new Map(previous.map((run) => [run.id, run]));
   for (const run of incoming) {
     const current = records.get(run.id);
     if (current && current.revision > run.revision) continue;
-    records.set(run.id, { ...current, ...run, ...(full ? { loadedRevision: run.revision } : {}) });
+    records.set(run.id, mergeResearchRun(current, run, full));
   }
   return [...records.values()].sort((a, b) => a.id - b.id);
 }
 
 
-export function useResearchData(session) {
+export function useResearchData(session, { trackAllowance = true } = {}) {
   const [allowance, setAllowance] = useState(null);
   const allowanceRequest = useRef(0);
   const refreshAllowance = useCallback(async () => {
+    if (!trackAllowance) return;
     const revision = ++allowanceRequest.current;
     try { const response = await researchApi.allowance(); if (revision === allowanceRequest.current) setAllowance(response.data); }
     catch { /* Existing balance stays visible; admission remains authoritative. */ }
-  }, []);
+  }, [trackAllowance]);
   const [runs, setRuns] = useState([]);
   const [loading, setLoading] = useState(true);
   const [connected, setConnected] = useState(false);
@@ -40,9 +52,17 @@ export function useResearchData(session) {
   sessionRef.current = session;
 
   const receive = useCallback((records, full = true, updateActive = true, visible = true) => {
-    const accepted = records.filter((run) => !latestRecords.current.has(run.id) || latestRecords.current.get(run.id).revision <= run.revision);
+    const accepted = records.filter((run) => !latestRecords.current.has(run.id) || (latestRecords.current.get(run.id).revision ?? 0) <= (run.revision ?? 0));
     if (accepted.some((run) => !isResearchActive(run) && isResearchActive(latestRecords.current.get(run.id)))) refreshAllowance();
-    for (const run of accepted) latestRecords.current.set(run.id, { ...latestRecords.current.get(run.id), ...run });
+    for (const run of accepted) {
+      const current = latestRecords.current.get(run.id);
+      latestRecords.current.delete(run.id);
+      latestRecords.current.set(run.id, mergeResearchRun(current, run, full));
+      while (latestRecords.current.size > MAX_CACHED_RUNS) {
+        const oldestKey = latestRecords.current.keys().next().value;
+        latestRecords.current.delete(oldestKey);
+      }
+    }
     if (visible) setRuns((previous) => mergeResearchRuns(previous, accepted, full));
     if (updateActive && accepted.length) {
       activeRevision.current += 1;
@@ -94,59 +114,76 @@ export function useResearchData(session) {
   }, [reload]);
 
   useEffect(() => {
-    let socket, timer, disposed = false, attempts = 0;
-    async function connect() {
-      try { await ensureFreshAccessToken(); } catch { return; }
-      if (disposed) return;
-      socket = new WebSocket(getWebSocketUrl("/ws/research/"));
-      socket.onopen = () => { setConnected(true); attempts = 0; reloadRef.current(true); refreshAllowance(); };
-      socket.onmessage = async (event) => {
-        try {
-          const message = JSON.parse(event.data);
-          if (message.type !== "research.update") return;
-          const run = message.run;
-          receive([run], false, true, !sessionRef.current || String(run.session) === String(sessionRef.current));
-          if (sessionRef.current && String(run.session) !== String(sessionRef.current)) return;
-          // New turns can arrive through progress before their POST response.
-          if (!isResearchActive(run) || !latestRecords.current.get(run.id)?.request) {
-            const response = await researchApi.run(run.id);
-            if (!disposed) receive([response.data], true, true,
-              !sessionRef.current || String(response.data.session) === String(sessionRef.current));
-          }
-        } catch { /* Polling and reconnect retrieve the persisted revision. */ }
-      };
-      socket.onclose = (event) => {
-        setConnected(false);
-        if (!disposed && event.code !== 4401) timer = setTimeout(connect, Math.min(1000 * 2 ** attempts++, 30000));
-      };
-    }
-    connect();
-    return () => { disposed = true; clearTimeout(timer); socket?.close(); };
+    let disposed = false;
+    const release = wsManager.acquire("/ws/research/", {
+      onStatusChange: (_status, isConnected) => {
+        if (!disposed) setConnected(isConnected);
+      },
+      onOpen: (reconnected) => {
+        if (disposed) return;
+        reloadRef.current(true);
+        if (reconnected) refreshAllowance();
+      },
+      onMessage: (message) => {
+        if (disposed || !message || typeof message !== "object") return;
+        const run = message.run;
+        if (!run?.id) return;
+        const visible = !sessionRef.current || String(run.session) === String(sessionRef.current);
+        if (message.type === "research.update") {
+          receive([run], false, true, visible);
+        } else if (message.type === "research.delta" && visible && run.partial_delta) {
+          const existing = latestRecords.current.get(run.id);
+          if (!isResearchActive(existing)) return;
+          latestRecords.current.set(run.id, { ...existing, partial_answer: (existing.partial_answer || "") + run.partial_delta });
+          setRuns((previous) => previous.map((item) => item.id === run.id && isResearchActive(item)
+            ? { ...item, partial_answer: (item.partial_answer || "") + run.partial_delta } : item));
+        }
+      },
+    });
+    return () => {
+      disposed = true;
+      release();
+    };
   }, [receive, refreshAllowance]);
 
-  useEffect(() => {
-    if (!activeRun) return;
-    let disposed = false;
-    const timer = setInterval(async () => {
-      try {
-        const { data } = await researchApi.run(activeRun.id);
-        if (!disposed) receive([data], true, true, !sessionRef.current || String(data.session) === String(sessionRef.current));
-      } catch { /* WebSocket/reconnect can recover the saved revision. */ }
-    }, 10000);
-    return () => { disposed = true; clearInterval(timer); };
-  }, [activeRun?.id, receive]); // eslint-disable-line react-hooks/exhaustive-deps
+  const visibleActive = session && String(activeRun?.session) === String(session) ? activeRun : null;
+  const pendingResult = session && runs.findLast(run => String(run.session) === String(session)
+    && run.status && !isResearchActive(run) && (run.loadedRevision ?? -1) < run.revision);
+  const syncId = pendingResult?.id ?? (!connected ? visibleActive?.id : undefined);
+  const targetRevision = pendingResult?.revision;
 
   useEffect(() => {
+    if (!syncId) return;
+    const controller = new AbortController();
+    let timer;
+    async function sync() {
+      try {
+        const { data } = await researchApi.run(syncId, { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        receive([data]);
+        if (!isResearchActive(data) && (targetRevision === undefined || data.revision >= targetRevision)) return;
+      } catch { /* Retry a failed result fetch or continue recovery while disconnected. */ }
+      if (!controller.signal.aborted) timer = setTimeout(sync, RECOVERY_DELAY_MS);
+    }
+    timer = setTimeout(sync, targetRevision === undefined ? RECOVERY_DELAY_MS : 0);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [syncId, targetRevision, receive]);
+
+  useEffect(() => {
+    if (!trackAllowance) return;
     refreshAllowance();
     window.addEventListener("focus", refreshAllowance);
     return () => window.removeEventListener("focus", refreshAllowance);
-  }, [refreshAllowance]);
+  }, [refreshAllowance, trackAllowance]);
   useEffect(() => {
     if (!allowance?.period_end) return;
     const delay = new Date(allowance.period_end).getTime() - Date.now();
     const timer = setTimeout(refreshAllowance, Math.min(Math.max(1000, delay + 1000), 2147483647));
     return () => clearTimeout(timer);
   }, [allowance, refreshAllowance]);
-  return { allowance, refreshAllowance, runs, receive, loading, connected, reload, activeRun, active: Boolean(activeRun),
+  return { allowance, refreshAllowance, runs, receive, loading, connected, reload, activeRun: visibleActive, active: Boolean(visibleActive),
            hasMore: Boolean(nextPage), loadMore: () => reload(false, nextPage) };
 }

@@ -14,6 +14,21 @@ export const strategyApi = {
     const response = await api.get(`${STRATEGIES_URL}shared/${id}/`, { signal, publicRequest: true, withCredentials: false });
     return response.data;
   },
+  cloneShared: async (id) => {
+    const response = await api.post(`${STRATEGIES_URL}shared/${id}/clone/`);
+    return response.data;
+  },
+  getTemplates: async () => {
+    const response = await api.get(`${STRATEGIES_URL}strategies/templates/`);
+    return response.data?.templates || [];
+  },
+  createFromTemplate: async (templateKey, name) => {
+    const response = await api.post(`${STRATEGIES_URL}strategies/from-template/`, {
+      template_key: templateKey,
+      ...(name ? { name } : {}),
+    });
+    return response.data;
+  },
   // Get all strategies
   getAll: async (params = {}, signal) => {
     const response = await api.get(`${STRATEGIES_URL}strategies/`, { params, signal });

@@ -74,7 +74,7 @@ export function chartLayout(ctx, chart) {
   const panes = lower.map((indicator, index) => ({ indicator,
     bounds: paneScale(indicator.type, studies[indicator.id], rows, start, end, priceHeight + paneHeight * index, paneHeight) }));
   const x = (index) => (index - from) * spacing;
-  return { width: plotWidth, height: bottom, start, end, spacing, formatPrice, price, panes, overlays,
+  return { width: plotWidth, fullWidth: width, height: bottom, start, end, spacing, formatPrice, price, panes, overlays,
     index: (screenX) => from + screenX / spacing, x,
     xAtTime: (time) => x(timeToIndex(rows, time)) };
 }
@@ -91,8 +91,8 @@ function tagged(ctx, label, x, y, maxWidth, color, textColor) {
 }
 
 function grid(ctx, layout, pane, palette, formatter) {
-  const { width } = layout;
-  stroke(ctx, 0, pane.bottom + .5, ctx.canvas.clientWidth, pane.bottom + .5, palette.border);
+  const { width, fullWidth } = layout;
+  stroke(ctx, 0, pane.bottom + .5, fullWidth, pane.bottom + .5, palette.border);
   for (const value of axisValues(pane, pane.bottom - pane.top)) {
     const y = Math.round(pane.y(value)) + .5;
     if (y < pane.top + 7 || y > pane.bottom - 7) continue;
@@ -129,16 +129,34 @@ function drawPrices(ctx, chart, layout) {
     return;
   }
   const body = Math.max(1, Math.floor(spacing * .67));
-  for (let i = layout.start; i < layout.end; i++) {
-    const row = rows[i], x = Math.round(layout.x(i)) + .5;
-    const color = row.close >= row.open ? palette.up : palette.down;
-    const open = price.y(row.open), close = price.y(row.close);
-    stroke(ctx, x, price.y(row.high), x, price.y(row.low), color);
-    if (kind === 'bars') {
-      stroke(ctx, x - body / 2, open, x, open, color);
-      stroke(ctx, x, close, x + body / 2, close, color);
-    } else {
-      ctx.fillStyle = color; ctx.fillRect(x - body / 2, Math.min(open, close), body, Math.max(1, Math.abs(close - open)));
+  const halfBody = body / 2;
+  // Batch up-candles and down-candles into two Canvas paths (eliminating 2N state/stroke calls).
+  for (const isUp of [true, false]) {
+    const color = isUp ? palette.up : palette.down;
+    ctx.beginPath();
+    ctx.strokeStyle = color;
+    for (let i = layout.start; i < layout.end; i++) {
+      const row = rows[i];
+      if ((row.close >= row.open) !== isUp) continue;
+      const x = Math.round(layout.x(i)) + .5;
+      ctx.moveTo(x, price.y(row.high));
+      ctx.lineTo(x, price.y(row.low));
+      if (kind === 'bars') {
+        const openY = price.y(row.open), closeY = price.y(row.close);
+        ctx.moveTo(x - halfBody, openY); ctx.lineTo(x, openY);
+        ctx.moveTo(x, closeY); ctx.lineTo(x + halfBody, closeY);
+      }
+    }
+    ctx.stroke();
+    if (kind !== 'bars') {
+      ctx.fillStyle = color;
+      for (let i = layout.start; i < layout.end; i++) {
+        const row = rows[i];
+        if ((row.close >= row.open) !== isUp) continue;
+        const x = Math.round(layout.x(i)) + .5;
+        const openY = price.y(row.open), closeY = price.y(row.close);
+        ctx.fillRect(x - halfBody, Math.min(openY, closeY), body, Math.max(1, Math.abs(closeY - openY)));
+      }
     }
   }
 }
@@ -209,7 +227,7 @@ function drawScaleTags(ctx, layout, bounds, tags, format) {
     const hex = Number.parseInt(tag.color.slice(1), 16);
     const linear = (channel) => channel < 11 ? channel / 3294.6 : ((channel / 255 + .055) / 1.055) ** 2.4;
     const luminance = .2126 * linear(hex >>> 16) + .7152 * linear((hex >>> 8) & 255) + .0722 * linear(hex & 255);
-    tagged(ctx, format(tag.value), layout.width + 1, tag.y, ctx.canvas.clientWidth - layout.width - 1,
+    tagged(ctx, format(tag.value), layout.width + 1, tag.y, layout.fullWidth - layout.width - 1,
       tag.color, luminance > .179 ? '#020617' : '#ffffff');
   });
 }

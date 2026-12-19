@@ -6,6 +6,7 @@ from .views import (
     BrokerChargeProfileViewSet,
     BrokerCredentialViewSet,
     BrokerSessionViewSet,
+    broker_oauth_callback,
     fyers_broker_callback,
 )
 
@@ -17,5 +18,6 @@ router.register(r"charge-profiles", BrokerChargeProfileViewSet, basename="charge
 
 urlpatterns = [
     path("credentials/fyers/callback/", fyers_broker_callback, name="fyers_broker_callback"),
+    path("credentials/<str:broker_name>/callback/", broker_oauth_callback, name="broker_oauth_callback"),
     path("", include(router.urls)),
 ]

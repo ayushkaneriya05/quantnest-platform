@@ -1,16 +1,28 @@
 import json
+import re
+from copy import deepcopy
+from typing import Any, cast
+
 from django.conf import settings
+from django.core.cache import cache
 from django.shortcuts import get_object_or_404
 from rest_framework.decorators import api_view, permission_classes, authentication_classes
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.throttling import UserRateThrottle
 from rest_framework.views import APIView
+
 from . import billing
-from copy import deepcopy
 from .models import PaymentAttempt, Invoice, PriceMapping
 from .provider import ProviderUnavailable
 from .usage import get_account_policy, get_account_usage, reject_request
+
+_PAYMENT_ID_RE = re.compile(r"^pay_[A-Za-z0-9]{1,80}$")
+
+
+class BillingMutationThrottle(UserRateThrottle):
+    scope = "billing_mutation"
+    rate = "30/min"
 
 
 @api_view(["GET"])
@@ -18,7 +30,7 @@ from .usage import get_account_policy, get_account_usage, reject_request
 @authentication_classes([])
 def get_public_catalog(request):
     from .catalog import LIMIT_LABELS, LIMIT_DIVISORS, LIMIT_KINDS, PLANS, get_active_catalog
-    from brokers.services import BROKER_CATALOG
+    from brokers.registry import broker_catalog_metadata
     from customer_support.catalog import get_support_specification
     data = deepcopy(get_active_catalog().specification)
     data["features"] = [{key: feature[key] for key in ("code", "name", "documentation", "description", "included_in")}
@@ -33,7 +45,7 @@ def get_public_catalog(request):
     data["limit_kinds"] = LIMIT_KINDS
     # Public capability metadata never contains credentials or account details.
     data["brokers"] = [{"code": code, "name": broker["display_name"]}
-                       for code, broker in BROKER_CATALOG.items() if broker["enabled"]]
+                       for code, broker in broker_catalog_metadata().items() if broker["enabled"]]
     data["checkout_available"] = settings.BILLING_ENABLED
     for plan in data["plans"].values():
         plan["checkout_available"] = bool(data["checkout_available"])
@@ -70,7 +82,7 @@ class AccountView(APIView):
 
 class CheckoutView(APIView):
     permission_classes = [IsAuthenticated]
-    throttle_classes = [UserRateThrottle]
+    throttle_classes = [BillingMutationThrottle]
     manual = False
     def post(self, request):
         attempt = billing.create_checkout(request.user, request.data, request.headers.get("Idempotency-Key"), manual=self.manual)
@@ -83,10 +95,10 @@ class RenewalView(CheckoutView):
 
 class PaymentVerifyView(APIView):
     permission_classes = [IsAuthenticated]
-    throttle_classes = [UserRateThrottle]
+    throttle_classes = [BillingMutationThrottle]
     def post(self, request):
         payment_id = request.data.get("payment_id", "")
-        if not isinstance(payment_id, str) or not payment_id.startswith("pay_") or len(payment_id) > 100:
+        if not isinstance(payment_id, str) or not _PAYMENT_ID_RE.match(payment_id):
             reject_request("invalid_payment", "Provide the payment identifier returned by Checkout.")
         payment = billing.verify_payment(payment_id, user=request.user)
         return Response({"status": payment.status, "applied": bool(payment.applied_at)})
@@ -94,6 +106,7 @@ class PaymentVerifyView(APIView):
 
 class CancelView(APIView):
     permission_classes = [IsAuthenticated]
+    throttle_classes = [BillingMutationThrottle]
     def post(self, request):
         billing.cancel_subscription_renewal(request.user)
         return Response(get_account_usage(request.user))
@@ -101,6 +114,7 @@ class CancelView(APIView):
 
 class ChangeView(APIView):
     permission_classes = [IsAuthenticated]
+    throttle_classes = [BillingMutationThrottle]
     def post(self, request):
         billing.schedule_plan_change(request.user, request.data.get("plan"), request.data.get("approved_total_minor"))
         return Response(get_account_usage(request.user))
@@ -108,8 +122,11 @@ class ChangeView(APIView):
 
 class RefundView(APIView):
     permission_classes = [IsAuthenticated]
+    throttle_classes = [BillingMutationThrottle]
     def get(self, request):
-        return Response(list(request.user.refundrequest_set.values("id", "payment__provider_id", "reason", "status", "amount_minor", "credit_note", "created_at")))
+        return Response(list(request.user.refundrequest_set.order_by("-created_at").values(
+            "id", "payment__provider_id", "reason", "status", "amount_minor", "credit_note", "created_at"
+        )[:200]))
     def post(self, request):
         row = billing.request_refund(request.user, request.data.get("payment_id"), request.data.get("reason", ""))
         return Response({"id": row.pk, "status": row.status}, status=201)
@@ -130,6 +147,7 @@ class InvoiceView(APIView):
 class RazorpayWebhookView(APIView):
     authentication_classes = []
     permission_classes = [AllowAny]
+    throttle_classes = []
     def post(self, request):
         body = request.body
         if len(body) > 262144 or not billing.is_webhook_signature_valid(body, request.headers.get("X-Razorpay-Signature", "")):
@@ -146,10 +164,20 @@ class RazorpayWebhookView(APIView):
                     raise ValueError()
         except (ValueError, TypeError, KeyError):
             return Response({"code": "invalid_event"}, status=400)
+        event_id = (request.headers.get("X-Razorpay-Event-Id") or "").strip()[:120]
+        if event_id and not cache.add(f"razorpay_webhook_seen:{event_id}", True, timeout=86400):
+            return Response({"received": True, "deduplicated": True})
         try:
-            billing.process_payment_webhook(payload)
-        except ProviderUnavailable:
-            return Response({"code": "payment_provider_unavailable"}, status=503)
+            from .tasks import process_webhook_task
+            cast(Any, process_webhook_task).delay(payload)
+        except Exception:
+            # Fallback to synchronous verification if broker is unavailable.
+            try:
+                billing.process_payment_webhook(payload)
+            except ProviderUnavailable:
+                if event_id:
+                    cache.delete(f"razorpay_webhook_seen:{event_id}")
+                return Response({"code": "payment_provider_unavailable"}, status=503)
         return Response({"received": True})
 
 

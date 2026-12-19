@@ -1,8 +1,12 @@
 /** Only the explicit backend route manifest invokes this Pages Function. */
+const UPSTREAM_TIMEOUT_MS = 30000;
+
 export async function onRequest({request,env}) {
   const source=new URL(request.url);
-  if(!/^\/(api|ws|admin|health|static)(\/|$)/.test(source.pathname)) return new Response("Not found",{status:404});
-  if(source.pathname.startsWith('/api/v1/research/tools'))return new Response("Not found",{status:404});
+  let decodedPath;
+  try{decodedPath=decodeURIComponent(source.pathname).replace(/\/{2,}/g,"/")}catch{return new Response("Bad request",{status:400})}
+  if(!/^\/(api|ws|admin|health|static)(\/|$)/.test(decodedPath)) return new Response("Not found",{status:404});
+  if(/^\/api\/(v1\/research\/tools|schema)(\/|$)/i.test(decodedPath))return new Response("Not found",{status:404});
   if(!env.BACKEND_ORIGIN||!env.QUANTNEST_PROXY_TOKEN) return unavailable("origin_unconfigured");
   let target;
   try{target=new URL(env.BACKEND_ORIGIN);if(target.protocol!=="https:"||target.username||target.password||target.search||target.hash||target.pathname!=="/")return unavailable("invalid_origin")}catch{return unavailable("invalid_origin")}
@@ -13,11 +17,13 @@ export async function onRequest({request,env}) {
   headers.set("X-Forwarded-Host",source.host);headers.set("X-Forwarded-Proto","https");
   headers.set("X-Forwarded-For",request.headers.get("CF-Connecting-IP")||"");
   headers.set("X-QuantNest-Client-IP",request.headers.get("CF-Connecting-IP")||"");
-  const upstream=new Request(target,{method:request.method,headers,body:["GET","HEAD"].includes(request.method)?undefined:request.body,redirect:"manual",duplex:"half"});
+  const isUpgrade=(request.headers.get("Upgrade")||"").toLowerCase()==="websocket";
+  const upstream=new Request(target,{method:request.method,headers,body:["GET","HEAD"].includes(request.method)?undefined:request.body,redirect:"manual",duplex:"half",signal:isUpgrade?undefined:AbortSignal.timeout(UPSTREAM_TIMEOUT_MS)});
   try{
     const response=await fetch(upstream,{cf:{cacheTtl:0,cacheEverything:false}});
     if(response.status===101)return response;
-    const outgoing=new Headers(response.headers);outgoing.set("Cache-Control","private, no-store");outgoing.set("CDN-Cache-Control","no-store");
+    const outgoing=new Headers(response.headers);
+    if(!decodedPath.startsWith("/static/")){outgoing.set("Cache-Control","private, no-store");outgoing.set("CDN-Cache-Control","no-store")}
     const location=outgoing.get("Location");if(location){const destination=new URL(location,target);if(destination.origin===target.origin){destination.host=source.host;outgoing.set("Location",destination.href)}}
     return new Response(response.body,{status:response.status,statusText:response.statusText,headers:outgoing});
   }catch{return unavailable("origin_unavailable")}

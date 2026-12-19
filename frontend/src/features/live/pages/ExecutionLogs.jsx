@@ -24,8 +24,8 @@ import { formatBrokerAccount, formatDateTime as formatLiveDateTime } from "@/sha
 const emptyPage = { count: 0, next: null, previous: null, results: [] };
 const eventTone = (event) => {
   if (["FILLED", "PLACED"].includes(event)) return "border-success/30 bg-success/10 text-success";
-  if (["REJECTED", "CANCELLED"].includes(event)) return "border-loss/30 bg-loss/10 text-loss";
-  if (event === "PARTIAL_FILL") return "border-warning/30 bg-warning/10 text-warning";
+  if (["REJECTED", "CANCELLED", "EXPIRED"].includes(event)) return "border-loss/30 bg-loss/10 text-loss";
+  if (["PARTIAL_FILL", "PENDING"].includes(event)) return "border-warning/30 bg-warning/10 text-warning";
   return "border-border bg-secondary/50 text-foreground";
 };
 
@@ -47,10 +47,11 @@ export default function ExecutionLogs() {
   const [refreshing, setRefreshing] = useState(false);
   const request = useRef(null);
   const timer = useRef(null);
-  const fetchVisible = useStableCallback(async () => {
+  const fetchVisible = useStableCallback(async (background = false) => {
     request.current?.abort();
     const controller = new AbortController(); request.current = controller;
-    setLoading(true); setError("");
+    if (!background) setLoading(true);
+    setError("");
     const paging = tab === 'events' ? logPages : slipPages;
     try {
       const response = tab === 'events'
@@ -61,7 +62,7 @@ export default function ExecutionLogs() {
     finally { if (!controller.signal.aborted) setLoading(false); }
   });
   const loadData = useStableCallback(async () => {
-    try { const [response] = await Promise.all([liveTradingApi.getSummary(), fetchVisible()]); setSummary(response.data); }
+    try { const [response] = await Promise.all([liveTradingApi.getSummary(), fetchVisible(true)]); setSummary(response.data); }
     catch (error) { notify.error(getApiErrorMessage(error)); }
     finally { setRefreshing(false); }
   });
@@ -105,7 +106,7 @@ export default function ExecutionLogs() {
               <p className="text-xl text-foreground font-semibold">Order Updates</p>
               <Select value={eventType || "ALL"} onValueChange={(value) => setEventType(value === "ALL" ? "" : value)}>
                 <SelectTrigger className="w-full border-border bg-background text-foreground sm:w-48" aria-label="Filter event type"><SelectValue placeholder="All events" /></SelectTrigger>
-                <SelectContent><SelectItem value="ALL">All events</SelectItem><SelectItem value="CREATED">Created</SelectItem><SelectItem value="PLACED">Placed</SelectItem><SelectItem value="PARTIAL_FILL">Partial fill</SelectItem><SelectItem value="FILLED">Filled</SelectItem><SelectItem value="REJECTED">Rejected</SelectItem><SelectItem value="CANCELLED">Cancelled</SelectItem><SelectItem value="UNKNOWN">Unknown</SelectItem></SelectContent>
+                <SelectContent><SelectItem value="ALL">All events</SelectItem><SelectItem value="CREATED">Created</SelectItem><SelectItem value="PENDING">Pending</SelectItem><SelectItem value="PLACED">Placed</SelectItem><SelectItem value="PARTIAL_FILL">Partial fill</SelectItem><SelectItem value="FILLED">Filled</SelectItem><SelectItem value="REJECTED">Rejected</SelectItem><SelectItem value="CANCELLED">Cancelled</SelectItem><SelectItem value="EXPIRED">Expired</SelectItem><SelectItem value="UNKNOWN">Unknown</SelectItem></SelectContent>
               </Select>
             </CardHeader>
             {loading ? <CardContent className="py-10 text-center text-muted-foreground"><GlobalLoader inline text="Loading order events…" /></CardContent> : logs.results.length === 0 ? <CardContent className="py-12 text-center text-muted-foreground">No matching execution events.</CardContent> : <>

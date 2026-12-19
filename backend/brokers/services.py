@@ -2,45 +2,18 @@
 import logging
 
 from django.contrib.auth import get_user_model
+from django.core.cache import cache
 from django.db import transaction
 from django.utils import timezone
 
-from common.enums import BrokerName, NotificationType
+from common.enums import NotificationType
 from notifications.services import NotificationService
-from .base import BaseBrokerAdapter
-from .fyers import FyersAdapter
+from .base import BROKER_SESSION_EXPIRED_CACHE_KEY, BaseBrokerAdapter
 from .models import BrokerCredential, BrokerFundsSnapshot
+from .registry import broker_catalog_metadata, get_broker_adapter_class, list_brokers
 
 logger = logging.getLogger(__name__)
 
-BROKER_CATALOG = {
-    BrokerName.FYERS: {
-        "broker_name": BrokerName.FYERS,
-        "display_name": "Fyers",
-        "description": "Connect a Fyers trading account for live order execution and order-status synchronization.",
-        "auth_type": "INDIVIDUAL_APP",
-        "enabled": True,
-        "logo_text": "FY",
-    },
-    BrokerName.ZERODHA: {
-        "broker_name": BrokerName.ZERODHA,
-        "display_name": "Zerodha",
-        "description": "Live trading integration is planned.",
-        "auth_type": "OAUTH_REDIRECT",
-        "enabled": False,
-        "logo_text": "ZD",
-    },
-    BrokerName.ANGEL: {
-        "broker_name": BrokerName.ANGEL,
-        "display_name": "Angel One",
-        "description": "Live trading integration is planned.",
-        "auth_type": "OAUTH_REDIRECT",
-        "enabled": False,
-        "logo_text": "AG",
-    },
-}
-
-BROKER_ADAPTERS: dict[str, type[BaseBrokerAdapter]] = {BrokerName.FYERS: FyersAdapter}
 
 class BrokerService:
     @staticmethod
@@ -55,6 +28,14 @@ class BrokerService:
     def get_orderbook(credential):
         """Adapters return a list of normalized order dictionaries."""
         return BrokerService.get_adapter(credential).get_orderbook()
+
+    @staticmethod
+    def get_positions(credential):
+        return BrokerService.get_adapter(credential).get_positions()
+
+    @staticmethod
+    def get_tradebook(credential):
+        return BrokerService.get_adapter(credential).get_tradebook()
 
     @staticmethod
     def place_order(credential, payload, broker_session=None):
@@ -90,26 +71,27 @@ class BrokerService:
             item.broker_name: item
             for item in BrokerCredential.objects.filter(user=user).prefetch_related("sessions").order_by("updated_at", "pk")
         }
+        catalog_meta = broker_catalog_metadata()
+        regs = list_brokers()
         catalog = []
         now = timezone.now()
-        for broker_name, config in BROKER_CATALOG.items():
+        for broker_name, config in catalog_meta.items():
             credential = credentials.get(broker_name)
             latest_session = None
             latest_session_any = None
             if credential:
-                sessions = credential.sessions.all()
-                latest_session_any = next(iter(sessions), None)
-                latest_session = next((session for session in sessions if session.is_valid), None)
-                if latest_session and latest_session.token_expiry <= now:
-                    latest_session.is_valid = False
-                    latest_session.save(update_fields=["is_valid", "updated_at"])
-                    latest_session = None
+                sessions = list(credential.sessions.all())
+                latest_session_any = sessions[0] if sessions else None
+                # Pure read-only GET: never mutate BrokerSession rows inside a GET endpoint.
+                latest_session = next((s for s in sessions if s.is_valid and s.token_expiry > now), None)
+            reg = regs.get(broker_name)
+            adapter_cls = reg.adapter_class if reg is not None else None
             catalog.append(
                 {
                     **config,
                     "configured": bool(credential and credential.client_id and credential.api_secret),
                     "client_id": credential.client_id if credential else "",
-                    "connection": BROKER_ADAPTERS[broker_name].connection_details() if broker_name in BROKER_ADAPTERS else {},
+                    "connection": adapter_cls.connection_details() if adapter_cls is not None else {},
                     "credential_id": credential.id if credential else None,
                     "label": credential.label if credential else config["display_name"],
                     "account_name": (
@@ -147,19 +129,24 @@ class BrokerService:
 
     @staticmethod
     def get_adapter(credential):
-        adapter_cls = BROKER_ADAPTERS.get(credential.broker_name)
-        if adapter_cls is None:
-            raise ValueError(f"Broker '{credential.broker_name}' is not supported")
+        adapter_cls = get_broker_adapter_class(credential.broker_name)
         return adapter_cls(credential)
 
     @staticmethod
     @transaction.atomic
-    def configure_connection(user, broker_name: str, client_id: str, api_secret: str):
-        """Save the owner's app. Only a changed app/secret invalidates its token."""
-        adapter_class = BROKER_ADAPTERS[broker_name]
+    def configure_connection(user, broker_name: str, client_id: str, api_secret: str, *, credential_id: int | None = None):
+        """Save the owner's app. Supports multiple credentials per broker via client_id/credential_id."""
+        adapter_class = get_broker_adapter_class(broker_name)
         get_user_model().objects.select_for_update().get(pk=user.pk)
-        credential = BrokerCredential.objects.select_for_update().filter(user=user, broker_name=broker_name).first()
+        qs = BrokerCredential.objects.select_for_update().filter(user=user, broker_name=broker_name)
+        credential = (
+            qs.filter(pk=credential_id).first()
+            if credential_id is not None
+            else qs.filter(client_id=client_id).first() or qs.first()
+        )
         if credential is None:
+            if credential_id is not None:
+                raise ValueError("The selected broker connection is unavailable.")
             if not api_secret:
                 raise ValueError("Enter the App Secret for your individual broker app.")
             return BrokerCredential.objects.create(
@@ -183,33 +170,6 @@ class BrokerService:
         if not credential.api_secret:
             raise ValueError("Enter the App Secret for your individual broker app.")
         return credential
-
-    @staticmethod
-    @transaction.atomic
-    def verify_credential(credential):
-        result = BrokerService.get_adapter(credential).verify()
-        credential.is_verified = result["verified"]
-        credential.last_verified_at = timezone.now() if credential.is_verified else None
-        if credential.is_verified:
-            profile = result["profile"]
-            previous_account = credential.permissions.get("account_reference")
-            if previous_account and previous_account != profile["account_reference"]:
-                raise ValueError(f"Sign in with the {credential.broker_name} account already linked to this connection.")
-            credential.label = profile["name"]
-            credential.permissions = {
-                "account_name": profile["name"], "account_reference": profile["account_reference"],
-                "email": profile["email"], "mobile": profile["mobile"],
-            }
-        credential.save(update_fields=["is_verified", "last_verified_at", "label", "permissions", "updated_at"])
-        if not credential.is_verified:
-            NotificationService.notify(
-                user=credential.user, type=NotificationType.WARNING,
-                title=f"Broker verification failed: {credential.broker_name}",
-                message=result["message"],
-                data={"broker_credential_id": str(credential.pk), "module": "broker"},
-                dedupe_key=f"broker-verification-failed:{credential.pk}",
-            )
-        return result
 
     @staticmethod
     def require_idle_connection(credential):
@@ -258,24 +218,48 @@ class BrokerService:
         return BrokerService.get_adapter(credential).generate_auth_url(state)
 
     @staticmethod
-    @transaction.atomic
-    def exchange_auth_code(credential, auth_code):
+    def exchange_auth_callback(credential, params):
+        """Perform vendor HTTP token exchange & profile check outside DB row locks, then activate atomically."""
         adapter = BrokerService.get_adapter(credential)
-        session = adapter.exchange_auth_code(auth_code)
-        result = BrokerService.verify_credential(credential)
-        if not result["verified"]:
-            session.is_valid = False
-            session.save(update_fields=["is_valid", "updated_at"])
-            raise ValueError(result["message"])
-        BrokerCredential.objects.filter(user=credential.user).exclude(id=credential.id).update(is_active=False)
-        credential.is_active = True
-        credential.save(update_fields=["is_active", "updated_at"])
-        NotificationService.notify(
-            user=credential.user,
-            type=NotificationType.INFO,
-            title=f"Broker connected: {credential.broker_name}",
-            message=f"{credential.label or credential.client_id} authenticated successfully and is ready for live trading.",
-            data={"broker_credential_id": str(credential.id), "broker_name": credential.broker_name, "module": "broker"},
-            dedupe_key=f"broker-connected:{credential.id}:{session.pk}",
-        )
+        session = adapter.exchange_auth_callback(params)
+        if session.pk is not None or session.credential_id != credential.pk:
+            raise ValueError("Broker sign-in did not return a new session for this connection.")
+        profile = adapter.get_profile(session=session)
+        reference = profile.get("account_reference")
+        if not reference:
+            raise ValueError("The broker did not confirm an account identity.")
+        with transaction.atomic():
+            current = BrokerCredential.objects.select_for_update(of=("self",)).get(
+                pk=credential.pk, user_id=credential.user_id, user__is_active=True,
+            )
+            if current.updated_at != credential.updated_at:
+                raise ValueError("The connection changed during sign-in. Start Connect again.")
+            previous = current.permissions.get("account_reference")
+            if previous and previous != reference:
+                raise ValueError(f"Sign in with the {current.broker_name} account already linked to this connection.")
+            now = timezone.now()
+            if not session.access_token or session.token_expiry <= now:
+                raise ValueError("The broker session is already expired. Start Connect again.")
+            # Rotate only this connection. Other accounts may still have unresolved orders.
+            current.sessions.filter(is_valid=True).update(is_valid=False)
+            session.is_valid = True
+            session.save(force_insert=True)
+            current.is_verified = current.is_active = True
+            current.last_verified_at = now
+            current.label = profile["name"]
+            current.permissions = {
+                "account_name": current.label, "account_reference": reference,
+                "email": profile.get("email", ""), "mobile": profile.get("mobile", ""),
+            }
+            current.save(update_fields=["is_verified", "is_active", "last_verified_at", "label", "permissions", "updated_at"])
+            cache_key = BROKER_SESSION_EXPIRED_CACHE_KEY.format(credential_id=current.pk)
+            transaction.on_commit(lambda: cache.delete(cache_key), robust=True)
+            transaction.on_commit(lambda: NotificationService.notify(
+                user=current.user,
+                type=NotificationType.INFO,
+                title=f"Broker connected: {current.broker_name}",
+                message=f"{current.label or current.client_id} authenticated successfully and is ready for live trading.",
+                data={"broker_credential_id": str(current.id), "broker_name": current.broker_name, "module": "broker"},
+                dedupe_key=f"broker-connected:{current.id}:{session.pk}",
+            ), robust=True)
         return session

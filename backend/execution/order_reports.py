@@ -40,12 +40,18 @@ def observe_order(previous: OrderState, *, status: str, filled: int, average: De
         return OrderTransition(previous)
     value = average * filled
     delta = filled - previous.filled
+    # Tolerate minor 2-decimal WS vs 4-decimal REST average rounding variance (up to half a paisa/unit).
+    rounding_tolerance = max(Decimal("0.05"), Decimal("0.005") * filled)
     if not delta and average <= 0:
         value = previous.value
     if delta and (average <= 0 or value <= previous.value):
         return OrderTransition(previous, error="Additional fill has no valid execution value")
-    if not delta and filled and value != previous.value:
+    fill_price = (value - previous.value) / delta if delta else ZERO
+    if not delta and filled and abs(value - previous.value) > rounding_tolerance:
         return OrderTransition(previous, error="Cumulative cost correction requires verified broker fills")
+    if not delta and filled and value != previous.value:
+        # Harmless WS/REST decimal precision jitter: keep previously accounted value unchanged.
+        value = previous.value
     if status not in STATUSES:
         status = UNKNOWN_STATUS
     if status == OrderStatus.FILLED and filled != previous.quantity:
@@ -61,5 +67,5 @@ def observe_order(previous: OrderState, *, status: str, filled: int, average: De
     return OrderTransition(
         OrderState(previous.quantity, filled, value if filled else ZERO, status),
         delta,
-        (value - previous.value) / delta if delta else ZERO,
+        fill_price,
     )

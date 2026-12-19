@@ -1,7 +1,7 @@
-from django.urls import include, path
+from django.urls import path
 
 from .auth_views import (
-    ActiveSessionsView, BackupCodeVerifyView, CSRFTokenView,
+    ActiveSessionsView, BackupCodeVerifyView, ConfirmEmailAPIView, CSRFTokenView,
     CustomLogoutView, CustomPasswordChangeView, CustomPasswordResetConfirmView,
     CustomPasswordResetView, CustomRegisterView, CustomTokenRefreshView,
     LogoutAllView, RevokeSessionView, TwoFactorVerifyView, TwoStepLoginView,
@@ -23,13 +23,17 @@ from .views import (
     UserProfileView,
 )
 
+# Explicit, hardened auth surface only. Never mount wildcard dj_rest_auth or allauth
+# HTML URL includes, which allow trailing-slash shadowing and session-based 2FA bypasses.
 urlpatterns = [
     # Auth
     path("auth/csrf/", CSRFTokenView.as_view(), name="auth-csrf"),
     path("auth/login/", TwoStepLoginView.as_view(), name="login"),
     path("auth/verify-2fa/", TwoFactorVerifyView.as_view(), name="otp-verify"),
     path("auth/registration/", CustomRegisterView.as_view(), name="custom_register"),
+    path("auth/registration/verify-email/", ConfirmEmailAPIView.as_view(), name="rest_verify_email"),
     path("auth/registration/resend-email/", ResendVerificationEmailView.as_view(), name="resend-email"),
+    path("auth/token/refresh/", CustomTokenRefreshView.as_view(), name="token_refresh"),
     path("auth/password/reset/", CustomPasswordResetView.as_view(), name="rest_password_reset"),
     path("auth/password/reset/confirm/", CustomPasswordResetConfirmView.as_view(), name="rest_password_reset_confirm"),
     path("auth/password/change/", CustomPasswordChangeView.as_view(), name="rest_password_change"),
@@ -56,21 +60,4 @@ urlpatterns = [
     path("account/preflight/", AccountPreflightView.as_view(), name="account-preflight"),
     path("account/deactivate/", AccountDeactivateView.as_view(), name="account-deactivate"),
     path("account/", AccountDeleteView.as_view(), name="account-delete"),
-    # dj-rest-auth & allauth (includes password change/reset, token refresh, logout, etc.)
-    path("auth/registration/", include("dj_rest_auth.registration.urls")),
-    path("auth/token/refresh/", CustomTokenRefreshView.as_view(), name="token_refresh"),
-    path("auth/", include("dj_rest_auth.urls")),
-    path("accounts/", include("allauth.urls")),
-]
-
-# Dummy view for password reset confirm — Django needs this URL name but React handles the page
-from django.http import HttpResponse
-
-
-def dummy_reset_confirm(request, uidb64=None, token=None):
-    return HttpResponse("Password reset handled by React", content_type="text/plain")
-
-
-urlpatterns += [
-    path("password/reset/confirm/<uidb64>/<token>/", dummy_reset_confirm, name="password_reset_confirm"),
 ]

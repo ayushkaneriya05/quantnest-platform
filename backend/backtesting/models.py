@@ -85,12 +85,17 @@ class BacktestRun(BaseTimestampModel):
     # Timing
     started_at = models.DateTimeField(null=True, blank=True)
     completed_at = models.DateTimeField(null=True, blank=True)
+    heartbeat_at = models.DateTimeField(null=True, blank=True)
     
     class Meta:
         db_table = 'backtest_run'
         verbose_name = 'Backtest Run'
         verbose_name_plural = 'Backtest Runs'
         ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['user', '-created_at', '-id'], name='bt_run_user_created_idx'),
+            models.Index(fields=['user', 'status'], name='bt_run_user_status_idx'),
+        ]
 
     def __str__(self):
         return f"{self.name} ({self.status})"
@@ -155,6 +160,9 @@ class BacktestTrade(BaseTimestampModel, RouteOwnership):
         verbose_name = 'Backtest Trade'
         verbose_name_plural = 'Backtest Trades'
         ordering = ['entry_time']
+        indexes = [
+            models.Index(fields=['run', '-exit_time', '-id'], name='bt_trade_run_exit_idx'),
+        ]
 
     def __str__(self):
         return f"{self.side} {self.instrument} @ {self.entry_price}"
@@ -225,6 +233,7 @@ class BacktestMetrics(BaseTimestampModel):
     trade_efficiency = models.DecimalField(max_digits=10, decimal_places=4, default=Decimal('0'))
     monthly_returns_json = models.JSONField(default=dict, blank=True)
     instrument_breakdown_json = models.JSONField(default=dict, blank=True)
+    charges_breakdown_json = models.JSONField(default=dict, blank=True)
     
     class Meta:
         db_table = 'backtest_metrics'
@@ -281,6 +290,7 @@ class MonteCarloRun(BaseTimestampModel):
     )
     error_message = models.TextField(blank=True, default="")
     completed_at = models.DateTimeField(null=True, blank=True)
+    heartbeat_at = models.DateTimeField(null=True, blank=True)
     equity_distribution_json = models.JSONField(
         default=dict, blank=True,
         help_text='Percentile-based equity distribution for histogram rendering.'
@@ -290,6 +300,9 @@ class MonteCarloRun(BaseTimestampModel):
         db_table = 'backtest_monte_carlo_run'
         verbose_name = 'Monte Carlo Run'
         verbose_name_plural = 'Monte Carlo Runs'
+        indexes = [
+            models.Index(fields=['backtest_run', '-created_at'], name='mc_run_bt_created_idx'),
+        ]
 
     def __str__(self):
         return f"Monte Carlo: {self.num_simulations} sims"

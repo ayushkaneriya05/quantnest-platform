@@ -6,7 +6,7 @@ import PropTypes from 'prop-types';
 
 import api from '@/shared/services/api';
 import { getApiErrorMessage } from '@/shared/utils/apiErrors';
-import { settlementColumns } from '@/shared/utils/settlements';
+import { settlementColumns } from '@/shared/components/settlementColumns';
 import { GlobalLoader } from '@/shared/components/ui/global-loader';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/shared/components/ui/table';
 

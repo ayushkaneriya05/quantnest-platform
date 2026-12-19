@@ -47,7 +47,9 @@ def decode(value: Any) -> Any:
     if not isinstance(value, dict):
         return value
     if 'record' in value:
-        return RECORDS[value['record']](**{key: decode(item) for key, item in value['fields'].items()})
+        cls = RECORDS[value['record']]
+        valid_fields = {f.name for f in fields(cls) if f.init}
+        return cls(**{key: decode(item) for key, item in value['fields'].items() if key in valid_fields})
     if 'decimal' in value:
         return Decimal(value['decimal'])
     if 'datetime' in value:

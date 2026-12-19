@@ -107,9 +107,9 @@ export function useLiveTradingData({ includePortfolio = false, activeTab = "port
     loading, refreshing, listLoading, error, isConnected, refresh, loadData,
     positionPages, orderPages, tradePages, sessionPages,
     positionAllocation, orderAllocation, tradeAllocation, orderStatus,
-    filterPositions: value => { requests.current.positions?.abort(); setPositions(emptyPage()); setPositionsSummary({}); setPositionAllocation(value); },
-    filterOrderAllocation: value => { requests.current.orders?.abort(); setOrders(emptyPage()); setOrdersSummary({}); setOrderAllocation(value); },
-    filterOrders: value => { requests.current.orders?.abort(); setOrders(emptyPage()); setOrdersSummary({}); setOrderStatus(value); },
-    filterTrades: value => { requests.current.trades?.abort(); setTrades(emptyPage()); setTradesSummary({}); setTradeAllocation(value); },
+    filterPositions: value => { requests.current.positions?.abort(); summaryIdentity.current = ""; setPositions(emptyPage()); setPositionsSummary({}); setPositionAllocation(value); },
+    filterOrderAllocation: value => { requests.current.orders?.abort(); summaryIdentity.current = ""; setOrders(emptyPage()); setOrdersSummary({}); setOrderAllocation(value); },
+    filterOrders: value => { requests.current.orders?.abort(); summaryIdentity.current = ""; setOrders(emptyPage()); setOrdersSummary({}); setOrderStatus(value); },
+    filterTrades: value => { requests.current.trades?.abort(); summaryIdentity.current = ""; setTrades(emptyPage()); setTradesSummary({}); setTradeAllocation(value); },
   };
 }

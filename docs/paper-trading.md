@@ -551,7 +551,7 @@ Backend paths below are relative to `backend/`. Start at
 | `execution/repository.py`, `recovery.py`, `snapshots.py` | Transactional projections and restart state |
 | `execution/settlement_records.py`, `settlements.py` | Source validation, queueing and pure settlement transition |
 | `common/valuation.py`, `quotes.py` in marketdata | Exposure snapshot and display mark boundaries |
-| `useLivePositionsPnL.js`, `positionValuation.js` | Common browser row/full-scope realtime valuation |
+| `useLivePositionsPnL.js`, `positionValuation.ts` | Common browser row/full-scope realtime valuation |
 | `frontend/src/features/paper/` | Deployment, wallet, portfolio, cost dialog and analytics UI |
 
 ## Worked examples

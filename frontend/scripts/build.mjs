@@ -9,10 +9,10 @@ const frontend = resolve(import.meta.dirname, '..');
 const environment = { ...loadEnv('production', frontend, ''), ...process.env };
 await build({ root: frontend });
 const output = join(frontend, 'dist');
-const routeSource = readFileSync(join(frontend, 'src/app/AppRoutes.jsx'), 'utf8');
-const routes = [...routeSource.matchAll(/<Route\s+path="([^"]+)"/g)].map(match => match[1]).filter(path => path !== '*');
-const publicRoutes = [...routeSource.matchAll(/<Route\s+path="([^"]+)"\s+element=\{<CustomerPages\s*\/>\}/g)].map(match => match[1]);
-if (!routes.length || !publicRoutes.length) throw new Error('Could not read frontend routes from AppRoutes.jsx');
+const manifest = JSON.parse(readFileSync(join(frontend, 'src/app/routes.manifest.json'), 'utf8'));
+const routes = manifest.routes || [];
+const publicRoutes = manifest.publicRoutes || [];
+if (!routes.length || !publicRoutes.length) throw new Error('routes.manifest.json must declare routes and publicRoutes');
 const shell = readFileSync(join(output, 'index.html'), 'utf8');
 writeFileSync(join(output, '404.html'), shell);
 // React owns both customer pages and workspace pages. Functions are restricted to backend paths.

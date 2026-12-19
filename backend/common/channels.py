@@ -6,7 +6,6 @@ import os
 from queue import Full, Queue
 from threading import Thread
 
-from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
 from django.db import transaction
 
@@ -45,14 +44,17 @@ def _delivery_queue(pid):
         return current
 
     def deliver():
-        while True:
-            group, message = pending.get()
-            try:
-                async_to_sync(_send)(group, message)
-            except Exception:
-                logger.exception("Could not publish browser update to %s", group)
-            finally:
-                pending.task_done()
+        # Channels keeps Redis connections per event loop. Reuse one loop here
+        # so publishing each market tick does not spawn a thread and connection.
+        with asyncio.Runner() as runner:
+            while True:
+                group, message = pending.get()
+                try:
+                    runner.run(_send(group, message))
+                except Exception:
+                    logger.exception("Could not publish browser update to %s", group)
+                finally:
+                    pending.task_done()
 
     # These are display hints: shutdown must not wait for a slow Redis socket.
     # REST snapshots and stored notifications remain the recovery authority.
@@ -75,6 +77,19 @@ def publish_channel_message(group: str, message: dict):
             logger.warning("Browser update queue full; recover %s from its REST snapshot", group)
 
     transaction.on_commit(enqueue_after_commit, robust=True)
+
+
+def publish_channel_message_now(group: str, message: dict):
+    """Best-effort non-blocking Channels publish for non-transactional market-data ticks."""
+    try:
+        payload = json_safe_channel_data(message)
+    except (TypeError, ValueError):
+        logger.exception("Could not encode realtime update for %s", group)
+        return
+    try:
+        _delivery_queue(os.getpid()).put_nowait((group, payload))
+    except Full:
+        logger.debug("Realtime update queue full; dropping display tick for %s", group)
 
 
 def publish_trading_update(group: str, event_type: str, data: dict):

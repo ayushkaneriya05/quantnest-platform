@@ -62,7 +62,15 @@ def validate_tree(root, validate_input=None, *, expected='boolean', captures=Non
             result = dict(op=op, setup=reference[0], name=reference[1])
         elif op == 'input' and expected == 'number':
             allowed = {'op', 'type', 'params', 'timeframe', 'source'}
-            kind = OperandType(node.get('type'))
+            raw_kind = node.get('type')
+            try:
+                kind = OperandType(raw_kind)
+            except ValueError:
+                from execution.indicators.registry import IndicatorRegistry
+                plugin = IndicatorRegistry.get(raw_kind) if isinstance(raw_kind, str) else None
+                if plugin is None:
+                    raise
+                kind = plugin.key
             if node.get('source', 'signal') not in ('signal', 'trade'):
                 raise ValueError(f'{path}: choose the signal or traded-contract source.')
             params = node.get('params', {})
@@ -138,12 +146,6 @@ def input_requirements(root, expressions=None, _trail=(), _extra=0):
             yield from input_requirements(child, expressions, _trail, _extra)
 
 
-def inputs(root, expressions=None):
-    """Input leaves for validation; window depth belongs to the history planner."""
-    for item, _ in input_requirements(root, expressions):
-        yield item
-
-
 @dataclass(frozen=True, slots=True)
 class Calculation:
     # Each instruction reads earlier slots. Callable objects are compiler-owned.
@@ -182,7 +184,7 @@ def parse_arithmetic_expression(expression: str, variable_names: Iterable[str] =
         raise ValueError('Enter a non-empty arithmetic expression.')
     try:
         tree = ast.parse(expression.strip(), mode='eval')
-    except (SyntaxError, ValueError):
+    except (SyntaxError, ValueError, RecursionError):
         raise ValueError('Enter a valid arithmetic expression.') from None
 
     allowed_names = set(variable_names)

@@ -47,7 +47,9 @@ export default function useTradingTerminal() {
     try {
       const response = await tradingTerminalApi.getSnapshot(watchlistId);
       if (identity !== sequence.current) return;
-      setSnapshot(pendingEvents.current.reduce(applyEvent, response.data));
+      const buffered = pendingEvents.current;
+      pendingEvents.current = [];
+      setSnapshot(buffered.reduce(applyEvent, response.data));
       localStorage.setItem('terminal.watchlist', String(response.data.watchlist_id));
       setSelectedSymbol((current) => [...response.data.watchlist, ...response.data.positions.map((row) => row.instrument),
         ...response.data.open_orders.map((row) => row.instrument)].some((item) => item.sym_ticker === current) ? current : response.data.watchlist[0]?.sym_ticker || response.data.positions[0]?.instrument.sym_ticker || null);
@@ -72,7 +74,11 @@ export default function useTradingTerminal() {
   }, [refreshSnapshot]);
   useEffect(() => { if (selectedSymbol) localStorage.setItem("terminal.symbol", selectedSymbol); }, [selectedSymbol]);
   useEffect(() => {
-    if (openStatus) setSnapshot((current) => pendingEvents.current.reduce(applyEvent, current));
+    if (openStatus && pendingEvents.current.length) {
+      const buffered = pendingEvents.current;
+      pendingEvents.current = [];
+      setSnapshot((current) => buffered.reduce(applyEvent, current));
+    }
   }, [applyEvent, openStatus]);
   useEffect(() => subscribeTerminalUpdates((event) => {
     pendingEvents.current = [...pendingEvents.current.slice(-499), event];

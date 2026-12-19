@@ -1,4 +1,5 @@
 import Pagination from "@/shared/components/Pagination";
+import ChargeDetails from "@/shared/components/ChargeDetails";
 import WorkspaceState from "@/shared/components/WorkspaceState";
 import { usePagination, useQueryState, useQueryDateState } from "@/shared/hooks/usePagination";
 import RefreshButton from "@/shared/components/RefreshButton";
@@ -16,7 +17,7 @@ import { formatDateInput, formatDateTime, formatNumber, formatCurrency } from '@
 import { Input } from '@/shared/components/ui/input';
 import { getApiErrorMessage } from '@/shared/utils/apiErrors';
 import api from '@/shared/services/api';
-import { settlementColumns } from '@/shared/utils/settlements';
+import { settlementColumns } from '@/shared/components/settlementColumns';
 
 const amount = (value) => value == null ? '—' : formatNumber(value);
 const instant = (value) => value ? formatDateTime(value) : '—';
@@ -38,7 +39,9 @@ const getTables = (enums) => {
     trades: { label: 'Fills', endpoint: 'trades', columns: [
       ['Side', (r) => label('Side', r.transaction_type)],
       ['Quantity', (r) => formatNumber(r.quantity, { maximumFractionDigits: 0 })],
-      ['Fill', (r) => amount(r.executed_price)], ['Charges', (r) => formatCurrency(r.charges)],
+      ['Fill', (r) => amount(r.executed_price)],
+      ['Charges', (r) => <ChargeDetails total={r.charges} breakdown={r.charges_breakdown}
+        description="Simulated entry and exit charges are recorded when a position is reduced or closed." />],
       ['Time (IST)', (r) => instant(r.timestamp)],
     ] },
     pnl: { label: 'Closed positions', endpoint: 'pnl-report', columns: [
@@ -46,7 +49,7 @@ const getTables = (enums) => {
       ['Quantity', (r) => formatNumber(r.quantity, { maximumFractionDigits: 0 })],
       ['Entry / exit', (r) => amount(r.entry_price) + ' / ' + amount(r.exit_price)],
       ['Gross P&L', (r) => pnl(r.gross_pnl)],
-      ['Charges', (r) => formatCurrency(r.recorded_charges)],
+      ['Charges', (r) => <ChargeDetails total={r.recorded_charges} breakdown={r.charges_breakdown} />],
       ['Net P&L', (r) => pnl(r.realized_pnl)],
       ['Closed (IST)', (r) => instant(r.exit_time)],
     ] },

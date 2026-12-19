@@ -2,9 +2,10 @@ import { GlobalLoader } from '@/shared/components/ui/global-loader';
 /**
  * Equity & Drawdown Charts — professional recharts-based visualization.
  */
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useMemo } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import { getApiErrorMessage } from "@/shared/utils/apiErrors";
+import { downsampleLttb } from "@/shared/utils/lttb";
 import {
   Card,
   CardContent,
@@ -22,8 +23,6 @@ import {
 import {
   AreaChart,
   Area,
-  BarChart,
-  Bar,
   XAxis,
   YAxis,
   CartesianGrid,
@@ -85,13 +84,13 @@ export default function EquityDrawdownCharts() {
       setRun(runData.data);
       setMetrics(metricsData.data);
 
-      // Process curve data for recharts
+      // Process & LTTB-downsample curve data for <=600 crisp Recharts SVG points.
       const points = (curveData.data || []).map((point) => ({
         date: formatDateTime(point.timestamp),
         equity: toNumber(point.equity_value),
         drawdown: -Math.abs(toNumber(point.drawdown_pct)), // Negative for visual
       }));
-      setEquityCurve(points);
+      setEquityCurve(downsampleLttb(points, "equity", 600));
     } catch (error) {
       notify.error(getApiErrorMessage(error, "Failed to load chart data"));
     } finally {
@@ -103,17 +102,20 @@ export default function EquityDrawdownCharts() {
     fetchData();
   }, [fetchData]);
 
-  useSetPageActions(
-    <Button
-      variant="outline"
-      size="sm"
-      onClick={() => navigate(`/backtests/results/${id}`)}
-      className=""
-    >
-      <ChevronLeft className="h-4 w-4 mr-2" />
-      Back to Results
-    </Button>
+  const pageActions = useMemo(
+    () => (
+      <Button
+        variant="outline"
+        size="sm"
+        onClick={() => navigate(`/backtests/results/${id}`)}
+      >
+        <ChevronLeft className="h-4 w-4 mr-2" />
+        Back to Results
+      </Button>
+    ),
+    [id, navigate],
   );
+  useSetPageActions(pageActions);
 
   if (loading) {
     return (
@@ -248,6 +250,7 @@ export default function EquityDrawdownCharts() {
                     strokeWidth={2}
                     fillOpacity={1}
                     fill="url(#equityGrad)"
+                    isAnimationActive={false}
                     dot={false}
                     activeDot={{
                       r: 4,
@@ -282,7 +285,13 @@ export default function EquityDrawdownCharts() {
           ) : (
             <div className="h-52 w-full">
               <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={equityCurve}>
+                <AreaChart data={equityCurve}>
+                  <defs>
+                    <linearGradient id="drawdownGrad" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor="hsl(var(--loss))" stopOpacity={0.05} />
+                      <stop offset="95%" stopColor="hsl(var(--loss))" stopOpacity={0.45} />
+                    </linearGradient>
+                  </defs>
                   <CartesianGrid
                     strokeDasharray="3 3"
                     stroke="hsl(var(--chart-grid))"
@@ -308,13 +317,17 @@ export default function EquityDrawdownCharts() {
                     content={<ChartTooltip type="percent" />}
                   />
                   <ReferenceLine y={0} stroke="hsl(var(--border))" />
-                  <Bar
+                  <Area
+                    type="monotone"
                     dataKey="drawdown"
-                    fill="hsl(var(--loss))"
-                    fillOpacity={0.6}
-                    radius={[2, 2, 0, 0]}
+                    stroke="hsl(var(--loss))"
+                    strokeWidth={1.5}
+                    fill="url(#drawdownGrad)"
+                    fillOpacity={1}
+                    isAnimationActive={false}
+                    dot={false}
                   />
-                </BarChart>
+                </AreaChart>
               </ResponsiveContainer>
             </div>
           )}
@@ -332,11 +345,11 @@ export default function EquityDrawdownCharts() {
         <CardContent>
           <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
             {[
-              { label: "CAGR", value: `${formatNumber(toNumber(metrics?.cagr))}%` },
-              { label: "Volatility", value: `${formatNumber(toNumber(metrics?.volatility_pct))}%` },
-              { label: "Sharpe", value: formatNumber(toNumber(metrics?.sharpe_ratio)) },
-              { label: "Sortino", value: formatNumber(toNumber(metrics?.sortino_ratio)) },
-              { label: "Calmar", value: formatNumber(toNumber(metrics?.calmar_ratio)) },
+              { label: "CAGR", value: metrics?.cagr == null ? "N/A" : `${formatNumber(toNumber(metrics.cagr))}%` },
+              { label: "Volatility", value: metrics?.volatility_pct == null ? "N/A" : `${formatNumber(toNumber(metrics.volatility_pct))}%` },
+              { label: "Sharpe", value: metrics?.sharpe_ratio == null ? "N/A" : formatNumber(toNumber(metrics.sharpe_ratio)) },
+              { label: "Sortino", value: metrics?.sortino_ratio == null ? "N/A" : formatNumber(toNumber(metrics.sortino_ratio)) },
+              { label: "Calmar", value: metrics?.calmar_ratio == null ? "N/A" : formatNumber(toNumber(metrics.calmar_ratio)) },
             ].map((m) => (
               <div
                 key={m.label}

@@ -1,4 +1,5 @@
 // Tokens stay in memory or HttpOnly cookies. Only non-secret tab events are stored.
+import { quoteStore } from "../realtime/quoteStore";
 export const AUTH_EVENT_KEY = "quantnest-auth-event";
 let generation = 0;
 
@@ -35,6 +36,7 @@ export function readAccessToken(token) {
 export const authLifecycleMiddleware = ({ dispatch }) => (next) => (action) => {
   if (["auth/loginSuccess", "auth/logout"].includes(action.type)) {
     invalidateAuthRequests();
+    quoteStore.clear();
     if (!action.meta?.remote) announceAuthChange(action.type === "auth/logout" ? "logout" : "login");
     dispatch({ type: "notification/clearAllNotifications" });
     dispatch({ type: "websocket/clearPrivateUpdates" });

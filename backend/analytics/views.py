@@ -8,6 +8,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.viewsets import ViewSet
 
+from .overview import execution_review_summary, workspace_overview
 from .services import SOURCES, TradeFiltersSerializer, execution_report, execution_review_context, trade_queryset, trade_rows
 
 
@@ -19,6 +20,14 @@ class ExecutionReportViewSet(ViewSet):
 
     def list(self, request):
         return Response(execution_report(request.user, request_filters(request)))
+
+    @action(detail=False, methods=["get"])
+    def overview(self, request):
+        return Response(workspace_overview(request.user))
+
+    @action(detail=False, methods=["get"], url_path="overview-review")
+    def overview_review(self, request):
+        return Response(execution_review_summary(request.user))
 
     @action(detail=False, methods=["post"], url_path="research-context")
     def research_context(self, request):

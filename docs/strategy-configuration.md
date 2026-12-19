@@ -302,8 +302,9 @@ enough; use Entry direction in Markets & size.
 
 Stock short entries require an Intraday strategy under current deployment
 validation. A non-intraday stock strategy does not add stock-borrowing capability.
-The execution product is derived from the contract: stocks/ETFs/bonds use CNC;
-derivatives use Margin. The strategy type does not switch the product to Intraday.
+Intraday strategies use the INTRADAY product by default. For other strategy
+types, stocks, ETFs and bonds default to CNC and derivatives default to MARGIN.
+An exit keeps the open position's product, even after a strategy version change.
 Actual Live eligibility, broker restrictions and funds remain authoritative.
 
 ### 5.2 Fixed Units and Lots

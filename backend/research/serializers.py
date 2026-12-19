@@ -78,6 +78,14 @@ class ResearchContextSerializer(serializers.Serializer):
     source_run_id = serializers.IntegerField(required=False, min_value=1, allow_null=True)
     execution_review = serializers.JSONField(required=False, allow_null=True)
 
+    def validate_stock_universe(self, value):
+        from .context import STOCK_UNIVERSES
+        if value is not None and value not in STOCK_UNIVERSES:
+            raise serializers.ValidationError('Choose a supported stock universe.')
+        return value
+
+    stock_universe = serializers.CharField(required=False, allow_null=True)
+
     def validate_execution_review(self, value):
         if value is None:
             return None
@@ -129,4 +137,6 @@ class RunRequestSerializer(ResearchContextSerializer):
             raise serializers.ValidationError({"prompt": "Describe the research you want to perform."})
         if attrs["mode"] == "SCREEN" and not attrs.get("screen"):
             raise serializers.ValidationError({"screen": "Add at least one screening condition."})
+        if attrs["mode"] != "SCREEN" and attrs.get("stock_universe"):
+            raise serializers.ValidationError({"stock_universe": "Run an exchange-wide scan in Market Screener."})
         return attrs

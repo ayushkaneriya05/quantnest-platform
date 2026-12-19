@@ -1,4 +1,5 @@
 import PropTypes from 'prop-types';
+import ChargeDetails from '@/shared/components/ChargeDetails';
 import { useEnums } from '@/shared/context/EnumsContext';
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
@@ -14,6 +15,8 @@ import { useNotifications } from '@/shared/hooks/useNotifications';
 import { formatCurrency, formatDateTime } from '@/shared/utils/formatters';
 import { getApiErrorMessage } from '@/shared/utils/apiErrors';
 import terminalApi from '../services/tradingTerminalApi';
+
+const loadAccountCharges = (signal) => api.get('/trading/account/charges/', { signal });
 
 export default function AccountSummary({ account, positions, onSaved }) {
   const { values } = useEnums();
@@ -53,8 +56,11 @@ export default function AccountSummary({ account, positions, onSaved }) {
     <dl className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">{stats.map(([label,value]) => <div key={label} className="rounded-xl border bg-card px-4 py-3">
       <dt className="text-xs text-muted-foreground">{label}</dt><dd className={'mt-1.5 break-words text-lg font-semibold tabular-nums ' + (label.includes('P&L') ? Number(value) >= 0 ? "text-success" : "text-loss" : '')}>{formatCurrency(value)}</dd></div>)}</dl>
     <dl className="grid grid-cols-2 gap-x-4 gap-y-3 rounded-xl border bg-card px-4 py-3 xl:grid-cols-4">
-      {[['Cash balance', account.balance], ['Position collateral', account.margin], ['Reserved for orders', account.reserved_cash], ['Recorded charges', account.charges_paid]].map(([label, value]) =>
+      {[['Cash balance', account.balance], ['Position collateral', account.margin], ['Reserved for orders', account.reserved_cash]].map(([label, value]) =>
         <div key={label}><dt className="text-xs text-muted-foreground">{label}</dt><dd className="mt-1 text-sm font-medium tabular-nums">{formatCurrency(value)}</dd></div>)}
+      <div><dt className="text-xs text-muted-foreground">Recorded charges</dt>
+        <dd className="mt-1"><ChargeDetails total={account.charges_paid} loadSummary={loadAccountCharges}
+          description="Lifetime simulated charges for this Terminal account." /></dd></div>
     </dl>
     <div className="grid items-start gap-3 lg:grid-cols-2">
       <Card><CardHeader className="space-y-1 border-b p-3"><CardTitle className="text-sm">Charges and margin</CardTitle><CardDescription className="text-xs">Configure costs and collateral for simulated orders.</CardDescription></CardHeader>

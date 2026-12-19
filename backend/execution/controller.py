@@ -5,12 +5,14 @@ delegates warmup and broker network calls to a small thread pool. No worker wait
 for another strategy's result or for a broker HTTP response.
 """
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
 import logging
 from queue import Empty
+import threading
 import time
-from typing import TypedDict
+from typing import Any, TypedDict
 
 from django.conf import settings
 from django.core.exceptions import ObjectDoesNotExist
@@ -19,7 +21,7 @@ from django.db.models import Min
 from django.utils import timezone
 
 from common.enums import ExecutionCommandType as Kind, ExecutionMode as Mode, ExecutionSessionStatus as Status, OrderIntent, OrderType, TerminalOrderType
-from marketdata.shared_memory import SharedMemoryManager
+from marketdata.shared_memory import get_pooled_reader
 
 from .ledger import position_view
 from .market import prepare_symbol
@@ -27,11 +29,39 @@ from .messages import (Committed, Control, EvaluationSaved, InstallAccount, Inst
     RemoveAccount, RemoveUnit, SaveControl, SaveSettlement, SessionSettled, UnitFailure)
 from .models import Command
 from .recovery import load_configuration, recover_account
-from .repository import enqueue, persist_control, persist_transition
-from .types import ACTIVE_STATUSES, AccountKey, Intent, terminal_key
+from .repository import CMD_WAKEUP_STREAM, enqueue, persist_control, persist_evaluations, persist_transition
+from .types import ACTIVE_STATUSES, AccountKey, DAILY_SQUARE_OFF, Intent, terminal_key
 from .worker import partition
 
 logger = logging.getLogger(__name__)
+
+
+def _persist_evaluations_bg(messages: list[EvaluationSaved]) -> list[EvaluationSaved]:
+    close_old_connections()
+    try:
+        persist_evaluations(messages)
+        return []
+    except Exception:
+        logger.exception('Background evaluation checkpoint write failed count=%d', len(messages))
+        return messages
+    finally:
+        close_old_connections()
+
+
+@dataclass(frozen=True, slots=True)
+class BrokerDispatch:
+    order_pk: int
+    credential_id: int
+    request_id: str
+    symbol: str
+    side: str
+    quantity: int
+    order_type: str
+    product_type: str
+    broker_order_id: str = ''
+    limit_price: Decimal | None = None
+    trigger_price: Decimal | None = None
+    urgent: bool = False
 
 
 def prepare_settlements(accounts):
@@ -51,58 +81,60 @@ class QuoteObservation(TypedDict):
 
 
 def latest_observation(symbol) -> QuoteObservation:
-    """Read an actual provider observation for an external command, never HTTP LTP."""
-    buffer = SharedMemoryManager(symbol, '1m')
+    """Read an actual provider observation atomically via pooled lock-free seqlock reader."""
+    buffer = get_pooled_reader(symbol, '1m')
+    if buffer is None:
+        raise FileNotFoundError(symbol)
     try:
-        if buffer.get_latest_price() is None:
-            raise ValueError('Wait for a price observation from the connected feed.')
-        snapshot = buffer.snapshot(1)
-        rows, _, _, generation = buffer.read_observations(max(snapshot.sequence-1, 0), 1)
-        if not len(rows):
-            raise ValueError('Wait for a live price observation.')
-        sequence, _, _, price, _ = rows[-1]
-        return {'sequence': int(sequence)*2, 'generation': generation, 'reference_price': Decimal(str(price))}
-    finally:
-        buffer.close()
+        tick = buffer.latest_tick()
+    except TimeoutError as exc:
+        raise ValueError('Market data is temporarily busy. Wait for a fresh quote and retry.') from exc
+    if tick is None:
+        raise ValueError('Wait for a price observation from the connected feed.')
+    sequence, generation, price = tick
+    return {'sequence': int(sequence) * 2, 'generation': generation, 'reference_price': Decimal(str(price))}
 
 
-def broker_call(order_id, *, cancel=False):
-    """An UNKNOWN owned order already exists durably before this function starts.
-
-    A transport failure never resubmits the order. REST/order-stream reconciliation
-    resolves the existing broker tag through the ordinary observation command.
-    """
+def broker_call(dispatch: BrokerDispatch, *, cancel: bool = False):
+    """Submit or cancel only from a committed owner transition."""
+    from brokers.models import BrokerCredential
     from brokers.services import BrokerService
-    from live_trading.models import LiveOrder
     close_old_connections()
+    order_id = dispatch.order_pk
+    credential_id = dispatch.credential_id
+    broker_order_id = dispatch.broker_order_id
+    request_id = dispatch.request_id
     try:
-        order = LiveOrder.objects.select_related('broker_credential', 'instrument').get(pk=order_id)
-        credential_id = order.broker_credential_id
-        if credential_id is None or order.broker_credential is None:
-            raise ValueError('The order has no broker connection; restore it before reconciliation.')
+        credential = BrokerCredential.objects.get(pk=credential_id)
+        order_payload = {
+            'instrument': dispatch.symbol,
+            'side': dispatch.side,
+            'quantity': dispatch.quantity,
+            'order_type': dispatch.order_type,
+            'product_type': dispatch.product_type,
+            'order_tag': f'QN{order_id}',
+        }
+        if dispatch.limit_price is not None:
+            order_payload['limit_price'] = dispatch.limit_price
+        if dispatch.trigger_price is not None:
+            order_payload['trigger_price'] = dispatch.trigger_price
         if cancel:
-            if order.broker_order_id:
-                response = BrokerService.cancel_order(order.broker_credential, order.broker_order_id)
+            if broker_order_id:
+                response = BrokerService.cancel_order(credential, broker_order_id)
                 if not response['accepted']:
                     logger.warning('Broker cancellation not accepted order=%s: %s', order_id, response['message'])
             return
         try:
-            session = BrokerService.ensure_session(order.broker_credential)
+            session = BrokerService.ensure_session(credential)
+            result = BrokerService.place_order(credential, order_payload, broker_session=session)
         except ValueError as exc:
-            # No broker request has started: expired authentication is a definite
-            # local rejection, not an ambiguous submission to reconcile forever.
             enqueue(Mode.LIVE, credential_id, Kind.BROKER, {
-                'identity': str(order.request_id), 'broker_id': '', 'status': 'REJECTED',
+                'identity': request_id, 'broker_id': '', 'status': 'REJECTED',
                 'quantity': 0, 'average': '0', 'at': timezone.now().isoformat(), 'error': str(exc),
             })
             return
-        result = BrokerService.place_order(order.broker_credential, {
-            'instrument': order.instrument.sym_ticker, 'side': order.side, 'quantity': order.quantity,
-            'order_type': order.order_type, 'product_type': order.product_type,
-            'order_tag': f'QN{order.pk}',
-        }, broker_session=session)
         enqueue(Mode.LIVE, credential_id, Kind.BROKER, {
-            'identity': str(order.request_id), 'broker_id': result.get('broker_order_id') or '',
+            'identity': request_id, 'broker_id': result.get('broker_order_id') or '',
             'status': result.get('status') or 'UNKNOWN', 'quantity': 0, 'average': '0',
             'at': timezone.now().isoformat(), 'error': result.get('message') or '',
         })
@@ -120,15 +152,21 @@ class Controller:
         self.configurations = {}  # command -> prepared configuration
         self.programs = {}  # (worker, symbol) -> independent programs sharing features
         self.preparing, self.retry = {}, {}
-        self.submitted, self.cancelling = set(), {}
-        self.recovered_orders = set()
+        self.preparation_warnings = {}
+        self.cancelling = {}
         self.installed_units = {}
         self.evaluations, self.checkpoint_at = {}, 0.0
+        self.checkpoint_write = None
         self.maintenance_at = 0.0
         self.settlement_scan = None
         self.calendar_day = timezone.localdate()
+        self._cmd_wakeup = threading.Event()
+        self._wakeup_stop = threading.Event()
+        self._wakeup_thread: threading.Thread | None = None
         self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix='execution-io')
-        self.brokers = ThreadPoolExecutor(max_workers=4, thread_name_prefix='execution-broker')
+        # Separate urgent exit/cancel pool prevents entry bursts from starving protective stops.
+        self.urgent_exit_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix='execution-exit')
+        self.entry_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix='execution-entry')
 
     def send(self, key, message):
         self.inboxes[partition(key, len(self.inboxes))].put(message, timeout=2)
@@ -137,7 +175,6 @@ class Controller:
         if key in self.accounts:
             return
         state = recover_account(key)
-        self.recovered_orders.update(state.orders)
         config = load_configuration(key, instrument_ids=instrument_ids, committed=True)
         self.send(key, InstallAccount(state, config['contracts'], config['calendars'], config['programs']))
         self.accounts.add(key)
@@ -172,6 +209,7 @@ class Controller:
         """Release a symbol only after its last evaluator registration is gone."""
         del self.programs[key]
         self.retry.pop(key, None)
+        self.preparation_warnings.pop(key, None)
         future = self.preparing.pop(key, None)
         if future is not None:
             future.cancel()
@@ -232,7 +270,7 @@ class Controller:
             else:
                 self.prepare(key)
 
-    def command_payload(self, command):
+    def command_payload(self, command) -> dict[str, Any]:
         key = command.mode, command.account_id
         payload = command.payload
         now = timezone.now()
@@ -260,16 +298,23 @@ class Controller:
             from .settlement_records import command_values
             return command_values(command, now=now)
         if command.kind == Kind.BROKER:
+            from .models import OrderCheckpoint
+            from .snapshots import decode
+            cp = OrderCheckpoint.objects.filter(
+                account__mode=key[0], account__account_id=key[1], identity=payload['identity']
+            ).first()
+            restored = decode(cp.state) if cp is not None else None
             return {**payload, 'quantity': int(payload['quantity']), 'average': Decimal(payload['average']),
                     'at': datetime.fromisoformat(payload['at']),
                     'updated_at': datetime.fromisoformat(payload['updated_at']) if payload.get('updated_at') else None,
-                    'ordered_at': datetime.fromisoformat(payload['ordered_at']) if payload.get('ordered_at') else None}
+                    'ordered_at': datetime.fromisoformat(payload['ordered_at']) if payload.get('ordered_at') else None,
+                    'restored_order': restored}
         if command.kind == Kind.BALANCE:
             return {**payload, 'delta': Decimal(payload['delta'])}
         if command.kind == Kind.FUNDS:
             return {**payload, 'equity': Decimal(payload['equity']), 'available': Decimal(payload['available']),
                     'at': datetime.fromisoformat(payload['at'])}
-        if command.kind == Kind.CANCEL:
+        if command.kind in (Kind.CANCEL, Kind.CLOSE):
             return payload
         if command.kind in (Kind.ORDER, Kind.AMEND, Kind.PROTECT):
             from instruments.models import Instrument
@@ -296,9 +341,15 @@ class Controller:
                     take_profit=decimals['take_profit'])
                 return dict(intent=intent, contract=contract, calendar=calendar)
             if command.kind == Kind.PROTECT:
-                return dict(unit=unit, stop=Decimal(payload['stop']) if payload['stop'] is not None else None,
-                    target=Decimal(payload['target']) if payload['target'] is not None else None,
-                    at=now, reference_price=quote['reference_price'])
+                return dict(
+                    unit=unit,
+                    stop=Decimal(payload['stop']) if payload.get('stop') is not None else None,
+                    target=Decimal(payload['target']) if payload.get('target') is not None else None,
+                    has_stop='stop' in payload,
+                    has_target='target' in payload,
+                    at=now,
+                    reference_price=quote['reference_price'],
+                )
             changes = {name: Decimal(value) if name in ('price', 'trigger', 'stop_loss', 'take_profit') and value is not None else value
                        for name, value in payload['changes'].items()}
             if changes.get('order_type') == TerminalOrderType.STOP:
@@ -334,26 +385,47 @@ class Controller:
     def receive(self, message):
         if isinstance(message, Persist):
             result = message.transition
-            record = persist_transition(result, command_id=message.command_id)
+            written = persist_transition(result, command_id=message.command_id)
             self.send(result.account, Committed(result.account, result.revision))
             if message.command_id is not None:
                 self.pending.pop(result.account, None)
-            if result.account[0] == Mode.LIVE and record is not None:
+                self._cmd_wakeup.set()
+            if result.account[0] == Mode.LIVE and written is not None:
+                record, created = written
                 order = result.order
-                if order.identity not in self.submitted and not order.broker_id and order.status == 'UNKNOWN':
-                    # Only a newly accepted intent may be submitted. Recovered
-                    # ambiguous orders are reconciled, never blindly retried.
-                    if order.identity not in self.recovered_orders:
-                        self.submitted.add(order.identity)
-                        self.brokers.submit(broker_call, record.pk)
+                urgent = (
+                    order.intent == OrderIntent.EXIT
+                    or order.reason in (DAILY_SQUARE_OFF, 'STOP_LOSS', 'SESSION_STOP')
+                )
+                dispatch = BrokerDispatch(
+                    order_pk=record.pk,
+                    credential_id=result.account[1],
+                    request_id=order.identity,
+                    symbol=order.contract.symbol,
+                    side=order.side,
+                    quantity=order.quantity,
+                    order_type=order.order_type,
+                    product_type=order.product_type or order.contract.product,
+                    broker_order_id=order.broker_id,
+                    limit_price=order.price,
+                    trigger_price=order.trigger,
+                    urgent=urgent,
+                )
+                if created and not order.broker_id and order.status == 'UNKNOWN' and not order.cancel_requested:
+                    pool = self.urgent_exit_pool if urgent else self.entry_pool
+                    pool.submit(broker_call, dispatch)
                 if (order.cancel_requested and order.broker_id and order.status in ACTIVE_STATUSES
                         and order.identity not in self.cancelling):
-                    self.cancelling[order.identity] = (self.brokers.submit(broker_call, record.pk, cancel=True), time.monotonic())
+                    self.cancelling[order.identity] = (
+                        self.urgent_exit_pool.submit(broker_call, dispatch, cancel=True),
+                        time.monotonic(),
+                    )
         elif isinstance(message, SaveSettlement):
             from .settlement_records import persist_settlement
             persist_settlement(message)
             self.send(message.account.key, Committed(message.account.key, message.account.revision))
             self.pending.pop(message.account.key, None)
+            self._cmd_wakeup.set()
         elif isinstance(message, SaveControl):
             config = self.configurations.pop(message.identity, None)
             if message.error:
@@ -365,6 +437,7 @@ class Controller:
                 if config is not None:
                     self.install_units(message.account, config)
             self.pending.pop(message.account.key, None)
+            self._cmd_wakeup.set()
         elif isinstance(message, PrepareMarket):
             self.prepare((message.worker, message.symbol))
         elif isinstance(message, EvaluationSaved):
@@ -399,6 +472,27 @@ class Controller:
                     enqueue(mode, account_id, Kind.REFRESH, {'session_id': session.pk})
         else:
             raise TypeError(f'Unknown execution output {type(message).__name__}')
+
+    def flush_evaluations(self, *, wait=False):
+        """Serialize checkpoint batches while coalescing incoming state per unit."""
+        pending = self.checkpoint_write
+        if pending is not None:
+            if not wait and not pending.done():
+                return
+            failed = pending.result()
+            self.checkpoint_write = None
+            if failed:
+                active = set().union(*self.installed_units.values())
+                for message in failed:
+                    if message.unit in active:
+                        self.evaluations.setdefault(message.unit, message)
+        if self.evaluations:
+            batch = list(self.evaluations.values())
+            if wait:
+                persist_evaluations(batch)
+            else:
+                self.checkpoint_write = self.pool.submit(_persist_evaluations_bg, batch)
+            self.evaluations.clear()
 
     def step(self):
         turn_end = time.monotonic() + .02
@@ -439,10 +533,8 @@ class Controller:
                     enqueue(key[0], key[1], Kind.REFRESH, {})
                 self.calendar_day = today
             self.maintenance_at = now + 10
-        if self.evaluations and now >= self.checkpoint_at:
-            from .repository import persist_evaluations
-            persist_evaluations(list(self.evaluations.values()))
-            self.evaluations.clear()
+        if now >= self.checkpoint_at:
+            self.flush_evaluations()
             self.checkpoint_at = now + 1
         for key, future in tuple(self.preparing.items()):
             if not future.done():
@@ -453,33 +545,83 @@ class Controller:
             try:
                 prepared = future.result()
                 self.inboxes[key[0]].put(prepared, timeout=2)
-            except (ValueError, FileNotFoundError):
+                self.preparation_warnings.pop(key, None)
+            except (ValueError, FileNotFoundError, TimeoutError) as exc:
+                reason = str(exc)
+                previous, deadline = self.preparation_warnings.get(key, (None, 0))
+                if previous != reason or now >= deadline:
+                    logger.warning('Symbol preparation pending worker=%s symbol=%s: %s (retrying)', key[0], key[1], reason)
+                    self.preparation_warnings[key] = (reason, now + 60)
                 self.retry[key] = now + 1
         for key, deadline in tuple(self.retry.items()):
             if now >= deadline and key not in self.preparing:
                 del self.retry[key]
                 self.prepare(key)
 
+    def _start_wakeup_listener(self) -> None:
+        """Listen on Redis Stream for sub-millisecond command wakeups instead of 100ms DB polling."""
+        def _listen():
+            from common.redis import runtime_redis
+            last_id = '$'
+            while not self._wakeup_stop.is_set():
+                try:
+                    entries = runtime_redis().xread({CMD_WAKEUP_STREAM: last_id}, count=32, block=1000)
+                    if isinstance(entries, list) and entries:
+                        for _, messages in entries:
+                            if messages:
+                                last_id = messages[-1][0]
+                        self._cmd_wakeup.set()
+                except Exception:
+                    self._wakeup_stop.wait(0.5)
+
+        self._wakeup_thread = threading.Thread(target=_listen, name='execution-cmd-wakeup', daemon=True)
+        self._wakeup_thread.start()
+
     def run(self, stop, children, shutdown_requested):
         from common.redis import runtime_redis
+        self._start_wakeup_listener()
         try:
             self.bootstrap()
-            deadline = heartbeat = 0
+            fallback_deadline = heartbeat = 0.0
+            idle_wait = 0.0002
             while not shutdown_requested() and not stop.is_set():
                 if any(not child.is_alive() for child in children):
                     raise RuntimeError('An execution worker stopped. Stop the group and recover committed accounts.')
+                before_out = not self.output.empty()
                 self.step()
-                if time.monotonic() >= heartbeat:
-                    # Readiness publication is cold I/O in the parent; workers
-                    # never use Redis to evaluate a tick or settle a fill.
+                now = time.monotonic()
+                if now >= heartbeat:
                     runtime_redis().set('quantnest:execution:workers', len(children), ex=10)
-                    heartbeat = time.monotonic() + 2
-                if time.monotonic() >= deadline:
+                    heartbeat = now + 2.0
+                woke = self._cmd_wakeup.is_set()
+                if woke or now >= fallback_deadline:
+                    self._cmd_wakeup.clear()
                     self.poll_commands()
-                    deadline = time.monotonic() + .1
-                stop.wait(.002)
+                    fallback_deadline = now + 2.0
+                if before_out or woke or not self.output.empty():
+                    idle_wait = 0.0002
+                    continue
+                self._cmd_wakeup.wait(idle_wait)
+                idle_wait = min(idle_wait * 1.5, 0.002)
         finally:
+            graceful = shutdown_requested() and not stop.is_set()
             stop.set()
+            self._wakeup_stop.set()
+            self._cmd_wakeup.set()
+            # Losing ownership must prevent queued requests from reaching the broker.
+            for pool in (self.entry_pool, self.urgent_exit_pool):
+                pool.shutdown(wait=False, cancel_futures=not graceful)
+            if self._wakeup_thread is not None and self._wakeup_thread.is_alive():
+                self._wakeup_thread.join(timeout=2)
+            self.urgent_exit_pool.shutdown(wait=True)
+            self.entry_pool.shutdown(wait=True)
+            if graceful:
+                try:
+                    self.flush_evaluations(wait=True)
+                except Exception:
+                    logger.exception('Could not flush evaluation checkpoints on shutdown')
             self.pool.shutdown(wait=True, cancel_futures=True)
-            self.brokers.shutdown(wait=True, cancel_futures=True)
-            runtime_redis().delete('quantnest:execution:workers')
+            try:
+                runtime_redis().delete('quantnest:execution:workers')
+            except Exception:
+                logger.warning('Could not clear execution worker readiness key on shutdown', exc_info=True)

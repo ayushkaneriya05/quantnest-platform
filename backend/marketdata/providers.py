@@ -1,14 +1,13 @@
 """Adapter selection and one shared request budget for market-data HTTP calls."""
+import random
 import time
-from typing import cast
 from datetime import datetime
-from functools import lru_cache
+from typing import cast
 from zoneinfo import ZoneInfo
 
-from django.conf import settings
-from django.utils.module_loading import import_string
 from common.redis import runtime_redis
 from .contracts import ProviderError
+from .registry import get_market_data_provider
 
 # Reserve spacing and daily counters together; refused requests use no budget.
 REQUEST_BUDGET = """
@@ -22,19 +21,16 @@ return 0
 """
 
 
-@lru_cache(maxsize=1)
-def provider():
-    from .fyers import FyersProvider
-    implementation = {"fyers": FyersProvider}.get(settings.MARKET_DATA_PROVIDER)
-    return (implementation or import_string(settings.MARKET_DATA_PROVIDER))()
+def provider(name: str | None = None):
+    return get_market_data_provider(name)
 
 
-def live_client():
-    return provider().live_client()
+def live_client(name: str | None = None):
+    return provider(name).live_client()
 
 
 def acquire_data_request(adapter, *, wait_seconds=5):
-    """Apply the same account budget to history and quotes in every process."""
+    """Apply the same account budget to history and quotes in every process with jitter."""
     zone = ZoneInfo(adapter.quota_timezone)
     prefix = f"quantnest:data-budget:{adapter.name}:{adapter.account_key}"
     deadline = time.monotonic() + wait_seconds
@@ -48,6 +44,9 @@ def acquire_data_request(adapter, *, wait_seconds=5):
             return
         if delay < 0:
             raise ProviderError("The market-data account's daily request budget is exhausted.")
-        if time.monotonic() + delay / 1000 > deadline:
+        # Add bounded jitter (5-25ms) to prevent synchronized thundering-herd retries across workers.
+        jitter_s = random.uniform(0.005, 0.025)
+        sleep_s = (delay / 1000.0) + jitter_s
+        if time.monotonic() + sleep_s > deadline:
             raise ProviderError("Market-data requests are busy; retry shortly.")
-        time.sleep(delay / 1000)
+        time.sleep(sleep_s)

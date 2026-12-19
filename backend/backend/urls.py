@@ -1,7 +1,8 @@
 """QuantNest API, administrator and health routes."""
 from django.contrib import admin
 from django.urls import path, include
-from .health import health_check
+from .health import health_check, liveness_check, metrics_view, readiness_check
+from common.openapi import openapi_schema_view
 from commercial.views import get_public_catalog
 from customer_support.views import EnquiryView
 
@@ -14,6 +15,12 @@ urlpatterns = [
     path("admin/", admin.site.urls),
     path("api/v1/users/", include("users.urls")),
     path("health/", health_check, name="health_check"),
+    path("health/live/", liveness_check, name="liveness_check"),
+    path("health/ready/", readiness_check, name="readiness_check"),
+    path("livez", liveness_check, name="livez"),
+    path("readyz", readiness_check, name="readyz"),
+    path("metrics/", metrics_view, name="prometheus_metrics"),
+    path("api/schema/", openapi_schema_view, name="openapi_schema"),
     path("api/v1/market/", include("marketdata.urls")), 
     path("api/v1/trading/", include("trading.urls")),
     path("api/v1/common/", include("common.urls")),

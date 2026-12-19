@@ -10,11 +10,18 @@ class ResearchConsumer(AuthSessionConsumerMixin, AsyncJsonWebsocketConsumer):
             return
         self.group = f"research_{user.pk}"
         await self.channel_layer.group_add(self.group, self.channel_name)
-        await self.accept()
+        if await self.accept() is False:
+            await self.channel_layer.group_discard(self.group, self.channel_name)
+            delattr(self, "group")
+            return
 
     async def disconnect(self, code):
         if hasattr(self, "group"):
             await self.channel_layer.group_discard(self.group, self.channel_name)
+
+    async def receive_json(self, content, **kwargs):
+        if isinstance(content, dict) and content.get("type") == "ping":
+            await self.send_json({"type": "pong"})
 
     async def research_update(self, event):
         await self.send_json(event["data"])

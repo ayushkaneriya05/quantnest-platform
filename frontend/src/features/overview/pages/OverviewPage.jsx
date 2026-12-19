@@ -1,45 +1,84 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
-import { ArrowUpRight, Brain, Layers, FlaskConical, Radio } from "lucide-react";
+import { Plus } from "lucide-react";
 import { Button } from "@/shared/components/ui/button";
-import { executionReportsApi } from "@/shared/services/executionReportsApi";
+import RefreshButton from "@/shared/components/RefreshButton";
+import { brokersApi } from "@/shared/services/brokersApi";
 import { getApiErrorMessage } from "@/shared/utils/apiErrors";
-import { displayMoney, displayNumber, reviewModes, pnlTone } from "@/features/journal/hooks/useReviewWorkspace.js";
-import { usePlatform } from '@/shared/context/platform';
+import { useLivePositionSummary } from "@/shared/hooks/useLivePositionsPnL";
+import { useSetPageActions } from "@/shared/hooks/useSetPageActions";
+import { usePlatform } from "@/shared/context/platform";
+import { useNotifications } from "@/shared/hooks/useNotifications";
+import ExecutionPnlSummary from "../components/ExecutionPnlSummary";
+import OverviewReview from "../components/OverviewReview";
+import { OverviewAttention, OverviewStatus } from "../components/OverviewStatus";
+import { OverviewActivity, OverviewWork, OverviewWorkspace } from "../components/OverviewWork";
+import { overviewModes } from "../overviewModes";
+import { useOverviewSnapshot } from "../useOverviewSnapshot";
 
 export default function OverviewPage() {
   const { executionScopes, loading: platformLoading } = usePlatform();
-  const sources = useMemo(() => reviewModes(executionScopes), [executionScopes]);
-  const [reports, setReports] = useState({});
-  const [loading, setLoading] = useState(true);
-  useEffect(() => {
-    const controller = new AbortController();
-    setLoading(true);
-    if (platformLoading) return () => controller.abort();
-    Promise.allSettled(sources.map((source) => executionReportsApi.report({ source: source.value }, controller.signal))).then((responses) => {
-      if (controller.signal.aborted) return;
-      setReports(Object.fromEntries(responses.map((response, index) => [sources[index].value,
-        response.status === "fulfilled" ? { data: response.value.data } : { error: getApiErrorMessage(response.reason, "Could not load results") }])));
-      setLoading(false);
-    });
-    return () => controller.abort();
-  }, [sources, platformLoading]);
+  const { notify } = useNotifications();
+  const liveEnabled = executionScopes.includes("live");
+  const paperEnabled = executionScopes.includes("paper");
+  const { data, error, refreshing, refresh } = useOverviewSnapshot({
+    enabled: !platformLoading, liveEnabled, paperEnabled,
+  });
+  const [reconnectingId, setReconnectingId] = useState(null);
+  const actions = useMemo(() => <>
+    <RefreshButton onClick={refresh} loading={refreshing} disabled={platformLoading} label="Refresh overview" />
+    <Button size="sm" asChild>
+      <Link to="/strategies/create" aria-label="New strategy"><Plus aria-hidden="true" /> <span className="hidden sm:inline">New strategy</span></Link>
+    </Button>
+  </>, [refresh, refreshing, platformLoading]);
+  useSetPageActions(actions);
+
+  const paper = useLivePositionSummary(paperEnabled ? data?.today?.paper_positions : undefined);
+  const live = useLivePositionSummary(liveEnabled ? data?.today?.live_positions : undefined);
+  const terminal = useLivePositionSummary(data?.today?.terminal_positions);
+  const positions = { live, paper, terminal };
+  const modes = overviewModes.filter(({ key }) => key === "terminal" || executionScopes.includes(key));
+  const pnlRows = modes.map((mode) => ({
+    ...mode,
+    realized: data?.today?.[`${mode.key}_realized_pnl`],
+    positions: positions[mode.key],
+  }));
+
+  const reconnect = async (broker) => {
+    try {
+      setReconnectingId(broker.id);
+      const { data } = await brokersApi.connectBroker(broker.id);
+      const url = data?.auth_url || data?.authorization_url;
+      if (url) window.location.href = url;
+      else notify.error("Broker authorization URL unavailable. Reconnect from Broker Connections.");
+    } catch (error) {
+      notify.error(getApiErrorMessage(error, "Could not start broker reconnect."));
+    } finally {
+      setReconnectingId(null);
+    }
+  };
+
   return <div className="page-content">
-    <section className="rounded-xl border border-border bg-card p-3">
-      <p className="text-xs font-medium uppercase tracking-widest text-brand">Your trading workspace</p><h2 className="mt-2 text-xl font-semibold">Research, test, execute, and review.</h2>
-      <p className="mt-3 max-w-2xl text-sm leading-6 text-muted-foreground">Keep your manual terminal, strategy simulations, and live broker execution clearly separated as you develop your ideas.</p>
-      <div className="mt-3 flex flex-wrap gap-3"><Link to="/research"><Button><Brain size={16} className="mr-2" />Start research</Button></Link><Link to="/strategies"><Button variant="outline"><Layers size={16} className="mr-2" />My strategies</Button></Link><Link to="/backtests"><Button variant="outline">Backtesting lab</Button></Link></div>
-    </section>
-    <div className="flex flex-wrap items-center justify-between gap-2"><h2 className="text-lg font-semibold">Execution review</h2><p className="text-xs text-muted-foreground">Recorded closes · last 30 calendar days</p></div>
-    <div className={`grid gap-3 ${sources.length === 2 ? "lg:grid-cols-2" : "lg:grid-cols-3"}`}>{sources.map(({ value, label, icon: Icon, description }) => {
-      const result = reports[value];
-      const summary = result?.data?.summary;
-      return <section key={value} className="rounded-2xl border border-border bg-background/70 p-3">
-        <div className="flex items-center gap-3"><div className="rounded-xl bg-brand/10 p-3 text-brand"><Icon size={20} /></div><h3 className="font-semibold">{label}</h3></div><p className="mt-3 text-xs text-muted-foreground">{description}</p>
-        {result?.error ? <p role="alert" className="mt-3 text-sm text-loss">{result.error}</p> : <><p className={`mt-3 text-2xl font-semibold tabular-nums ${pnlTone(summary?.realized_pnl)}`}>{loading ? "—" : displayMoney(summary?.realized_pnl)}</p><p className="mt-2 text-xs text-muted-foreground">{summary?.closes ?? "—"} closes · {summary?.win_rate == null ? "N/A" : displayNumber(summary.win_rate) + "%"} win rate</p></>}
-        <div className="mt-3 flex gap-3"><Link to={`/reports?source=${value}`} className="inline-flex items-center gap-1 text-sm text-brand hover:text-brand">Report<ArrowUpRight size={15} /></Link><Link to={`/journal?source=${value}`} className="text-sm text-muted-foreground hover:text-foreground">Journal</Link></div>
-      </section>;
-    })}</div>
-    <div className="grid gap-3 sm:grid-cols-2">{executionScopes.includes('paper') && <Link to="/paper" className="flex items-center justify-between rounded-2xl border border-border p-3 hover:bg-card/50"><span className="flex items-center gap-3"><FlaskConical size={20} className="text-success" />Paper execution</span><ArrowUpRight size={18} className="text-muted-foreground" /></Link>}{executionScopes.includes('live') && <Link to='/live/strategies' className="flex items-center justify-between rounded-2xl border border-border p-3 hover:bg-card/50"><span className="flex items-center gap-3"><Radio size={20} className="text-warning" />Live execution</span><ArrowUpRight size={18} className="text-muted-foreground" /></Link>}</div>
+    <OverviewStatus data={data} liveEnabled={liveEnabled} />
+    {error && <div role="alert" className="flex items-center justify-between gap-2 rounded-lg border border-warning/35 bg-warning/5 px-3 py-2 text-xs">
+      <p>{error}{data && " Showing the last available snapshot."}</p>
+      <Button size="sm" variant="outline" disabled={refreshing} onClick={refresh}>Retry</Button>
+    </div>}
+    <OverviewAttention data={data} liveEnabled={liveEnabled} reconnectingId={reconnectingId} onReconnect={reconnect} />
+    <div className="grid items-start gap-3 xl:grid-cols-[minmax(0,1.65fr)_minmax(19rem,1fr)] xl:grid-rows-[auto_auto_1fr]">
+      <div className="min-w-0 xl:col-start-1 xl:row-start-1">
+        <ExecutionPnlSummary rows={pnlRows} loading={!data && refreshing} day={data?.today?.date} />
+      </div>
+      <div className="min-w-0 xl:col-start-2 xl:row-span-2 xl:row-start-1">
+        <OverviewWork snapshot={data} modes={modes} />
+      </div>
+      <div className="min-w-0 xl:col-start-1 xl:row-span-2 xl:row-start-2">
+        <OverviewActivity snapshot={data} />
+      </div>
+      <div className="min-w-0 xl:col-start-2 xl:row-start-3">
+        <OverviewWorkspace onboarding={data?.onboarding} paperEnabled={paperEnabled} />
+      </div>
+    </div>
+    <OverviewReview day={data?.today?.date} modes={modes} />
   </div>;
 }

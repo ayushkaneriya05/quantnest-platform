@@ -1,6 +1,6 @@
 import logging
 from io import BytesIO
-from typing import cast
+from typing import Any, cast
 
 
 import qrcode
@@ -22,6 +22,36 @@ from .auth_views import AuthActionMixin, LoginThrottle, SecurityActionThrottle
 
 
 logger = logging.getLogger(__name__)
+
+
+def _verify_reauth(user: User, data, *, require_confirmation: str = "") -> str | None:
+    """Verify current user identity before sensitive security or account-lifecycle actions.
+
+    Password accounts verify via password. OAuth-only accounts (unusable password)
+    verify via confirmed TOTP/backup code when 2FA is active, or explicit email confirmation.
+    Returns an error string if verification fails, otherwise None.
+    """
+    if user.has_usable_password():
+        password = data.get("password")
+        if not isinstance(password, str) or not password:
+            return "Password verification is required."
+        if not user.check_password(password):
+            return "Incorrect password."
+        return None
+    device = user.totpdevice_set.filter(confirmed=True).first()
+    if device is not None:
+        raw_code = data.get("otp_token") or data.get("backup_code")
+        code = str(raw_code).strip() if isinstance(raw_code, (str, int)) and not isinstance(raw_code, bool) else ""
+        if not code:
+            return "Two-factor verification code is required."
+        if device.verify_token(code) or BackupCode.verify_code(user, code):
+            return None
+        return "Invalid verification code."
+    if require_confirmation:
+        confirm = str(data.get("confirm_email", "")).strip().lower()
+        if confirm != (user.email or "").strip().lower():
+            return "Enter your account email address to confirm this action."
+    return None
 
 
 
@@ -91,7 +121,13 @@ class TOTPVerifyView(APIView):
         User.objects.select_for_update().get(pk=user.pk)
         token = request.data.get("token")
 
-        if token is None:
+        if isinstance(token, int) and not isinstance(token, bool):
+            token = str(token).strip()
+        elif isinstance(token, str):
+            token = token.strip()
+        else:
+            token = ""
+        if not token:
             return Response(
                 {"error": "Token is required."},
                 status=status.HTTP_400_BAD_REQUEST,
@@ -113,11 +149,19 @@ class TOTPVerifyView(APIView):
 
             # Generate backup codes
             BackupCode.objects.filter(user=user).delete()  # Clear old codes
-            code_pairs = BackupCode.generate_codes(count=10)
-            for _, code_hash in code_pairs:
-                BackupCode.objects.create(user=user, code_hash=code_hash)
+            code_pairs = BackupCode.generate_codes(count=10, user_id=user.pk)
+            BackupCode.objects.bulk_create(
+                [BackupCode(user=user, code_hash=code_hash) for _, code_hash in code_pairs]
+            )
 
             raw_codes = [pair[0] for pair in code_pairs]
+
+            from audit.services import AuditService
+            AuditService.log_action(
+                user, "UPDATE", user, request=request,
+                actor_name=user.get_username(),
+                reason="Enabled two-factor authentication (TOTP)",
+            )
 
             return Response(
                 {
@@ -141,21 +185,10 @@ class TOTPDisableView(APIView):
 
     @transaction.atomic
     def post(self, request, *args, **kwargs):
-        user = request.user
-        User.objects.select_for_update().get(pk=user.pk)
-        password = request.data.get("password")
-
-        if not password:
-            return Response(
-                {"error": "Password is required to disable 2FA."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        if not user.check_password(password):
-            return Response(
-                {"error": "Incorrect password."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+        user = User.objects.select_for_update().get(pk=request.user.pk)
+        auth_error = _verify_reauth(user, request.data)
+        if auth_error:
+            return Response({"error": auth_error}, status=status.HTTP_400_BAD_REQUEST)
 
         for device in devices_for_user(user):
             device.delete()
@@ -166,6 +199,13 @@ class TOTPDisableView(APIView):
 
         # Clean up backup codes
         BackupCode.objects.filter(user=user).delete()
+
+        from audit.services import AuditService
+        AuditService.log_action(
+            user, "UPDATE", user, request=request,
+            actor_name=user.get_username(),
+            reason="Disabled two-factor authentication (TOTP)",
+        )
 
         return Response(
             {"success": "2FA has been disabled."},
@@ -186,28 +226,31 @@ class BackupCodesRegenerateView(APIView):
 
     @transaction.atomic
     def post(self, request):
-        user = request.user
-        User.objects.select_for_update().get(pk=user.pk)
+        user = User.objects.select_for_update().get(pk=request.user.pk)
         if not user.is_2fa_enabled:
             return Response(
                 {"error": "2FA is not enabled."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        password = request.data.get("password")
-        if not password or not user.check_password(password):
-            return Response(
-                {"error": "Password verification required."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+        auth_error = _verify_reauth(user, request.data)
+        if auth_error:
+            return Response({"error": auth_error}, status=status.HTTP_400_BAD_REQUEST)
 
         # Delete old codes and generate new ones
         BackupCode.objects.filter(user=user).delete()
-        code_pairs = BackupCode.generate_codes(count=10)
-        for _, code_hash in code_pairs:
-            BackupCode.objects.create(user=user, code_hash=code_hash)
+        code_pairs = BackupCode.generate_codes(count=10, user_id=user.pk)
+        BackupCode.objects.bulk_create(
+            [BackupCode(user=user, code_hash=code_hash) for _, code_hash in code_pairs]
+        )
 
         raw_codes = [pair[0] for pair in code_pairs]
+        from audit.services import AuditService
+        AuditService.log_action(
+            user, "UPDATE", user, request=request,
+            actor_name=user.get_username(),
+            reason="Regenerated 2FA backup recovery codes",
+        )
         return Response({"backup_codes": raw_codes}, status=status.HTTP_200_OK)
 
 
@@ -223,7 +266,7 @@ class UserProfileView(generics.RetrieveUpdateAPIView):
     permission_classes = [IsAuthenticated]
     throttle_classes = [throttling.UserRateThrottle]
 
-    def get_object(self):
+    def get_object(self) -> Any:
         return cast(User, self.request.user)
 
     def update(self, request, *args, **kwargs):
@@ -231,10 +274,15 @@ class UserProfileView(generics.RetrieveUpdateAPIView):
         old_avatar = user.avatar
         response = super().update(request, *args, **kwargs)
         if old_avatar and old_avatar != user.avatar:
-            try:
-                transaction.on_commit(lambda: old_avatar.storage.delete(old_avatar.name))
-            except OSError:
-                logger.exception("Failed to delete replaced avatar")
+            storage, old_name = old_avatar.storage, old_avatar.name
+
+            def _delete_replaced_avatar():
+                try:
+                    storage.delete(old_name)
+                except OSError:
+                    logger.exception("Failed to delete replaced avatar %s", old_name)
+
+            transaction.on_commit(_delete_replaced_avatar)
         return response
 
 
@@ -243,7 +291,7 @@ class DeleteAvatarView(APIView):
 
     def post(self, request):
         user = request.user
-        
+
         if not user.avatar:
             return Response(
                 {"detail": "No avatar to delete."},
@@ -255,16 +303,9 @@ class DeleteAvatarView(APIView):
             user.avatar = None
             user.save(update_fields=["avatar"])
             return Response({"detail": "Avatar deleted."}, status=status.HTTP_200_OK)
-        except Exception as e:
-            logger.error("Failed to delete avatar: %s", e)
-            return Response({"detail": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-
-
-# ──────────────────────────────────────────────
-# Subscription
-# ──────────────────────────────────────────────
-
-
+        except OSError:
+            logger.exception("Failed to delete avatar for user=%s", user.pk)
+            return Response({"detail": "Could not delete avatar right now."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
 # ──────────────────────────────────────────────
@@ -295,7 +336,7 @@ class AccountPreflightView(APIView):
             "can_shutdown": not any(exposure.values()) and not automatic_renewal,
             "active_paper_accounts": PaperAccount.objects.filter(user=user, sessions__status__in=['RUNNING', 'PAUSED', 'STOPPING']).distinct().count(),
             "active_broker_connections": BrokerCredential.objects.filter(user=user, is_active=True).count(),
-            "running_backtests": BacktestRun.objects.filter(user=user, status__in=['PENDING', 'RUNNING']).count(),
+            "running_backtests": BacktestRun.objects.filter(user=user, status__in=['PENDING', 'QUEUED', 'RUNNING']).count(),
         })
 
 
@@ -303,10 +344,24 @@ class AccountDeactivateView(APIView):
     """Deactivate user account (set is_active=False)."""
 
     permission_classes = [IsAuthenticated]
+    throttle_classes = [SecurityActionThrottle]
 
     def post(self, request):
+        user = User.objects.get(pk=request.user.pk)
+        auth_error = _verify_reauth(user, request.data, require_confirmation="DEACTIVATE")
+        if auth_error:
+            return Response({"error": auth_error}, status=status.HTTP_400_BAD_REQUEST)
+        from django.db import transaction
+        from audit.services import AuditService
         from users.privacy import shutdown_account
-        shutdown_account(request.user)
+        with transaction.atomic():
+            actor_label = user.get_username()
+            shutdown_account(user)
+            AuditService.log_action(
+                user, "UPDATE", user, request=request,
+                actor_name=actor_label,
+                reason="Deactivated user account",
+            )
 
         response = Response(
             {"detail": "Account deactivated successfully."},
@@ -320,10 +375,23 @@ class AccountDeleteView(APIView):
     """Permanently delete user account."""
 
     permission_classes = [IsAuthenticated]
+    throttle_classes = [SecurityActionThrottle]
 
     def delete(self, request):
+        user = User.objects.get(pk=request.user.pk)
+        auth_error = _verify_reauth(user, request.data, require_confirmation="DELETE")
+        if auth_error:
+            return Response({"error": auth_error}, status=status.HTTP_400_BAD_REQUEST)
+        from django.db import transaction
+        from audit.services import AuditService
         from users.privacy import shutdown_account
-        shutdown_account(request.user, erase=True)
+        with transaction.atomic():
+            shutdown_account(user, erase=True)
+            AuditService.log_action(
+                user, "DELETE", user, request=request,
+                actor_name=f"deleted_user_{user.pk}",
+                reason="Deleted user account and erased sign-in identity",
+            )
 
         response = Response(
             {"detail": "Account disabled and sign-in identity erased. Required payment and execution records are retained."},

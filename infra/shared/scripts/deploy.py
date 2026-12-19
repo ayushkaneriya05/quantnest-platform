@@ -73,17 +73,20 @@ def deploy(root, mode, *, build=False, profiles=()):
         [*command, "--profile", "*", "config", "--services"],
         cwd=root, capture_output=True, text=True, timeout=30, check=True,
     ).stdout.split()
-    producers = sorted(set(all_services) - set(DATA_SERVICES))
-    run("stop", *producers)
-    # Data-service configuration can recreate PostgreSQL or Redis. Quiesce
-    # their clients first, then initialize/migrate against the ready services.
-    run("up", "-d", "--wait", *DATA_SERVICES)
-    run("run", "--rm", "--no-deps", "api", "python", "manage.py", "migrate", "--noinput")
-    run("run", "--rm", "--no-deps", "api", "python", "manage.py", "setup_timescale")
+    data_services = [svc for svc in DATA_SERVICES if svc in all_services]
+    producers = sorted(set(all_services) - set(data_services))
+    run("--profile", "*", "stop", *producers)
+    # Data-service configuration can recreate PostgreSQL, PgBouncer, or Redis.
+    # Start data services first, then run schema/Timescale/static migrations directly against Postgres.
+    run("up", "-d", "--wait", *data_services)
+    run("run", "--rm", "--no-deps", "-e", "DB_HOST=postgres", "-e", "DB_PORT=5432", "api", "python", "manage.py", "migrate", "--noinput")
+    run("run", "--rm", "--no-deps", "-e", "DB_HOST=postgres", "-e", "DB_PORT=5432", "api", "python", "manage.py", "setup_timescale")
     run("run", "--rm", "--no-deps", "api", "python", "manage.py", "configure_site")
     run("run", "--rm", "--no-deps", "api", "python", "manage.py", "collectstatic", "--noinput")
+    # Staged rollout: verify API readiness first before bringing up ingress and workers.
+    run("up", "-d", "--wait", "--wait-timeout", "120", "api")
     run("up", "-d", "--wait", "--wait-timeout", "180", "--remove-orphans")
-    print("Stack started. Run diagnostics and review execution sessions.")
+    print("Stack started with staged readiness checks. Run diagnostics and review execution sessions.")
 
 
 def main():

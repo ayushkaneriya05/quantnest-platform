@@ -24,6 +24,7 @@ import { getApiErrorMessage } from "@/shared/utils/apiErrors";
 import { statusTone } from "@/shared/constants/statusColors";
 import { customConfirm } from "@/shared/components/ui/custom-dialog";
 import { useLivePositionSummary } from "@/shared/hooks/useLivePositionsPnL";
+import LiveSyncStatus from "@/features/live/components/LiveSyncStatus.jsx";
 
 export default function PaperDeployments() {
   const navigate = useNavigate();
@@ -43,7 +44,8 @@ export default function PaperDeployments() {
   const [versionSession, setVersionSession] = useState(null);
   const [costSession, setCostSession] = useState(null);
   usePageTitle({ title: "Paper deployments", subtitle: "Manage strategy sessions, capital and deployed versions" });
-  usePaperTradingWebSocket();
+  const wsState = usePaperTradingWebSocket();
+  const isPaperConnected = Boolean(wsState?.isConnected ?? true);
   const lastMessage = usePaperTradingUpdate();
   const { page, pageSize, setPage, setPageSize, accept } = usePagination(status, "deployments");
 
@@ -75,10 +77,11 @@ export default function PaperDeployments() {
     await loadData();
   });
   const actions = useMemo(() => <>
+    <LiveSyncStatus isConnected={isPaperConnected} />
     <Button variant="outline" onClick={() => navigate("/paper/capital")}><Wallet className="mr-2 h-4 w-4" />Wallet</Button>
     <Button onClick={() => navigate("/strategies")}><FlaskConical className="mr-2 h-4 w-4" />Deploy strategy</Button>
     <RefreshButton onClick={refresh} label="Refresh paper deployments" disabled={refreshing} loading={refreshing} />
-  </>, [navigate, refresh, refreshing]);
+  </>, [isPaperConnected, navigate, refresh, refreshing]);
   useSetPageActions(actions);
 
   const unrealizedByAccount = Object.fromEntries(Object.entries(valuation.by_account).map(([id, value]) => [id, Number(value.unrealized_pnl)]));

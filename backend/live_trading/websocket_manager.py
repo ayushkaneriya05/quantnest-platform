@@ -1,5 +1,6 @@
 """One supervised scan owns broker sockets, authentication changes and retry backoff."""
 import logging
+import threading
 import time
 from functools import partial
 
@@ -8,9 +9,21 @@ from django.db import close_old_connections
 from django.utils import timezone
 
 from brokers.services import BrokerService
-from .order_processor import apply_order_observation
+from execution.order_reports import ACTIVE
+from .order_processor import apply_order_observation, reconcile_orders
 
 logger = logging.getLogger(__name__)
+
+
+def _reconcile_on_reconnect(credential) -> None:
+    """Catch any broker fills/rejections missed during a WebSocket outage."""
+    close_old_connections()
+    try:
+        reconcile_orders(credential)
+    except Exception:
+        logger.warning("Reconnect order reconciliation failed credential=%s", credential.pk, exc_info=True)
+    finally:
+        close_old_connections()
 
 
 def _handle_order_update(credential, data: dict):
@@ -30,9 +43,28 @@ class WebSocketConnectionManager:
 
     def sync_connections(self):
         from brokers.models import BrokerCredential, BrokerSession
+        from live_trading.models import LiveOrder, LivePosition, TradingSession
 
         close_old_connections()
-        credentials = {row.pk: row for row in BrokerCredential.objects.filter(is_active=True, is_verified=True)}
+        # Only maintain broker order streams for credentials with active sessions,
+        # working orders, or open positions; auto-disconnect idle credentials.
+        active_cred_ids = set(
+            TradingSession.objects.exclude(status="STOPPED")
+            .filter(broker_credential__isnull=False)
+            .values_list("broker_credential_id", flat=True)
+        )
+        active_cred_ids.update(
+            LiveOrder.objects.filter(status__in=ACTIVE, broker_credential__isnull=False)
+            .values_list("broker_credential_id", flat=True)
+        )
+        active_cred_ids.update(
+            LivePosition.objects.filter(quantity__gt=0, broker_credential__isnull=False)
+            .values_list("broker_credential_id", flat=True)
+        )
+        credentials = {
+            row.pk: row
+            for row in BrokerCredential.objects.filter(pk__in=active_cred_ids, is_active=True, is_verified=True)
+        }
         sessions = dict(BrokerSession.objects.filter(
             credential_id__in=credentials, is_valid=True, token_expiry__gt=timezone.now()
         ).order_by("credential_id", "-created_at").distinct("credential_id").values_list("credential_id", "pk"))
@@ -51,7 +83,7 @@ class WebSocketConnectionManager:
                     self.stop_connection(credential_id)
                 health = {"status": "authentication_required", "broker_session_id": None,
                           "reconnect_attempts": 0, "last_error": "No valid broker session"}
-            elif connection and connection.is_connected and connection.is_subscribed and not renewed:
+            elif connection and getattr(connection, "is_healthy", connection.is_connected and connection.is_subscribed) and not renewed:
                 health.update(status="connected", last_heartbeat=timezone.now().isoformat())
                 if now - health.get("connected_since", now) >= 120:
                     health["reconnect_attempts"] = 0
@@ -72,6 +104,12 @@ class WebSocketConnectionManager:
                         self.connections[credential_id] = connection
                         health.update(status="connected", connected_since=time.time(),
                                       last_heartbeat=timezone.now().isoformat(), last_error=None)
+                        threading.Thread(
+                            target=_reconcile_on_reconnect,
+                            args=(credential,),
+                            name=f"broker-reconcile-{credential_id}",
+                            daemon=True,
+                        ).start()
                     except Exception as exc:
                         if connection:
                             connection.disconnect()

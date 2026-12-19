@@ -1,5 +1,5 @@
 import { LoaderMark } from '@/shared/components/ui/global-loader';
-import { formatNumber } from "@/shared/utils/formatters";
+import { formatNumber, formatDateInput } from "@/shared/utils/formatters";
 /**
  * BacktestSetup — Professional backtest configuration form.
  * Step-grouped wizard-style layout with strategy info preview.
@@ -74,7 +74,7 @@ export default function BacktestSetup() {
     name: "",
     strategy: preSelectedStrategy,
     start_date: "2024-01-01",
-    end_date: new Date().toISOString().split("T")[0],
+    end_date: formatDateInput(new Date()),
     initial_capital: 100000,
     slippage_pct: 0.05,
     charge_profile: "",
@@ -121,10 +121,17 @@ export default function BacktestSetup() {
       return;
     }
 
+    if (!(Number(formData.initial_capital) > 0) || !Number.isFinite(Number(formData.slippage_pct)) || Number(formData.slippage_pct) < 0) {
+      notify.error("Enter a positive initial capital and valid non-negative slippage.");
+      return;
+    }
+
     try {
       setLoading(true);
       const payload = {
         ...formData,
+        initial_capital: Number(formData.initial_capital),
+        slippage_pct: Number(formData.slippage_pct),
         charge_profile:
           formData.include_charges && chargeProfileId
             ? chargeProfileId
@@ -341,9 +348,10 @@ export default function BacktestSetup() {
                 </Label>
                 <Input
                   type="number"
+                  min="1"
                   value={formData.initial_capital}
                   onChange={(e) =>
-                    handleChange("initial_capital", parseFloat(e.target.value))
+                    handleChange("initial_capital", e.target.value === "" ? "" : Number(e.target.value))
                   }
                   className="bg-secondary/80 border-border text-foreground font-mono"
                 />
@@ -354,10 +362,11 @@ export default function BacktestSetup() {
                 </Label>
                 <Input
                   type="number"
+                  min="0"
                   step="0.01"
                   value={formData.slippage_pct}
                   onChange={(e) =>
-                    handleChange("slippage_pct", parseFloat(e.target.value))
+                    handleChange("slippage_pct", e.target.value === "" ? "" : Number(e.target.value))
                   }
                   className="bg-secondary/80 border-border text-foreground font-mono"
                 />

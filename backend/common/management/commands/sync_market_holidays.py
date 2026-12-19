@@ -2,7 +2,7 @@
 from datetime import date, datetime, time
 import logging
 
-import pandas as pd
+import numpy as np
 import pandas_market_calendars as mcal
 import requests
 from django.core.management.base import BaseCommand, CommandError
@@ -48,7 +48,8 @@ class Command(BaseCommand):
         holidays = {segment: {} for segment in segments}
 
         if start < current_year:
-            dates = pd.DatetimeIndex(mcal.get_calendar("NSE").holidays().holidays).date
+            calendar_days = mcal.get_calendar("NSE").holidays().kwds["holidays"]
+            dates = np.asarray(calendar_days, dtype="datetime64[D]").tolist()
             historical_end = min(end, current_year - 1)
             if not len(dates) or start < min(dates).year or historical_end > max(dates).year:
                 raise CommandError("Requested historical years are outside the installed NSE library's coverage.")

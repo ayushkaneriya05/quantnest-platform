@@ -18,7 +18,8 @@ export const backtestApi = {
   getRuns: (params = {}, signal) => axiosInstance.get(`${BASE_URL}/runs/`, { params, signal }),
   getSummary: (params = {}, signal) => axiosInstance.get(`${BASE_URL}/runs/summary/`, { params, signal }),
   getRun: (id) => axiosInstance.get(`${BASE_URL}/runs/${id}/`),
-  createRun: (data) => axiosInstance.post(`${BASE_URL}/runs/`, normalizeRunPayload(data)),
+  createRun: (data, key = crypto.randomUUID()) =>
+    axiosInstance.post(`${BASE_URL}/runs/`, normalizeRunPayload(data), { headers: { 'Idempotency-Key': key } }),
   // The first derivative preview can acquire uncached underlying history and
   // expired listings. Subsequent previews reuse those shared data ranges.
   estimateRun: (data) => axiosInstance.post(`${BASE_URL}/runs/estimate/`, normalizeRunPayload(data), { timeout: 180000 }),

@@ -1,5 +1,5 @@
 import PropTypes from 'prop-types';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Maximize2, Minimize2, ChevronDown } from 'lucide-react';
 import { useEnums } from '@/shared/context/EnumsContext';
 import { Badge } from '@/shared/components/ui/badge';
@@ -31,9 +31,19 @@ export default function TerminalBlotter({ positions, orders, onSelect, expanded,
   const { notify } = useNotifications();
   const orderConfig = orderTypes.find((choice) => choice.value === fields.order_type);
   const actionConfig = enums.TerminalPositionAction.find((choice) => choice.value === fields.action);
+  const isDerivative = (inst) => [values.InstrumentType.FUTURE, values.InstrumentType.OPTION].includes(inst?.instrument_type);
+  const sizeMultiplier = (inst) => (isDerivative(inst) ? Number(inst?.lot_size || 1) : 1);
+  useEffect(() => {
+    const activeIds = new Set(orders.map((order) => order.id));
+    setSelected((current) => {
+      const next = current.filter((id) => activeIds.has(id));
+      return next.length === current.length ? current : next;
+    });
+  }, [orders]);
   const open = (kind, row, action = values.TerminalPositionAction.REDUCE) => {
     setEditing({ kind, row });
-    setFields({ action, lots: kind === 'order' ? String(row.quantity / row.instrument.lot_size) : '1', order_type: row.order_type,
+    const mult = sizeMultiplier(row.instrument);
+    setFields({ action, lots: kind === 'order' ? String(row.quantity / mult) : String(isDerivative(row.instrument) ? 1 : Number(row.instrument.lot_size || 1)), order_type: row.order_type,
       price: row.price || '', trigger_price: row.trigger_price || '',
       stop_loss: row.stop_loss || '', take_profit: row.take_profit || '' });
   };
@@ -55,14 +65,14 @@ export default function TerminalBlotter({ positions, orders, onSelect, expanded,
       stop_loss: fields.stop_loss || null, take_profit: fields.take_profit || null }));
     if (kind === 'order') {
       const data = {};
-      for (const key of ['price', 'trigger_price']) if (String(fields[key] || '') !== String(row[key] || '')) data[key] = fields[key] || null;
+      for (const key of ['price', 'trigger_price', 'stop_loss', 'take_profit']) if (String(fields[key] || '') !== String(row[key] || '')) data[key] = fields[key] || null;
       if (fields.order_type !== row.order_type) data.order_type = fields.order_type;
-      const quantity = Number(fields.lots) * row.instrument.lot_size;
+      const quantity = Number(fields.lots) * sizeMultiplier(row.instrument);
       if (quantity !== row.quantity) data.quantity = quantity;
       return act(() => api.patch('/trading/orders/' + row.id + '/', data));
     }
     return act(() => terminalApi.positionAction(row.id, { action: fields.action,
-      quantity: Number(fields.lots) * row.instrument.lot_size }));
+      quantity: Number(fields.lots) * sizeMultiplier(row.instrument) }));
   };
   const field = (key, label) => <label className="block space-y-1 text-sm">{label}<Input type="number" min="0" step={editing.row.instrument.tick_size}
     value={fields[key]} onChange={(e) => setFields((current) => ({ ...current, [key]: e.target.value }))} /></label>;
@@ -130,12 +140,13 @@ export default function TerminalBlotter({ positions, orders, onSelect, expanded,
         {editing.kind === 'protection' ? <>{field('stop_loss', 'Stop loss')}{field('take_profit', 'Take profit')}<p className="text-xs text-muted-foreground">Leave a field empty to remove that protection. Existing profitable stops can move beyond entry.</p></> : editing.kind === 'order' ? <>
           <label className="block text-sm">Type<Select value={fields.order_type} onValueChange={(value) => setFields((current) => ({ ...current, order_type: value }))}><SelectTrigger aria-label="Order type" className="mt-1"><SelectValue /></SelectTrigger>
             <SelectContent>{orderTypes.map((choice) => <SelectItem key={choice.value} value={choice.value}>{choice.label}</SelectItem>)}</SelectContent></Select></label>
-            <label className="block text-sm">{![values.InstrumentType.FUTURE, values.InstrumentType.OPTION].includes(editing.row.instrument.instrument_type) ? 'Units' : 'Lots'}<Input required type="number" min="1" step="1" value={fields.lots} onChange={(e) => setFields((current) => ({ ...current, lots: e.target.value }))} /></label>
+            <label className="block text-sm">{!isDerivative(editing.row.instrument) ? 'Units' : 'Lots'}<Input required type="number" min={isDerivative(editing.row.instrument) ? 1 : Number(editing.row.instrument.lot_size || 1)} step={isDerivative(editing.row.instrument) ? 1 : Number(editing.row.instrument.lot_size || 1)} value={fields.lots} onChange={(e) => setFields((current) => ({ ...current, lots: e.target.value }))} /></label>
           {orderConfig?.requires_price && field('price', 'Limit price')}{orderConfig?.requires_trigger && field('trigger_price', 'Trigger price')}
+          {field('stop_loss', 'Stop loss (optional)')}{field('take_profit', 'Take profit (optional)')}
           {editing.row.activated_at && <p className="text-xs text-muted-foreground">Changing the trigger rearms this stop-limit order.</p>}</> : <>
           <label className="block text-sm">Action<Select value={fields.action} onValueChange={(value) => setFields((current) => ({ ...current, action: value }))}><SelectTrigger aria-label="Position action" className="mt-1"><SelectValue /></SelectTrigger><SelectContent>
             {enums.TerminalPositionAction.map((choice) => <SelectItem key={choice.value} value={choice.value}>{choice.label}</SelectItem>)}</SelectContent></Select></label>
-          {actionConfig?.requires_quantity && <label className="block text-sm">{![values.InstrumentType.FUTURE, values.InstrumentType.OPTION].includes(editing.row.instrument.instrument_type) ? 'Units' : 'Lots'}{fields.action === values.TerminalPositionAction.REVERSE ? ' in the new direction' : ''}<Input type="number" step="1" min="1" value={fields.lots} onChange={(e) => setFields((current) => ({ ...current, lots: e.target.value }))} required /></label>}
+          {actionConfig?.requires_quantity && <label className="block text-sm">{!isDerivative(editing.row.instrument) ? 'Units' : 'Lots'}{fields.action === values.TerminalPositionAction.REVERSE ? ' in the new direction' : ''}<Input type="number" step={isDerivative(editing.row.instrument) ? 1 : Number(editing.row.instrument.lot_size || 1)} min={isDerivative(editing.row.instrument) ? 1 : Number(editing.row.instrument.lot_size || 1)} value={fields.lots} onChange={(e) => setFields((current) => ({ ...current, lots: e.target.value }))} required /></label>}
           <p className="text-sm text-muted-foreground">{fields.action === values.TerminalPositionAction.REVERSE ? 'This closes the existing exposure and opens the specified amount in the opposite direction.' : 'A simulated market order will use the next eligible observed price.'}</p></>}
         <Button type="submit" disabled={busy} className="w-full">{busy ? 'Applying…' : 'Confirm'}</Button>
       </form>}

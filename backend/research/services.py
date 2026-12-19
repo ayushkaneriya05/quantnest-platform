@@ -43,7 +43,7 @@ def accept_run(user, data, raw_data):
         session = get_object_or_404(ResearchSession, pk=data["session"], user=user) if data.get("session") else None
         if session and session.runs.filter(status__in=ACTIVE_RUN_STATUSES).exists():
             raise ValidationError('Wait for this conversation to finish or cancel its active turn.')
-        context = resolve_context(user, data, session.context if session else None)
+        context = resolve_context(user, data, session.context if session else None, freeze_universe=data["mode"] == "SCREEN")
         context["refresh"] = data["refresh"]
         context["_request_hash"] = hash_payload(raw_data)
 
@@ -63,11 +63,9 @@ def accept_run(user, data, raw_data):
             if not context["instrument_ids"]:
                 raise ValidationError("Select a watchlist or instruments to screen.")
             screen = screen_configuration(data["screen"])
-            group = screen["rule_groups"][0]
             context["screen"] = {
                 "timeframe": screen["time_rule"]["candle_timeframe"],
-                "logical_operator": group["logical_operator"],
-                "conditions": group["rules"],
+                "condition": screen["rule_groups"][0]["condition"],
             }
             context["timeframe"] = context["screen"]["timeframe"]
         if not session:
@@ -90,7 +88,10 @@ def accept_run(user, data, raw_data):
         reserve_usage(
             user, feature, f"research:{data['request_id']}", {"request": raw_data}, resource=run, policy=policy
         )
-        session.context = json_data({key: context[key] for key in SAVED_CONTEXT_FIELDS if key in context})
+        saved_context = {key: context[key] for key in SAVED_CONTEXT_FIELDS if key in context}
+        if context.get("stock_universe"):
+            saved_context["instrument_ids"] = []
+        session.context = json_data(saved_context)
         session.save(update_fields=["context", "kind", "updated_at"])
         publish_run(run)
         queue_compute_work("research.start_research", run.pk)
@@ -158,13 +159,34 @@ def publish_run(run):
     # Progress contains no accumulated artifacts. Clients fetch the new revision once complete.
     data = {
         key: getattr(run, key)
-        for key in ("id", "session_id", "revision", "status", "progress_message", "error_message", 'partial_answer')
+        for key in ("id", "session_id", "mode", "revision", "status", "progress_message", "error_message", 'partial_answer')
     }
     data["session"] = data.pop("session_id")
     user_id = run.user_id
 
     publish_channel_message(f"research_{user_id}", {
         "type": "research.update", "data": {"type": "research.update", "run": data}})
+
+
+def publish_run_delta(run, delta: str) -> None:
+    """Publish incremental markdown token delta without DB writes or quadratic full-text broadcasts."""
+    from common.channels import publish_channel_message_now
+
+    publish_channel_message_now(
+        f"research_{run.user_id}",
+        {
+            "type": "research.update",
+            "data": {
+                "type": "research.delta",
+                "run": {
+                    "id": run.pk,
+                    "session": run.session_id,
+                    "status": run.status,
+                    "partial_delta": delta,
+                },
+            },
+        },
+    )
 
 
 def research_allowance(user):

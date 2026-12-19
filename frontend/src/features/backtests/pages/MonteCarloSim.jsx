@@ -29,6 +29,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/shared/components/ui/select";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/shared/components/ui/dialog";
 import { Badge } from "@/shared/components/ui/badge";
 import {
   Play,
@@ -37,7 +38,6 @@ import {
   BarChart2,
   TrendingDown,
   TrendingUp,
-  X,
 } from "lucide-react";
 import {
   BarChart,
@@ -70,6 +70,7 @@ export default function MonteCarloSim() {
   const [results, setResults] = useState([]);
   const selectedRunId = selectedRun?.id;
   const selectedRunStatus = selectedRun?.status;
+  const hasHistogram = Boolean(selectedRun?.equity_distribution_json);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -192,9 +193,16 @@ export default function MonteCarloSim() {
 
     let active = true;
     setResultsLoading(true);
-    backtestApi.getMonteCarloResults(selectedRunId)
-      .then((response) => {
-        if (active) setResults(response.data || []);
+    Promise.all([
+      backtestApi.getMonteCarloResults(selectedRunId),
+      !hasHistogram ? backtestApi.getMonteCarlo(selectedRunId) : Promise.resolve(null),
+    ])
+      .then(([resultsResponse, detailResponse]) => {
+        if (!active) return;
+        setResults(resultsResponse.data || []);
+        if (detailResponse?.data) {
+          setSelectedRun((current) => (current?.id === selectedRunId ? detailResponse.data : current));
+        }
       })
       .catch((error) => {
         if (active) notify.error(getApiErrorMessage(error, "Failed to load simulation results"));
@@ -204,7 +212,7 @@ export default function MonteCarloSim() {
       });
 
     return () => { active = false; };
-  }, [selectedRunId, selectedRunStatus, notify]);
+  }, [selectedRunId, selectedRunStatus, hasHistogram, notify]);
 
   // Auto-select latest completed run on load
   useEffect(() => {
@@ -286,104 +294,87 @@ export default function MonteCarloSim() {
 
   return (
     <div className="page-content">
-      {/* Simulation Form Modal */}
-      {isModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-3 animate-fadeIn">
-          <div className="bg-card border border-border rounded-xl max-w-lg w-full p-4 shadow-2xl relative">
-            <Button variant="ghost" type="button"
-              onClick={() => setIsModalOpen(false)}
-              className="absolute top-4 right-4"
-            >
-              <X className="h-5 w-5" />
-            </Button>
-            <h3 className="text-foreground text-lg font-bold mb-3">Configure Simulation</h3>
-            <form onSubmit={handleSubmit} className="space-y-3">
+      {/* Accessible Radix Dialog for Simulation Configuration */}
+      <Dialog open={isModalOpen} onOpenChange={setIsModalOpen}>
+        <DialogContent aria-describedby={undefined} className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>Configure Simulation</DialogTitle>
+          </DialogHeader>
+          <form onSubmit={handleSubmit} className="space-y-3">
+            <div className="space-y-2">
+              <Label className="text-muted-foreground">Backtest Run *</Label>
+              {backtestFilterId ? (
+                <div className="p-3 bg-secondary border border-border rounded-md text-foreground font-medium text-sm">
+                  {`Backtest Run #${backtestFilterId}`}
+                </div>
+              ) : (
+                <Select resource="backtests" filters={{ status: "COMPLETED" }} value={formData.backtest_run}
+                  onValueChange={(value) =>
+                    setFormData({ ...formData, backtest_run: value })
+                  }
+                >
+                  <SelectTrigger className="bg-secondary border-border">
+                    <SelectValue placeholder="Select completed backtest" />
+                  </SelectTrigger>
+                  <SelectContent className="bg-card border-border text-foreground" />
+                </Select>
+              )}
+            </div>
+            <div className="grid grid-cols-2 gap-3">
               <div className="space-y-2">
-                <Label className="text-muted-foreground">Backtest Run *</Label>
-                {backtestFilterId ? (
-                  <div className="p-3 bg-secondary border border-border rounded-md text-foreground font-medium text-sm">
-                    { `Backtest Run #${backtestFilterId}`}
-                  </div>
+                <Label className="text-muted-foreground">Simulations</Label>
+                <Input
+                  type="number"
+                  min={100}
+                  step={100}
+                  value={formData.num_simulations}
+                  onChange={(e) =>
+                    setFormData({
+                      ...formData,
+                      num_simulations: parseInt(e.target.value, 10) || 0,
+                    })
+                  }
+                  className="bg-secondary border-border text-foreground"
+                />
+              </div>
+              <div className="space-y-2">
+                <Label className="text-muted-foreground">Central Outcome Range</Label>
+                <Select
+                  value={formData.confidence_level.toString()}
+                  onValueChange={(value) =>
+                    setFormData({
+                      ...formData,
+                      confidence_level: parseFloat(value),
+                    })
+                  }
+                >
+                  <SelectTrigger className="bg-secondary border-border">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent className="bg-card border-border text-foreground">
+                    <SelectItem value="0.9">90% of outcomes</SelectItem>
+                    <SelectItem value="0.95">95% of outcomes</SelectItem>
+                    <SelectItem value="0.99">99% of outcomes</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <Button type="button" variant="outline" onClick={() => setIsModalOpen(false)}>
+                Cancel
+              </Button>
+              <Button variant="default" type="submit" disabled={submitting}>
+                {submitting ? (
+                  <LoaderMark className="h-4 w-4 mr-1" />
                 ) : (
-                  <Select resource="backtests" filters={{ status: "COMPLETED" }} value={formData.backtest_run}
-                    onValueChange={(value) =>
-                      setFormData({ ...formData, backtest_run: value })
-                    }
-                  >
-                    <SelectTrigger className="bg-secondary border-border">
-                      <SelectValue placeholder="Select completed backtest" />
-                    </SelectTrigger>
-                    <SelectContent className="bg-card border-border text-foreground">
-
-                    </SelectContent>
-                  </Select>
+                  <Play className="h-4 w-4 mr-1" />
                 )}
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div className="space-y-2">
-                  <Label className="text-muted-foreground">Simulations</Label>
-                  <Input
-                    type="number"
-                    min={100}
-                    step={100}
-                    value={formData.num_simulations}
-                    onChange={(e) =>
-                      setFormData({
-                        ...formData,
-                        num_simulations: parseInt(e.target.value, 10) || 0,
-                      })
-                    }
-                    className="bg-secondary border-border text-foreground"
-                  />
-                </div>
-                <div className="space-y-2">
-                    <Label className="text-muted-foreground">Central Outcome Range</Label>
-                  <Select
-                    value={formData.confidence_level.toString()}
-                    onValueChange={(value) =>
-                      setFormData({
-                        ...formData,
-                        confidence_level: parseFloat(value),
-                      })
-                    }
-                  >
-                    <SelectTrigger className="bg-secondary border-border">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent className="bg-card border-border text-foreground">
-                      <SelectItem value="0.9">90% of outcomes</SelectItem>
-                      <SelectItem value="0.95">95% of outcomes</SelectItem>
-                      <SelectItem value="0.99">99% of outcomes</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-              </div>
-              <div className="flex justify-end gap-2 pt-2">
-                <Button
-                  type="button"
-                  variant="outline"
-                  onClick={() => setIsModalOpen(false)}
-                  className=""
-                >
-                  Cancel
-                </Button>
-                <Button variant="default"
-                  type="submit"
-
-                  disabled={submitting}
-                >
-                  {submitting ? (
-                    <LoaderMark className="h-4 w-4 mr-1" />
-                  ) : (
-                    <Play className="h-4 w-4 mr-1" />
-                  )}
-                  {submitting ? "Starting…" : "Run Simulation"}
-                </Button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
+                {submitting ? "Starting…" : "Run Simulation"}
+              </Button>
+            </div>
+          </form>
+        </DialogContent>
+      </Dialog>
 
       {/* Side-by-Side (Split Panel Layout) */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
@@ -435,7 +426,7 @@ export default function MonteCarloSim() {
                           {mc.status}
                         </Badge>
                       </div>
-                      {["PENDING", "QUEUED"].includes(mc.status) && (
+                      {["PENDING", "QUEUED", "RUNNING"].includes(mc.status) && (
                         <div className="flex justify-end gap-2 mt-2">
                           <Button size="sm" variant="outline" className="text-xs" disabled={startingRunId === mc.id}
                             onClick={(event) => { event.stopPropagation(); handleCancel(mc); }}>Cancel</Button>
@@ -595,6 +586,7 @@ export default function MonteCarloSim() {
                             fill="hsl(var(--chart-line))"
                             radius={[3, 3, 0, 0]}
                             fillOpacity={0.85}
+                            isAnimationActive={false}
                           />
                         </BarChart>
                       </ResponsiveContainer>

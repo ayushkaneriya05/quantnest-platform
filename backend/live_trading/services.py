@@ -11,6 +11,7 @@ from django.utils.dateparse import parse_datetime
 from brokers.models import BrokerCredential, BrokerSession
 from brokers.services import BrokerService
 from common.enums import OrderStatus, NotificationType
+from common.list_filters import day_bounds
 from execution.order_reports import ACTIVE
 from notifications.services import NotificationService
 from execution.lifecycle import request_session_refresh
@@ -26,27 +27,33 @@ class LiveExecutionService:
     """
 
     @staticmethod
-    @transaction.atomic
     def update_allocation(allocation, allocation_amount: Decimal):
         if not allocation:
             raise ValueError('Allocation not found')
+        # Perform external broker funds sync BEFORE acquiring DB row locks.
         funds = LiveExecutionService.sync_funds(allocation.broker_credential)
-        BrokerCredential.objects.select_for_update().get(pk=allocation.broker_credential_id)
-        allocation = LiveStrategyAllocation.objects.select_for_update().get(pk=allocation.pk)
-        values = LiveExecutionService._allocation_terms(allocation.broker_credential, funds,
-            allocation_amount, exclude_id=allocation.pk)
-        committed = max(allocation.margin_used + allocation.reserved_capital - allocation.realized_pnl, Decimal('0'))
-        if values['allocated_capital'] < committed:
-            raise ValueError('Allocation cannot be reduced below committed position and order capital')
-        from execution.models import Command
-        from execution.repository import enqueue
-        from common.enums import ExecutionMode, ExecutionCommandType
-        if Command.objects.filter(mode=ExecutionMode.LIVE, account_id=allocation.broker_credential_id,
-                applied_at__isnull=True, payload__has_key='allocation_changes').exists():
-            raise ValueError('Wait for the previous capital change to finish.')
-        enqueue(ExecutionMode.LIVE, allocation.broker_credential_id, ExecutionCommandType.REFRESH,
-            {'session_id': allocation.session.pk, 'allocation_changes': values})
-        return allocation
+        with transaction.atomic():
+            BrokerCredential.objects.select_for_update().get(pk=allocation.broker_credential_id)
+            allocation = LiveStrategyAllocation.objects.select_for_update().get(pk=allocation.pk)
+            values = LiveExecutionService._allocation_terms(
+                allocation.broker_credential, funds, allocation_amount, exclude_id=allocation.pk
+            )
+            committed = max(allocation.margin_used + allocation.reserved_capital - allocation.realized_pnl, Decimal('0'))
+            if values['allocated_capital'] < committed:
+                raise ValueError('Allocation cannot be reduced below committed position and order capital')
+            from execution.models import Command
+            from execution.repository import enqueue
+            from common.enums import ExecutionMode, ExecutionCommandType
+            if Command.objects.filter(
+                mode=ExecutionMode.LIVE, account_id=allocation.broker_credential_id,
+                applied_at__isnull=True, payload__has_key='allocation_changes',
+            ).exists():
+                raise ValueError('Wait for the previous capital change to finish.')
+            enqueue(
+                ExecutionMode.LIVE, allocation.broker_credential_id, ExecutionCommandType.REFRESH,
+                {'session_id': allocation.session.pk, 'allocation_changes': values},
+            )
+            return allocation
 
 
     @staticmethod
@@ -61,9 +68,8 @@ class LiveExecutionService:
         return {"allocated_capital": amount, "broker_equity_reference": equity}
 
     @staticmethod
-    @transaction.atomic
     def deploy_session(user, strategy, version, allocation_amount: Decimal, broker_credential):
-        """Admit and create one strategy/broker deployment atomically."""
+        """Validate & sync broker funds outside DB locks, then admit deployment atomically."""
         from execution.lifecycle import require_execution_scope
         from common.enums import ExecutionScope
         from strategies.models import Strategy
@@ -73,33 +79,35 @@ class LiveExecutionService:
             raise ValueError("Select your own active user account, strategy and broker account.")
         if version.strategy_id != strategy.pk:
             raise ValueError("Select a saved version of this strategy.")
-        broker_credential = BrokerCredential.objects.select_for_update().get(pk=broker_credential.pk)
-        strategy = Strategy.objects.select_for_update().get(pk=strategy.pk)
-        if strategy.status != "ACTIVE" or not strategy.live_trading_enabled:
-            raise ValueError("Activate this strategy and enable Live trading before deployment.")
-        if LiveStrategyAllocation.objects.filter(strategy=strategy, broker_credential=broker_credential).exists():
-            raise ValueError("A live deployment already exists for this strategy and broker account. Manage the existing session.")
         StrategyDeploymentService.validate_snapshot(version.config_snapshot, "live")
+        # Perform external broker session check & funds sync BEFORE acquiring DB row locks.
         BrokerService.ensure_session(broker_credential)
         funds = LiveExecutionService.sync_funds(broker_credential)
-        allocation = LiveStrategyAllocation.objects.create(
-            user=user, strategy=strategy, broker_credential=broker_credential, deployed_version=version,
-            **LiveExecutionService._allocation_terms(broker_credential, funds, allocation_amount),
-        )
-        session = TradingSession.objects.create(
-            user=user, strategy=strategy, broker_credential=broker_credential, allocation=allocation,
-            status="RUNNING", started_at=timezone.now(),
-        )
-        request_session_refresh("live", session)
-        NotificationService.notify(
-            user=user, title="Live strategy deployed",
-            message=f"Strategy '{strategy.name}' has been deployed to Live trading.",
-            type=NotificationType.INFO,
-            data={"session_id": str(session.pk), "strategy_id": str(strategy.pk),
-                  "strategy_name": strategy.name, "module": "live"},
-            dedupe_key=f"live-session:{session.pk}:RUNNING:{session.updated_at.isoformat()}",
-        )
-        return session
+        with transaction.atomic():
+            broker_credential = BrokerCredential.objects.select_for_update().get(pk=broker_credential.pk)
+            strategy = Strategy.objects.select_for_update().get(pk=strategy.pk)
+            if strategy.status != "ACTIVE" or not strategy.live_trading_enabled:
+                raise ValueError("Activate this strategy and enable Live trading before deployment.")
+            if LiveStrategyAllocation.objects.filter(strategy=strategy, broker_credential=broker_credential).exists():
+                raise ValueError("A live deployment already exists for this strategy and broker account. Manage the existing session.")
+            allocation = LiveStrategyAllocation.objects.create(
+                user=user, strategy=strategy, broker_credential=broker_credential, deployed_version=version,
+                **LiveExecutionService._allocation_terms(broker_credential, funds, allocation_amount),
+            )
+            session = TradingSession.objects.create(
+                user=user, strategy=strategy, broker_credential=broker_credential, allocation=allocation,
+                status="RUNNING", started_at=timezone.now(),
+            )
+            request_session_refresh("live", session)
+            NotificationService.notify(
+                user=user, title="Live strategy deployed",
+                message=f"Strategy '{strategy.name}' has been deployed to Live trading.",
+                type=NotificationType.INFO,
+                data={"session_id": str(session.pk), "strategy_id": str(strategy.pk),
+                      "strategy_name": strategy.name, "module": "live"},
+                dedupe_key=f"live-session:{session.pk}:RUNNING:{session.updated_at.isoformat()}",
+            )
+            return session
 
     @staticmethod
     @transaction.atomic
@@ -133,48 +141,52 @@ class LiveExecutionService:
         return session
 
     @staticmethod
-    @transaction.atomic
     def resume_session(session):
         from execution.lifecycle import require_execution_scope
         from common.enums import ExecutionScope
+        from strategies.services import StrategyDeploymentService
         require_execution_scope(ExecutionScope.LIVE)
-        # Serialize resume with disconnect/reconfiguration before checking tokens.
-        credential = BrokerCredential.objects.select_for_update().get(pk=session.broker_credential_id)
-        LiveStrategyAllocation.objects.select_for_update().get(pk=session.allocation_id)
-        session = TradingSession.objects.select_for_update().get(pk=session.pk)
-        if session.status not in {'PAUSED', 'STOPPED', 'ERROR'}:
-            raise ValueError('Only paused, stopped or failed sessions can be resumed.')
+        # Perform external broker session verification & funds sync BEFORE acquiring DB row locks.
+        credential = BrokerCredential.objects.get(pk=session.broker_credential_id)
         BrokerService.ensure_session(credential)
         LiveExecutionService.sync_funds(credential)
-        from strategies.services import StrategyDeploymentService
-        allocation = session.allocation
-        if allocation is None or allocation.deployed_version is None:
-            raise ValueError('Select a saved strategy version before resuming this deployment.')
-        StrategyDeploymentService.validate_snapshot(allocation.deployed_version.config_snapshot, 'live')
-        if session.strategy.status != 'ACTIVE' or not session.strategy.live_trading_enabled:
-            raise ValueError('Activate the strategy and enable live trading before resuming this session.')
-        was_stopped = session.status == "STOPPED"
+        with transaction.atomic():
+            # Serialize resume with disconnect/reconfiguration after external HTTP completes.
+            credential = BrokerCredential.objects.select_for_update().get(pk=session.broker_credential_id)
+            if not credential.is_active or not credential.sessions.filter(is_valid=True, token_expiry__gt=timezone.now()).exists():
+                raise ValueError("Reconnect your broker account before resuming this deployment.")
+            LiveStrategyAllocation.objects.select_for_update().get(pk=session.allocation_id)
+            session = TradingSession.objects.select_for_update().get(pk=session.pk)
+            if session.status not in {'PAUSED', 'STOPPED', 'ERROR'}:
+                raise ValueError('Only paused, stopped or failed sessions can be resumed.')
+            allocation = session.allocation
+            if allocation is None or allocation.deployed_version is None:
+                raise ValueError('Select a saved strategy version before resuming this deployment.')
+            StrategyDeploymentService.validate_snapshot(allocation.deployed_version.config_snapshot, 'live')
+            if session.strategy.status != 'ACTIVE' or not session.strategy.live_trading_enabled:
+                raise ValueError('Activate the strategy and enable live trading before resuming this session.')
+            was_stopped = session.status == "STOPPED"
 
-        session.status = "RUNNING"
-        if was_stopped:
-            session.started_at = timezone.now()
-        session.ended_at = None
-        session.error_message = ""
-        update_fields = ["status", "ended_at", "error_message", "updated_at"]
-        if was_stopped:
-            update_fields.append("started_at")
-        session.save(update_fields=update_fields)
+            session.status = "RUNNING"
+            if was_stopped:
+                session.started_at = timezone.now()
+            session.ended_at = None
+            session.error_message = ""
+            update_fields = ["status", "ended_at", "error_message", "updated_at"]
+            if was_stopped:
+                update_fields.append("started_at")
+            session.save(update_fields=update_fields)
 
-        NotificationService.notify(
-            user=session.user,
-            title="Live Strategy Started" if was_stopped else "Live Strategy Resumed",
-            message=f"Strategy '{session.strategy.name}' has been {'started' if was_stopped else 'resumed'}.",
-            type=NotificationType.INFO,
-            data={"session_id": str(session.id), "strategy_id": str(session.strategy_id), "strategy_name": session.strategy.name, "module": "live"},
-            dedupe_key=f"live-session:{session.id}:RUNNING:{session.updated_at.isoformat()}"
-        )
-        request_session_refresh("live", session)
-        return session
+            NotificationService.notify(
+                user=session.user,
+                title="Live Strategy Started" if was_stopped else "Live Strategy Resumed",
+                message=f"Strategy '{session.strategy.name}' has been {'started' if was_stopped else 'resumed'}.",
+                type=NotificationType.INFO,
+                data={"session_id": str(session.id), "strategy_id": str(session.strategy_id), "strategy_name": session.strategy.name, "module": "live"},
+                dedupe_key=f"live-session:{session.id}:RUNNING:{session.updated_at.isoformat()}"
+            )
+            request_session_refresh("live", session)
+            return session
 
     @staticmethod
     @transaction.atomic
@@ -249,6 +261,7 @@ class LiveExecutionService:
     def session_summary(user):
         """Return a read-only snapshot; broker I/O runs in the funds sync task."""
         today = timezone.localdate()
+        today_start, today_end = day_bounds(today)
         sessions = TradingSession.objects.filter(user=user).annotate(
             broker_session_valid=Exists(BrokerSession.objects.filter(
                 credential_id=OuterRef('broker_credential_id'), is_valid=True,
@@ -283,9 +296,9 @@ class LiveExecutionService:
             winning=Count("id", filter=Q(realized_pnl__gt=0)),
             losing=Count("id", filter=Q(realized_pnl__lt=0)),
             realized=Sum("realized_pnl"),
-            realized_today=Sum('realized_pnl', filter=Q(exit_time__date=today)),
-            today=Count('id', filter=Q(exit_time__date=today)),
-            winning_today=Count('id', filter=Q(exit_time__date=today, realized_pnl__gt=0)),
+            realized_today=Sum('realized_pnl', filter=Q(exit_time__gte=today_start, exit_time__lt=today_end)),
+            today=Count('id', filter=Q(exit_time__gte=today_start, exit_time__lt=today_end)),
+            winning_today=Count('id', filter=Q(exit_time__gte=today_start, exit_time__lt=today_end, realized_pnl__gt=0)),
         )
         realized_pnl = closed_trade_stats["realized"] or Decimal("0")
         realized_today = closed_trade_stats['realized_today'] or Decimal('0')
@@ -293,8 +306,8 @@ class LiveExecutionService:
         avg_slippage = SlippageRecord.objects.filter(order__user=user).aggregate(value=Avg("slippage_pct"))["value"]
         order_counts = orders.aggregate(
             total=Count('id'),
-            today=Count('id', filter=Q(placed_at__date=today)),
-            today_fills=Count('id', filter=Q(placed_at__date=today, filled_quantity__gt=0)),
+            today=Count('id', filter=Q(placed_at__gte=today_start, placed_at__lt=today_end)),
+            today_fills=Count('id', filter=Q(placed_at__gte=today_start, placed_at__lt=today_end, filled_quantity__gt=0)),
             filled=Count("id", filter=Q(status=OrderStatus.FILLED)),
             partial=Count("id", filter=Q(status=OrderStatus.PARTIAL_FILL)),
             active=Count("id", filter=Q(status__in=ACTIVE)),

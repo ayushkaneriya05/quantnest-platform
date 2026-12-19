@@ -26,6 +26,7 @@ export default function ProfileTab() {
   const [preview, setPreview] = useState(null);
   const [errors, setErrors] = useState({});
   const [saving, setSaving] = useState(false);
+  const [resendingEmail, setResendingEmail] = useState(false);
   const busy = useRef(false);
   const identity = useRef(user?.id);
   useEffect(() => {
@@ -50,6 +51,18 @@ export default function ProfileTab() {
     }
     setFile(selected); setRemove(false); setErrors(current => ({ ...current, avatar: null }));
   };
+  async function resendVerification() {
+    if (!user?.email || resendingEmail) return;
+    setResendingEmail(true);
+    try {
+      const { data } = await api.post('/users/auth/registration/resend-email/', { email: user.email });
+      notify.success(data?.message || 'Verification link sent to your email.');
+    } catch (failure) {
+      notify.error(getApiErrorMessage(failure, 'Could not resend verification email.'));
+    } finally {
+      setResendingEmail(false);
+    }
+  }
   async function save(event) {
     event.preventDefault(); if (busy.current) return;
     busy.current = true; setSaving(true); setErrors({});
@@ -65,7 +78,7 @@ export default function ProfileTab() {
   return <form onSubmit={save} className="grid items-start gap-3 lg:grid-cols-[280px_1fr]">
     <aside className="space-y-3">
       <Card><CardContent className="p-3"><div className="flex items-center gap-3 lg:flex-col lg:gap-0 lg:text-center"><UserAvatar src={preview || (remove ? null : user?.avatar)} className="h-16 w-16 text-xl lg:h-24 lg:w-24 lg:text-2xl" refreshOnError={!file && !remove} /><div className="min-w-0 lg:mt-3"><p className="max-w-full break-words font-semibold">{[user?.first_name, user?.last_name].filter(Boolean).join(' ') || user?.username || 'Your profile'}</p><p className="mt-1 max-w-full break-all text-xs text-muted-foreground">{user?.email}</p></div></div><div className="mt-3 flex flex-wrap gap-2 lg:justify-center"><Label htmlFor="avatar-upload" className="inline-flex min-h-10 cursor-pointer items-center gap-2 rounded-lg border px-3 py-2 text-xs hover:bg-accent"><ImagePlus className="h-4 w-4" />Choose photo</Label><input id="avatar-upload" className="sr-only" type="file" accept="image/png,image/jpeg,image/webp" disabled={saving} onChange={chooseImage} />{(file || (!remove && user?.avatar)) && <Button type="button" variant="ghost" size="sm" disabled={saving} onClick={() => { setFile(null); setRemove(true); }}><X className="h-3.5 w-3.5" />Remove</Button>}</div><p className="mt-3 text-xs leading-5 text-muted-foreground lg:text-center">PNG, JPEG or WebP · up to 2 MiB.<br />Save changes to update your photo.</p>{fieldError('avatar') && <p role="alert" className="mt-3 text-xs text-destructive-text">{fieldError('avatar')}</p>}
-        <dl className="mt-3 space-y-3 border-t pt-4 text-sm"><div className="flex justify-between gap-3"><dt className="text-muted-foreground">Workspace plan</dt><dd className="font-medium">{user?.workspace_plan?.name || 'Loading…'}</dd></div><div className="flex justify-between gap-3"><dt className="text-muted-foreground">Member since</dt><dd>{user?.date_joined ? formatDate(user.date_joined, { month: 'short', year: 'numeric' }) : 'Unavailable'}</dd></div><div className="flex justify-between gap-3"><dt className="text-muted-foreground">Email</dt><dd className="flex items-center gap-1.5">{user?.is_email_verified && <CheckCircle2 className="h-4 w-4 text-success" />}{user?.is_email_verified ? 'Verified' : 'Not verified'}</dd></div></dl>
+        <dl className="mt-3 space-y-3 border-t pt-4 text-sm"><div className="flex justify-between gap-3"><dt className="text-muted-foreground">Workspace plan</dt><dd className="font-medium">{user?.workspace_plan?.name || 'Loading…'}</dd></div><div className="flex justify-between gap-3"><dt className="text-muted-foreground">Member since</dt><dd>{user?.date_joined ? formatDate(user.date_joined, { month: 'short', year: 'numeric' }) : 'Unavailable'}</dd></div><div className="flex flex-wrap items-center justify-between gap-2"><dt className="text-muted-foreground">Email</dt><dd className="flex flex-wrap items-center gap-1.5">{user?.is_email_verified ? <><CheckCircle2 className="h-4 w-4 text-success" />Verified</> : <><span>Not verified</span><Button type="button" variant="link" size="sm" className="h-auto p-0 text-xs" disabled={resendingEmail} onClick={resendVerification}>{resendingEmail ? 'Sending…' : 'Resend link'}</Button></>}</dd></div></dl>
       </CardContent></Card>
       <Card><CardContent className="flex items-center justify-between gap-3 p-3 lg:block"><div><h2 className="font-medium">Appearance</h2><p className="mt-1 text-xs leading-5 text-muted-foreground lg:mb-3">Theme for this device.</p></div><ThemeSwitch showLabel /></CardContent></Card>
     </aside>

@@ -15,12 +15,16 @@ class Command(BaseCommand):
     def add_arguments(self, parser):
         parser.add_argument("--require-mode", choices=["development", "public", "private"])
         parser.add_argument("--workers", action="store_true", help="Require active execution workers.")
+        parser.add_argument("--skip-feed", action="store_true", help="Skip market-data feed lease check when feed profile is disabled.")
         parser.add_argument("--metrics", action="store_true", help="Print metrics for the deployment monitor.")
 
     def handle(self, **options):
         if options["require_mode"] and settings.QUANTNEST_DEPLOYMENT_MODE != options["require_mode"]:
             raise CommandError("The configured deployment mode does not match this installation")
-        checks = get_readiness_status(workers=options["workers"] or options["metrics"])
+        checks = get_readiness_status(
+            workers=options["workers"] or options["metrics"],
+            require_feed=not options.get("skip_feed", False),
+        )
         if options["metrics"]:
             self.stdout.write(json.dumps(self.get_metrics(checks)))
             return
@@ -32,6 +36,7 @@ class Command(BaseCommand):
     def get_metrics(checks):
         oldest = ExecutionCommand.objects.filter(applied_at__isnull=True).order_by("id").values_list("created_at", flat=True).first()
         metrics = {
+            "readiness_ok": int(all(checks.values())),
             "database_ok": int(checks["database"]),
             "execution_workers_ok": int(checks.get("execution_workers", False)),
             "execution_command_oldest_seconds": max(0, (timezone.now() - oldest).total_seconds()) if oldest else 0,

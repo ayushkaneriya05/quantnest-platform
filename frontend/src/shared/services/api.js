@@ -18,7 +18,7 @@ let refreshPromise = null;
 let refreshGeneration = null;
 const authUrl = (path) => `${api.defaults.baseURL}users/auth/${path}/`;
 const isAuthAction = (url = "") => /users\/(?:auth\/(?:login\/|google\/|verify-2fa\/|registration\/|logout\/|password\/)|2fa\/backup-codes\/verify\/)/.test(url);
-const isPublicAuth = (url = "") => isAuthAction(url) && !url.includes("password/change/");
+const isPublicAuth = (url = "") => isAuthAction(url) && !url.includes("password/change/") && !url.includes("logout/");
 export const isAuthFailure = (error) => error instanceof SessionEndedError || error.response?.status === 401 ||
   (error.response?.status === 403 && error.response.data?.code !== 'untrusted_ingress');
 export function getApiAssetUrl(path) {
@@ -27,15 +27,21 @@ export function getApiAssetUrl(path) {
 }
 
 async function loadCSRFToken(force = false) {
-  if (force) csrfToken = null;
+  if (force) {
+    csrfToken = null;
+    csrfPromise = null;
+  }
   if (!csrfToken && !csrfPromise) {
-    csrfPromise = axios.get(authUrl("csrf"), { withCredentials: true, timeout: 10000 })
+    const requestPromise = axios.get(authUrl("csrf"), { withCredentials: true, timeout: 10000 })
       .then(({ data }) => {
         if (!data.csrf_token || typeof data.has_refresh_cookie !== "boolean") throw new Error("Could not initialize secure authentication.");
         csrfToken = data.csrf_token;
         hasRefreshCookie = data.has_refresh_cookie;
         return csrfToken;
-      }).finally(() => { csrfPromise = null; });
+      }).finally(() => {
+        if (csrfPromise === requestPromise) csrfPromise = null;
+      });
+    csrfPromise = requestPromise;
   }
   return csrfToken || csrfPromise;
 }
@@ -124,6 +130,40 @@ api.interceptors.response.use(
           ? current : await refreshAccessToken();
         request.headers.Authorization = `Bearer ${access}`;
         return api(request);
+      }
+    }
+    // Single-retry on CSRF 403 caused by cross-tab token rotation.
+    const detail = String(error.response?.data?.detail || error.response?.data?.error || "");
+    if (
+      request &&
+      error.response?.status === 403 &&
+      !request._csrfRetry &&
+      !["get", "head", "options"].includes((request.method || "get").toLowerCase()) &&
+      /csrf/i.test(detail)
+    ) {
+      request._csrfRetry = true;
+      request.headers["X-CSRFToken"] = await loadCSRFToken(true);
+      return api(request);
+    }
+    // Exponential backoff + jitter retry on transient idempotent GET/HEAD errors (429/502/503/504).
+    const status = error.response?.status;
+    const method = (request?.method || "get").toLowerCase();
+    if (
+      request &&
+      (method === "get" || method === "head") &&
+      [429, 502, 503, 504].includes(status) &&
+      !request.signal?.aborted
+    ) {
+      const attempt = request._idempotentRetryCount || 0;
+      if (attempt < 2) {
+        request._idempotentRetryCount = attempt + 1;
+        const retryAfter = Number(error.response?.headers?.["retry-after"]);
+        const delayMs =
+          Number.isFinite(retryAfter) && retryAfter > 0
+            ? Math.min(retryAfter * 1000, 10000)
+            : Math.round(Math.random() * Math.min(4000, 400 * 2 ** attempt) + 200);
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        if (!request.signal?.aborted) return api(request);
       }
     }
     return Promise.reject(error);

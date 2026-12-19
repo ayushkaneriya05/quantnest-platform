@@ -6,9 +6,9 @@ import {
   clearAllNotifications,
 } from "../store/notificationSlice";
 
-export function useNotifications() {
+/** Zero-subscription toast dispatcher: callers never re-render when toasts change. */
+export function useNotify() {
   const dispatch = useDispatch();
-  const notifications = useSelector((state) => state.notification.notifications);
 
   const addNotificationAction = useCallback((notification) => {
     const id = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
@@ -25,7 +25,6 @@ export function useNotifications() {
     dispatch(clearAllNotifications());
   }, [dispatch]);
 
-  // Convenience methods
   const notify = useMemo(() => ({
     success: (message, options = {}) =>
       addNotificationAction({ type: "INFO", variant: "success", title: "Success", message, ...options }),
@@ -44,10 +43,24 @@ export function useNotifications() {
   }), [addNotificationAction]);
 
   return {
-    notifications,
     addNotification: addNotificationAction,
     removeNotification: removeNotificationAction,
     clearAll,
     notify,
   };
+}
+
+/** Subscribed selector exclusively for the global toast container. */
+export function useToastList() {
+  const dispatch = useDispatch();
+  const notifications = useSelector((state) => state.notification.notifications);
+  const removeNotificationAction = useCallback((id) => {
+    dispatch(removeNotification(id));
+  }, [dispatch]);
+  return { notifications, removeNotification: removeNotificationAction };
+}
+
+/** Backwards-compatible alias without subscribing callers to the toast list. */
+export function useNotifications() {
+  return useNotify();
 }

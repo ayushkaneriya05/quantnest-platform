@@ -1,32 +1,43 @@
 """Backtest creation, queue submission and user updates."""
 from copy import deepcopy
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
+import hashlib
+import json
 from zoneinfo import ZoneInfo
+from django.core.cache import cache
 from django.db import transaction
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
+from common.channels import publish_channel_message
 from common.enums import BacktestStatus
 from strategies.services import StrategySnapshotService
 from .models import BacktestRun
 
 
 def publish_backtest_update(run, **details):
-    """Publish the same progress payload after committed API or worker changes."""
-    from asgiref.sync import async_to_sync
-    from channels.layers import get_channel_layer
+    """Publish progress payload after commit via bounded non-blocking channel queue."""
     event_type = {BacktestStatus.COMPLETED: "backtest.completed", BacktestStatus.FAILED: "backtest.error"}.get(run.status, "backtest.progress")
     message = {"run_id": run.pk, "status": run.status, "progress_pct": run.progress_pct,
                "message": run.progress_message, "timestamp": timezone.now().isoformat(), **details}
     if run.status == BacktestStatus.FAILED:
         message["error"] = run.error_message
+    publish_channel_message(f"user_{run.user_id}_backtest", {"type": event_type, "message": message})
 
-    def send():
-        layer = get_channel_layer()
-        if layer:
-            async_to_sync(layer.group_send)(f"user_{run.user_id}_backtest", {
-                "type": event_type, "message": message})
 
-    transaction.on_commit(send, robust=True)
+def publish_monte_carlo_update(mc_run):
+    """Publish Monte Carlo terminal status via bounded non-blocking channel queue."""
+    event_type = {
+        BacktestStatus.COMPLETED: "backtest.completed",
+        BacktestStatus.FAILED: "backtest.error",
+    }.get(mc_run.status, "backtest.progress")
+    payload = {
+        "monte_carlo_run_id": mc_run.pk,
+        "backtest_run_id": mc_run.backtest_run_id,
+        "status": mc_run.status,
+        "error": mc_run.error_message,
+        "timestamp": timezone.now().isoformat(),
+    }
+    publish_channel_message(f"user_{mc_run.backtest_run.user_id}_backtest", {"type": event_type, "message": payload})
 
 
 def notify_backtest_result(run):
@@ -69,21 +80,22 @@ def backtest_configuration(run):
             else:
                 base[key] = deepcopy(value)
     merge(config, run.parameters)
+    config.pop('fill_model', None)
     return config
 
 
 def backtest_window(config, start_date, end_date):
     """One absolute date window for estimates, history and replay.
 
-    The schedule timezone defines the requested dates. Exchange calendars still
-    define sessions, holidays and candle boundaries inside that same window.
+    The schedule timezone defines the requested dates. Bars are grouped in the
+    corresponding exchange timezone when reading each instrument.
     """
     zone = ZoneInfo(config['time_rule']['timezone'])
-    return datetime.combine(start_date, time.min, zone), datetime.combine(end_date, time.max, zone)
+    return datetime.combine(start_date, time.min, zone), datetime.combine(end_date + timedelta(days=1), time.min, zone)
 
 
 @transaction.atomic
-def create_backtest(serializer, user, *, approved_snapshot=None, charge_profile_snapshot=None):
+def create_backtest(serializer, user, *, approved_snapshot=None, charge_profile_snapshot=None, strategy_version=None):
     from django.contrib.auth import get_user_model
     from strategies.models import Strategy
     get_user_model().objects.select_for_update().get(pk=user.pk)
@@ -103,11 +115,18 @@ def create_backtest(serializer, user, *, approved_snapshot=None, charge_profile_
         raise ValidationError(str(exc)) from None
     costs = (snapshot_charge_profile(serializer.validated_data.get('charge_profile'))
              if charge_profile_snapshot is None else deepcopy(charge_profile_snapshot))
-    run = serializer.save(user=user, config_snapshot=approved_snapshot, charge_profile_snapshot=costs)
+    save_kwargs = {"user": user, "config_snapshot": approved_snapshot, "charge_profile_snapshot": costs}
+    if strategy_version is not None:
+        save_kwargs["strategy_version"] = strategy_version
+    run = serializer.save(**save_kwargs)
     if snapshot_current and not run.strategy_version_id:
-        version = StrategySnapshotService.create_snapshot(
-            strategy, user=user, change_notes=f"Auto-snapshot for backtest: {run.name}",
-            config_snapshot=approved_snapshot)
+        latest = strategy.versions.order_by("-version_number").first()
+        if latest is not None and latest.config_snapshot == approved_snapshot:
+            version = latest
+        else:
+            version = StrategySnapshotService.create_snapshot(
+                strategy, user=user, change_notes=f"Auto-snapshot for backtest: {run.name}",
+                config_snapshot=approved_snapshot)
         run.strategy_version = version
         run.save(update_fields=["strategy_version", "updated_at"])
     return run
@@ -129,15 +148,36 @@ def start_backtest(run):
 
 
 def estimate_source_workload(config, start_date, end_date, *, maximum=None):
-    """Bound source-candle work using each market's calendar and strategy warmup."""
+    """Bound source-candle work with short-TTL caching for repeated estimate discovery."""
     if end_date < start_date or (end_date - start_date).days > 3660:
         raise ValidationError("Choose a valid test range of up to ten years.")
     from .preparation import build_plan
     from marketdata.contracts import ProviderError
+    cache_digest = hashlib.sha256(
+        json.dumps(
+            {"config": config, "start": start_date.isoformat(), "end": end_date.isoformat(), "max": maximum},
+            sort_keys=True,
+            default=str,
+        ).encode()
+    ).hexdigest()[:32]
+    cache_key = f"backtest:estimate:observed:{cache_digest}"
+    cached = cache.get(cache_key)
+    if cached is not None:
+        return deepcopy(cached)
     start, end = backtest_window(config, start_date, end_date)
     try:
         plan = build_plan(config, start, end, maximum=maximum)
     except (ValueError, ProviderError) as exc:
         raise ValidationError(str(exc)) from None
-    return {"instrument_candles": plan['instrument_candles'], "start_date": start_date.isoformat(),
-            "end_date": end_date.isoformat(), "warnings": plan['warnings'], "plan": plan}
+    payload = {
+        "instrument_candles": plan['instrument_candles'],
+        "start_date": start_date.isoformat(),
+        "end_date": end_date.isoformat(),
+        "warnings": plan['warnings'],
+        "plan": plan,
+    }
+    try:
+        cache.set(cache_key, payload, timeout=300)
+    except Exception:
+        pass
+    return payload

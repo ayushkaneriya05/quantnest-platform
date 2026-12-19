@@ -77,6 +77,7 @@ class OrderType(models.TextChoices):
 
 class OrderStatus(models.TextChoices):
     """Order execution status."""
+    UNKNOWN = 'UNKNOWN', 'Unknown'
     PENDING = 'PENDING', 'Pending'
     PLACED = 'PLACED', 'Placed'
     PARTIAL_FILL = 'PARTIAL_FILL', 'Partially Filled'
@@ -348,6 +349,7 @@ class QuantityType(models.TextChoices):
     """How position quantity is determined."""
     FIXED = 'FIXED', 'Fixed Quantity'
     CAPITAL_BASED = 'CAPITAL_BASED', 'Capital Based'
+    RISK_PERCENT = 'RISK_PERCENT', 'Risk % of Equity'
 
 
 class QuantityUnit(models.TextChoices):

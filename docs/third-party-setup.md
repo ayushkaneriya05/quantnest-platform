@@ -365,7 +365,7 @@ another order is sent for that request.
 | `backend/marketdata/providers.py` | Select the configured market-data provider |
 | `backend/marketdata/fyers.py` | FYERS quote/history/status APIs and market socket transport/normalization |
 | `backend/marketdata/live_feed.py` | Provider-neutral subscriptions, history preparation, memory buffers and UI publication |
-| `backend/instruments/fyers.py` | FYERS master URLs, source filters and instrument decoding |
+| `backend/instruments/providers/fyers.py` | FYERS master URLs, source filters and instrument decoding |
 | `sync_instruments` management command | Provider-neutral download orchestration and database upserts/cleanup |
 
 Every broker adapter returns these common shapes:
@@ -395,9 +395,11 @@ To integrate another broker:
    timestamps, product/status codes and request limits inside that integration.
 2. Implement its stream adapter in `backend/brokers/websocket/`; normalize events
    before emitting them. Subscription names and SDK callbacks belong there.
-3. Register the class in `BROKER_ADAPTERS`, and add/enable its public connection
-   metadata in `BROKER_CATALOG`. Add credentials and a callback appropriate for
-   that broker's real authorization protocol, rather than reusing FYERS's route.
+3. Register the class and its public metadata with `register_broker` from
+   `brokers.registry`. Load the registration at startup in every process.
+   Configure the broker's own callback. Return an unsaved `BrokerSession` from
+   the exchange and use that candidate in `get_profile(session=...)`. The service
+   verifies account ownership before rotating the active token in one transaction.
 4. Preserve account-scoped order IDs, verified tags, cumulative fill values and
    the saved QuantNest session. Keep ambiguous submissions pending recovery.
    Do not import broker net positions into strategy positions.

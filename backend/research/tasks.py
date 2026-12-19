@@ -20,19 +20,22 @@ logger = logging.getLogger(__name__)
 @shared_task(name="research.expire_runs")
 def expire_runs():
     from datetime import timedelta
+    from django.db.models import Q
 
-    cutoff = timezone.now() - timedelta(seconds=settings.RESEARCH_TIMEOUT_SECONDS + 60)
-    # Queued work can legitimately wait behind a backtest on the compute worker.
-    stale = ResearchRun.objects.filter(status=ResearchRun.Status.RUNNING, started_at__lt=cutoff).values_list(
-        "pk", flat=True
-    )
+    now = timezone.now()
+    running_cutoff = now - timedelta(seconds=settings.RESEARCH_TIMEOUT_SECONDS + 60)
+    queued_cutoff = now - timedelta(minutes=30)
+    stale = ResearchRun.objects.filter(
+        Q(status=ResearchRun.Status.RUNNING, started_at__lt=running_cutoff)
+        | Q(status=ResearchRun.Status.PENDING, created_at__lt=queued_cutoff)
+    ).values_list("pk", flat=True)
     for run_id in list(stale[:100]):
         failed = update_active_run(
             run_id,
             status=ResearchRun.Status.FAILED,
             progress_message="Research deadline exceeded",
             error_message="The research worker did not finish within its deadline. Retry the request.",
-            completed_at=timezone.now(),
+            completed_at=now,
         )
         if failed:
             NotificationService.notify(
@@ -72,7 +75,7 @@ def start_research(run_id):
             from .validation import screen_configuration
             config = screen_configuration(run.request['screen'])
             from .services import update_active_run as update
-            data = market_rows(run, config, charts=True)
+            data = market_rows(run, config, charts=not bool(run.request.get('stock_universe')), screen=True)
             from .evidence import store_evidence
             from django.db import transaction
             with transaction.atomic():
@@ -83,7 +86,7 @@ def start_research(run_id):
                     'source_run_id': run.pk, 'source_as_of': run.as_of.isoformat()})
                 update(run.pk, evidence=[evidence])
             result = {
-                "answer": f"{evidence['data']['matched']} instruments matched; {len(evidence['data']['excluded'])} were excluded.",
+                "answer": f"{evidence['data']['matched']} instruments matched. {evidence['data']['excluded_count']} were excluded.",
                 "evidence_ids": [evidence["evidence_id"]],
                 "next_steps": [],
                 "limitations": [],
@@ -102,22 +105,33 @@ def start_research(run_id):
             )
             if run.request.get("refresh"):
                 previous_screen = None
-            if previous_screen and set(run.request["instrument_ids"]) <= set(previous_screen.request["instrument_ids"]):
+            selected = set(run.request["instrument_ids"])
+            if previous_screen and selected and selected <= set(previous_screen.request["instrument_ids"]):
                 source = next((item for item in previous_screen.evidence if item["tool"] == "analyze_market"), None)
                 if source:
-                    from .evidence import hydrate_evidence
-                    source = hydrate_evidence(source)
-                    run = update_active_run(
-                        run_id,
-                        evidence=[
-                            {
-                                **{key: value for key, value in source.items() if key != "cache_key"},
-                                "evidence_id": "E1",
-                                "source_run_id": source.get("source_run_id", previous_screen.pk),
-                                "source_as_of": source.get("source_as_of", previous_screen.as_of.isoformat()),
-                            }
-                        ],
-                    )
+                    from .evidence import hydrate_evidence, store_evidence
+                    from django.db import transaction
+                    hydrated = hydrate_evidence(source, instrument_ids=selected)
+                    data = hydrated['data']
+                    selected_rows = [row for row in data.get('rows', []) if row['instrument_id'] in selected]
+                    rows = [row for row in selected_rows if 'unavailable_reason' not in row]
+                    excluded = [row for row in data.get('excluded', []) if row['instrument_id'] in selected]
+                    excluded += [{'instrument_id': row['instrument_id'], 'symbol': row['symbol'],
+                                  'reason': row['unavailable_reason']} for row in selected_rows if 'unavailable_reason' in row]
+                    with transaction.atomic():
+                        locked = ResearchRun.objects.select_for_update().get(pk=run_id)
+                        if locked.status != ResearchRun.Status.RUNNING:
+                            return run_id
+                        evidence = store_evidence(locked, {
+                            'tool': source['tool'], 'evidence_id': 'E1',
+                            'source_run_id': previous_screen.pk,
+                            'source_as_of': source.get('source_as_of', previous_screen.as_of.isoformat()),
+                            'data': {**data, 'rows': rows, 'excluded': excluded, 'excluded_count': len(excluded),
+                                     'screen_results': False, 'unavailable_rows': False,
+                                     'total': len(selected), 'evaluated': len(rows),
+                                     'matched': sum(bool(row['matched']) for row in rows)},
+                        })
+                        run = update_active_run(run_id, evidence=[evidence])
                     if not run:
                         return run_id
             if run.request.get("execution_evidence"):
@@ -125,7 +139,8 @@ def start_research(run_id):
                 run.refresh_from_db()
             payload = service_payload(run)
             deadline = time.monotonic() + max(0, payload["deadline"] - time.time())
-            result, usage, partial, last_partial = None, {}, '', 0.0
+            result, usage, partial, last_partial_db, last_cancel_check = None, {}, '', 0.0, 0.0
+            from .services import publish_run_delta
             with httpx.Client(timeout=httpx.Timeout(settings.RESEARCH_TIMEOUT_SECONDS, connect=10)) as client:
                 with client.stream(
                     "POST",
@@ -146,10 +161,13 @@ def start_research(run_id):
                             f"Research service could not start (HTTP {response.status_code}). Check its configuration."
                         )
                     for line in response.iter_lines():
-                        if time.monotonic() > deadline:
+                        now_mono = time.monotonic()
+                        if now_mono > deadline:
                             raise TimeoutError("Research exceeded its ten-minute deadline.")
-                        if not ResearchRun.objects.filter(pk=run_id, status__in=ACTIVE_RUN_STATUSES).exists():
-                            return run_id
+                        if now_mono - last_cancel_check >= 1.0:
+                            last_cancel_check = now_mono
+                            if not ResearchRun.objects.filter(pk=run_id, status__in=ACTIVE_RUN_STATUSES).exists():
+                                return run_id
                         if not line:
                             continue
                         event = json.loads(line)
@@ -159,10 +177,14 @@ def start_research(run_id):
                             usage = event.get("usage", {})
                             update_active_run(run_id, usage=usage)
                         elif event['type'] == 'answer':
-                            partial = str(event['text'])
-                            if time.monotonic() - last_partial >= 0.5:
+                            new_text = str(event['text'])
+                            delta = new_text[len(partial):] if new_text.startswith(partial) else new_text
+                            partial = new_text
+                            if delta:
+                                publish_run_delta(run, delta)
+                            if now_mono - last_partial_db >= 2.0:
                                 update_active_run(run_id, partial_answer=partial)
-                                last_partial = time.monotonic()
+                                last_partial_db = now_mono
                         elif event["type"] == "result":
                             result, usage = event["result"], event.get("usage", {})
                         elif event["type"] == "error":

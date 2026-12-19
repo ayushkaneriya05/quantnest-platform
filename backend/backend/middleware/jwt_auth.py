@@ -1,4 +1,4 @@
-from http.cookies import SimpleCookie
+from http.cookies import CookieError, SimpleCookie
 
 from channels.db import database_sync_to_async
 from django.contrib.auth.models import AnonymousUser
@@ -18,16 +18,26 @@ class JWTAuthMiddleware:
     async def __call__(self, scope, receive, send):
         scope = dict(scope)
         scope["user"] = AnonymousUser()
-        headers = dict(scope.get("headers", []))
-        cookies = SimpleCookie(headers.get(b"cookie", b"").decode())
+        # HTTP/2 can deliver multiple cookie header entries; join all of them safely.
+        raw_cookies = b"; ".join(
+            value for key, value in scope.get("headers", []) if key.lower() == b"cookie"
+        )
+        cookies = SimpleCookie()
+        if raw_cookies:
+            try:
+                cookies.load(raw_cookies.decode("latin-1"))
+            except (CookieError, UnicodeDecodeError):
+                cookies = SimpleCookie()
         cookie = cookies.get(auth_settings.JWT_AUTH_COOKIE)
         if cookie:
             try:
-                token = SafeJWTAuthentication().get_validated_token(cookie.value.encode())
-                scope["user"] = await database_sync_to_async(SafeJWTAuthentication().get_user)(token)
+                token = SafeJWTAuthentication().get_validated_token(cookie.value.encode("utf-8"))
+                scope["user"] = await database_sync_to_async(
+                    SafeJWTAuthentication().get_user, thread_sensitive=False
+                )(token)
                 scope["auth_session_id"] = token["session_id"]
                 scope["auth_expires_at"] = token["exp"]
                 scope["auth_token"] = token
-            except (TokenError, AuthenticationFailed):
+            except (TokenError, AuthenticationFailed, KeyError, UnicodeEncodeError):
                 pass
         return await self.inner(scope, receive, send)

@@ -6,12 +6,13 @@ from common.enums import (
 from decimal import Decimal
 
 from django.db import transaction
-from django.db.models import F, Sum, Q
+from django.db.models import F, Sum
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
 from instruments.models import Instrument
+from instruments.search import search_instruments
 
 from .models import Account, Order, Position, Watchlist
 from .signals import order_status_changed
@@ -23,47 +24,15 @@ from marketdata.calendar import MarketSessionCalendar
 class TradingInstrumentService:
     @staticmethod
     def search(query, *, exchange='', instrument_type='', expiry_date=None, include_archived=False):
-        query = (query or "").strip()
-        
-        qs = Instrument.objects.all() if include_archived else Instrument.objects.filter(is_active=True)
-        if exchange:
-            qs = qs.filter(exchange=exchange)
-        if instrument_type:
-            qs = qs.filter(instrument_type=instrument_type)
-        if expiry_date:
-            qs = qs.filter(expiry_date=expiry_date)
-        
-        qs = qs.exclude(instrument_type=InstrumentType.MF)
-
-        from django.db.models import Case, When, Value, IntegerField
-        from datetime import date
-        
-        # Filter out expired contracts
-        if not include_archived:
-            qs = qs.filter(Q(expiry_date__isnull=True) | Q(expiry_date__gte=date.today()))
-
-        if not query:
-            return qs.order_by('expiry_date', 'sym_ticker')[:50]
-
-        qs = qs.filter(
-            Q(symbol__icontains=query)
-            | Q(name__icontains=query)
-            | Q(sym_ticker__icontains=query)
-            | Q(underlying_symbol__icontains=query)
-        ).annotate(
-            match_score=Case(
-                When(sym_ticker__iexact=query, then=Value(1)),
-                When(name__iexact=query, then=Value(2)),
-                When(symbol__iexact=query, then=Value(3)),
-                When(sym_ticker__istartswith=query, then=Value(4)),
-                When(name__icontains=query, then=Value(6)),
-                When(symbol__istartswith=query, then=Value(5)),
-                default=Value(100),
-                output_field=IntegerField()
-            )
-        ).order_by('match_score', 'sym_ticker')
-        
-        return qs[:50]
+        return search_instruments(
+            query=query,
+            exchange=exchange,
+            instrument_types=[instrument_type] if instrument_type else None,
+            expiry_date=expiry_date,
+            include_archived=include_archived,
+            exclude_types=(InstrumentType.MF,),
+            limit=50,
+        )
 
 class TradingAccountService:
     @staticmethod
@@ -113,15 +82,6 @@ class TradingOrderService:
             raise ValueError(f"trigger_price is required for {order_type} orders.")
 
         return data
-
-    @classmethod
-    def get_market_fill_price(cls, instrument):
-        from marketdata.shared_memory import get_market_price
-        cls.require_session(instrument)
-        price = get_market_price(instrument.sym_ticker)
-        if price is None:
-            raise ValidationError("A market observation is required. Wait for the connected feed before placing a market order.")
-        return Decimal(str(price))
 
     @staticmethod
     def pending_cash(account, exclude_id=None):
@@ -178,6 +138,8 @@ class TradingOrderService:
             'stop_loss': order.stop_loss, 'take_profit': order.take_profit,
             'reduce_only': order.reduce_only, 'reason': 'Manual order',
         }, request_id=order.request_id)
+        from marketdata.live_feed import LiveMarketDataRegistry
+        transaction.on_commit(LiveMarketDataRegistry.request_refresh, robust=True)
         order_status_changed.send(sender=cls, order=order)
         return order
 
@@ -223,10 +185,11 @@ class TradingOrderService:
 
 
     @staticmethod
-    def get_position_mark(position):
+    def get_position_mark(position, *, quote=None):
         """Valuation can use a stored close; execution requires an observed tick."""
-        from marketdata.quotes import read_quote
-        quote = read_quote(position.instrument.sym_ticker)
+        if quote is None:
+            from marketdata.quotes import read_quote
+            quote = read_quote(position.instrument.sym_ticker)
         price, at, source = (
             (Decimal(str(quote["price"])), quote["timestamp"], quote["source"]) if quote["available"] else
             (position.average_price, position.created_at.isoformat(), "entry")
@@ -239,17 +202,22 @@ class TradingOrderService:
 class TradingTerminalService:
     @staticmethod
     def build_snapshot(user, watchlist_id=0):
+        from marketdata.quotes import read_quotes
         from .serializers import InstrumentSerializer, OrderSerializer, PositionSerializer
 
         account = TradingAccountService.get_or_create_account(user)
         watchlist = TradingWatchlistService.get_watchlist(user, watchlist_id)
         positions = list(Position.objects.filter(account=account).select_related("instrument").order_by("instrument__name", "id"))
         orders = list(Order.objects.filter(account=account, status=TerminalOrderStatus.OPEN).select_related("instrument").order_by("-created_at"))
+        quotes_by_symbol = read_quotes([p.instrument.sym_ticker for p in positions]) if positions else {}
 
         position_data = PositionSerializer(positions, many=True).data
         unrealized_pnl = market_value = margin = Decimal("0")
         for position, row in zip(positions, position_data):
-            mark = TradingOrderService.get_position_mark(position)
+            mark = TradingOrderService.get_position_mark(
+                position,
+                quote=quotes_by_symbol.get(position.instrument.sym_ticker),
+            )
             pnl, price = mark['pnl'], mark['price']
             row.update(current_price=str(price), unrealized_pnl=str(pnl), mark_at=mark['at'], mark_source=mark['source'])
             unrealized_pnl += pnl

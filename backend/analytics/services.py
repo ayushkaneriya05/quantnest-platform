@@ -33,17 +33,17 @@ class TradeFiltersSerializer(serializers.Serializer):
     search = serializers.CharField(required=False, allow_blank=True, max_length=100)
     reviewed = serializers.ChoiceField(choices=["all", "reviewed", "unreviewed"], default="all")
 
-    def validate(self, values):
+    def validate(self, attrs):
         today = timezone.localdate()
-        values.setdefault("date_to", today)
-        values.setdefault("date_from", values["date_to"] - timedelta(days=29))
-        if values["date_from"] > values["date_to"]:
+        attrs.setdefault("date_to", today)
+        attrs.setdefault("date_from", attrs["date_to"] - timedelta(days=29))
+        if attrs["date_from"] > attrs["date_to"]:
             raise serializers.ValidationError("The start date must be before the end date.")
-        if (values["date_to"] - values["date_from"]).days > 3660:
+        if (attrs["date_to"] - attrs["date_from"]).days > 3660:
             raise serializers.ValidationError("Select a date range of at most ten years.")
-        if values["source"] == "TERMINAL" and "strategy_id" in values:
+        if attrs["source"] == "TERMINAL" and "strategy_id" in attrs:
             raise serializers.ValidationError("Terminal trades do not have a strategy.")
-        return values
+        return attrs
 
 
 def trade_queryset(user, filters):
@@ -57,8 +57,11 @@ def trade_queryset(user, filters):
         if key in filters:
             qs = qs.filter(**{source["account"] if key == "account_id" else key: filters[key]})
     if filters.get("search"):
-        qs = qs.filter(Q(instrument__symbol__icontains=filters["search"]) |
-                       Q(instrument__name__icontains=filters["search"]))
+        qs = qs.filter(
+            Q(instrument__symbol__icontains=filters["search"])
+            | Q(instrument__sym_ticker__icontains=filters["search"])
+            | Q(instrument__name__icontains=filters["search"])
+        )
     if filters.get("reviewed", "all") != "all":
         qs = qs.filter(journal_entry__isnull=filters["reviewed"] == "unreviewed")
     money = DecimalField(max_digits=20, decimal_places=2)
@@ -156,7 +159,11 @@ def current_position_marks(user, filters):
         if key in filters:
             qs = qs.filter(**{SOURCES[source]["account"] if key == "account_id" else key: filters[key]})
     if filters.get("search"):
-        qs = qs.filter(Q(instrument__symbol__icontains=filters["search"]) | Q(instrument__name__icontains=filters["search"]))
+        qs = qs.filter(
+            Q(instrument__symbol__icontains=filters["search"])
+            | Q(instrument__sym_ticker__icontains=filters["search"])
+            | Q(instrument__name__icontains=filters["search"])
+        )
     valuation = position_totals(qs, include_history=True)
     return {"positions": valuation['count'], "valuation_positions": valuation['valuation_positions'],
             "unrealized_pnl": None if valuation['unpriced_positions'] else valuation['unrealized_pnl'],

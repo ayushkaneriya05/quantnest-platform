@@ -1,4 +1,4 @@
-import { calculateIndicators, candleIndex, clamp, indexToTime, mergeCandles, timeToIndex } from './chartModel';
+import { calculateIndicators, candleIndex, clamp, indexToTime, MAX_CHART_CANDLES, mergeCandles, timeToIndex } from './chartModel';
 import { DRAWING_TOOLS, hitDrawing } from './drawings';
 import { renderChart } from './renderChart';
 
@@ -95,8 +95,15 @@ export default class TradingChart {
     const prior = this.rows[index];
     if (prior && (prior.time !== row.time || (row.revision ?? 0) < (prior.revision ?? 0))) return;
     this.rows[index] = { ...prior, ...row };
+    let recalcFrom = index;
+    if (this.rows.length > MAX_CHART_CANDLES) {
+      const overflow = this.rows.length - MAX_CHART_CANDLES;
+      this.rows.splice(0, overflow);
+      this.right = Math.max(0, this.right - overflow);
+      recalcFrom = 0;
+    }
     if (this.follow) this.right = this.liveEdge();
-    this.studies = calculateIndicators(this.rows, this.indicators, this.studies, index);
+    this.studies = calculateIndicators(this.rows, this.indicators, recalcFrom ? this.studies : {}, recalcFrom);
     this.invalidate();
   }
 
@@ -110,14 +117,21 @@ export default class TradingChart {
       const hovered = this.hover && this.inPlot(this.hover) ? Math.round(this.layout.index(this.hover.x)) : -1;
       const index = this.rows[hovered] ? hovered : this.rows.length - 1;
       const row = this.rows[index];
-      const values = Object.fromEntries(this.indicators.map(({ id, type }) =>
-        [id, type === 'volume' ? [row?.volume] : this.studies[id]?.[index]?.lines ?? []]));
-      const panes = this.layout.panes.map(({ indicator, bounds }) => ({ id: indicator.id, top: bounds.top }));
-      const readout = row ? { row, values, panes, priceBottom: this.layout.price.bottom } : null;
-      const key = JSON.stringify(readout);
-      if (key !== this.lastReadout) {
-        this.lastReadout = key;
-        this.options.onReadout(readout);
+      if (!row) {
+        if (this.lastReadout !== null) {
+          this.lastReadout = null;
+          this.options.onReadout(null);
+        }
+        return;
+      }
+      // Fast scalar signature avoids 60 FPS JSON.stringify allocation on every crosshair move.
+      const sig = `${index}|${row.time}|${row.open}|${row.high}|${row.low}|${row.close}|${row.volume}|${this.layout.price.bottom}|${this.indicators.length}`;
+      if (sig !== this.lastReadout) {
+        this.lastReadout = sig;
+        const values = Object.fromEntries(this.indicators.map(({ id, type }) =>
+          [id, type === 'volume' ? [row.volume] : this.studies[id]?.[index]?.lines ?? []]));
+        const panes = this.layout.panes.map(({ indicator, bounds }) => ({ id: indicator.id, top: bounds.top }));
+        this.options.onReadout({ row, values, panes, priceBottom: this.layout.price.bottom });
       }
     });
   }

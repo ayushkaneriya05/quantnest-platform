@@ -2,19 +2,22 @@
 from __future__ import annotations
 
 import json
+from bisect import bisect_right
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, time, timedelta
 from functools import partial
 from math import ceil, isfinite
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
-from common.enums import CandleTimeframe, ComparisonOperator, LogicalOperator, OperandType, RuleType, Side
-from strategies.specification.operands import INDICATOR_OPERANDS, POSITION_OPERANDS, get_operand_parameter_config, get_operand_parameter_defaults
+from common.enums import CandleTimeframe, ComparisonOperator, LogicalOperator, OperandType, ProductType, RuleType, Side, StrategyType
+from strategies.specification.operands import POSITION_OPERANDS, get_operand_parameter_config, get_operand_parameter_defaults
+from marketdata.calendar import day_start
 from marketdata.contracts import interval_minutes, source_timeframe
 
 from .features import Feature, RollingFeature
+from .indicators import IndicatorRegistry
 from .expressions import (
     Calculation, compile_arithmetic, compile_condition, compile_numeric,
     input_requirements, parse_arithmetic_expression, validate_tree,
@@ -29,41 +32,31 @@ FeatureKey = tuple[str, str, str]
 PRICE_SOURCES = frozenset((OperandType.OPEN, OperandType.HIGH, OperandType.LOW, OperandType.CLOSE,
                           OperandType.VOLUME, OperandType.HL2, OperandType.HLC3, OperandType.OHLC4))
 MIN_WARMUP_BARS = 20
-RECURSIVE_WARMUP_PERIODS = 5
 
 
-def _indicator_warmup(kind: str, params: dict) -> int:
-    """Preserve the numerical warmup policy, including recursive convergence."""
-    period = int(params.get('period', 14))
-    if kind == OperandType.MACD:
-        return (int(params['slow_period']) + int(params['signal_period'])) * RECURSIVE_WARMUP_PERIODS
-    if kind == OperandType.STOCHASTIC:
-        return int(params['k_period']) + int(params['d_period']) + int(params['smooth'])
-    if kind == OperandType.ICHIMOKU_CLOUD:
-        return max(int(params['tenkan']), int(params['kijun']), int(params['senkou'])) + int(params['kijun'])
-    if kind == OperandType.HMA:
-        return period + ceil(period ** 0.5)
-    if kind in {OperandType.EMA, OperandType.KAMA, OperandType.DEMA, OperandType.TEMA,
-                OperandType.RSI, OperandType.SUPERTREND, OperandType.ADX, OperandType.DMI,
-                OperandType.ATR, OperandType.KELTNER_CHANNEL}:
-        return period * RECURSIVE_WARMUP_PERIODS
-    return MIN_WARMUP_BARS if kind == OperandType.CANDLE_PATTERN else max(period, MIN_WARMUP_BARS)
+def _resolve_operand_kind(kind: str) -> str:
+    try:
+        return OperandType(kind)
+    except ValueError:
+        plugin = IndicatorRegistry.get(kind)
+        if plugin is not None:
+            return plugin.key
+        raise
 
 
 def _operand_warmup(kind: str, params: dict, timeframe: str, calendar) -> int:
     params = {**get_operand_parameter_defaults(kind), **params}
-    lookback = _indicator_warmup(kind, params) if kind in INDICATOR_OPERANDS else MIN_WARMUP_BARS
+    plugin = IndicatorRegistry.get(kind)
+    lookback = plugin.warmup_bars(params) if plugin is not None and plugin.is_indicator else MIN_WARMUP_BARS
     # Session/week operands retain their full anchor period, including boundaries.
     week = len(calendar.trading_weekdays)
-    sessions = (2 * week if kind in {OperandType.PREV_WEEK_HIGH, OperandType.PREV_WEEK_LOW} else
-                {'D': 1, 'W': week, 'M': 5 * week}[params['anchor']] if kind == OperandType.VWAP else
-                1 if kind == OperandType.CURRENT_DAY_OPEN else 0)
+    sessions = plugin.anchored_sessions(params, week) if plugin is not None else 0
     if sessions:
         minutes = interval_minutes(timeframe)
         anchored = ceil(calendar.session_minutes / minutes) * sessions if minutes else sessions
         lookback = max(lookback, anchored + 2)
     source = params.get('source')
-    if isinstance(source, str) and source in INDICATOR_OPERANDS:
+    if isinstance(source, str) and IndicatorRegistry.has(source):
         lookback += _operand_warmup(source, params.get('source_params', {}), timeframe, calendar) - 1
     return lookback + int(params.get('shift', 0)) + 1  # Preceding observation for crosses.
 
@@ -115,17 +108,32 @@ def strategy_requirements(config: dict, calendar, *, role=None, numeric_outputs=
     return base, counts, sources
 
 
-def source_windows(timeframes, depths, calendar, start, end):
+def historical_source_windows(timeframes, depths, calendar, start, end):
+    """Estimate history acquisition without applying today's hours to older sessions."""
     families = {source_timeframe(tf) for tf in timeframes}
-    return {source: (calendar.warmup_start(start, depths[source], source=source,
-                    include_weekly=source == CandleTimeframe.D1 and CandleTimeframe.W1 in timeframes), end)
-            for source in families}
+    local_start = day_start(start, calendar.zone)
+    windows = {}
+    for source in families:
+        depth = depths[source]
+        days = max(1, ceil(depth * 1.8) if source == CandleTimeframe.D1 else ceil(depth / 240 * 1.8))
+        left = local_start - timedelta(days=min(days, calendar.MAX_WARMUP_CALENDAR_DAYS))
+        if source == CandleTimeframe.D1 and CandleTimeframe.W1 in timeframes:
+            left -= timedelta(days=left.weekday())
+        windows[source] = (left, end)
+    return windows
 
 
 def normalize_parameters(kind: str, values: dict) -> dict:
-    """Use the builder's parameter schema for all numerical paths."""
+    """Use the single-source plugin/operand parameter schema for all numerical paths."""
+    specs = get_operand_parameter_config(kind)
+    allowed_keys = {spec['key'] for spec in specs} | {'shift'}
+    if any(spec.get('type') == 'source' for spec in specs):
+        allowed_keys.add('source_params')
+    unknown = set(values) - allowed_keys
+    if unknown:
+        raise ValueError(f'Unsupported parameter(s) for {kind}: {", ".join(sorted(unknown))}.')
     result = {**get_operand_parameter_defaults(kind), **values}
-    for spec in get_operand_parameter_config(kind):
+    for spec in specs:
         key = spec['key']
         if key not in result:
             continue
@@ -143,10 +151,15 @@ def normalize_parameters(kind: str, values: dict) -> dict:
                 spec.get('max') is not None and number > spec['max']):
                 raise ValueError(f'{kind}.{key} is outside its supported range.')
             result[key] = int(number) if integral else number
-        elif spec['type'] in ('source', 'select') and value not in {item['value'] for item in spec.get('options', [])}:
-            raise ValueError(f'{kind}.{key} is not a supported choice.')
-    if kind == OperandType.MACD and result['fast_period'] >= result['slow_period']:
-        raise ValueError('MACD fast period must be smaller than its slow period.')
+        elif spec['type'] in ('source', 'select'):
+            options = {item['value'] for item in spec.get('options', [])}
+            if spec['type'] == 'source':
+                options |= {p.key for p in IndicatorRegistry.all().values() if p.allow_as_source}
+            if value not in options:
+                raise ValueError(f'{kind}.{key} is not a supported choice.')
+    plugin = IndicatorRegistry.get(kind)
+    if plugin is not None:
+        plugin.extra_validate(result)
     return result
 
 
@@ -220,6 +233,9 @@ class Program:
     rebind_rules: frozenset[int] = frozenset()
     rebind_setups: frozenset[str] = frozenset()
     outputs: dict[str, Operand] = field(default_factory=dict)
+    product_type: str = ''
+    historical: bool = False
+    _deadline_cache: dict = field(default_factory=dict, repr=False, compare=False)
 
     def permits_binding(self, binding):
         return (binding == self.binding if self.selection is None else
@@ -228,7 +244,6 @@ class Program:
 
     def for_source(self, role):
         """Cold projection: prepare only features required from this market."""
-        from dataclasses import replace
         counts, sources, features = self.market_inputs[role]
         return replace(self, counts=counts, sources=sources, features=features,
                        calendar=self.market_calendars[role], market_inputs={}, selection=None, candidates={})
@@ -240,7 +255,6 @@ class Program:
         live preparation boundary removes a source's unused candle warmup.
         A setup keeps its signal clock so capture expiry can count bars.
         """
-        from dataclasses import replace
         setup_clock = any(group.setup is not None for group in self.groups)
         inputs = {role: values if values[2] or (role == 'signal' and setup_clock) else ({}, {}, {})
                   for role, values in self.market_inputs.items()}
@@ -291,20 +305,27 @@ class Program:
     def allows_entry(self, at: datetime) -> bool:
         local = at.astimezone(self.zone)
         clock = local.time()
-        return (self.calendar.is_open(at) and
+        session_open = self.historical or self.calendar.is_open(at) or self.calendar.is_open(at - timedelta(microseconds=1))
+        return (session_open and
             (not self.trading_days or local.strftime('%A') in self.trading_days) and
             (self.start is None or clock >= self.start) and (self.end is None or clock <= self.end) and
             not self.square_off_due(at) and
             not any(left <= clock <= right for left, right in self.no_trade_windows))
 
     def square_off_deadline(self, session_at: datetime, *, calendar=None) -> datetime | None:
-        """Resolve the configured clock against the traded instrument's session."""
+        """Resolve the configured clock against the traded instrument's session (cached per day)."""
         if self.square_off_time is None:
             return None
         calendar = calendar or self.calendar
+        if self.historical:
+            return datetime.combine(session_at.astimezone(self.zone).date(), self.square_off_time, self.zone)
         day = calendar.session_bounds(session_at)[0].date()
+        cache_key = (id(calendar), day)
+        if cache_key in self._deadline_cache:
+            return self._deadline_cache[cache_key]
         periods = calendar.trading_periods(day)
         if not periods:
+            self._deadline_cache[cache_key] = None
             return None
         # Anchor the wall time to the regular opening date even on special days.
         opening = datetime.combine(day, calendar.market_open, calendar.zone)
@@ -317,14 +338,22 @@ class Program:
             deadline += timedelta(days=1)
         last_open, last_close = periods[-1]
         # Leave time to admit an exit before the actual exchange close.
-        return min(deadline, max(last_open, last_close - timedelta(minutes=1)))
+        resolved = min(deadline, max(last_open, last_close - timedelta(minutes=1)))
+        if len(self._deadline_cache) > 64:
+            self._deadline_cache.clear()
+        self._deadline_cache[cache_key] = resolved
+        return resolved
 
     def square_off_due(self, at: datetime, *, since=None, calendar=None) -> bool:
         if self.square_off_time is None:
             return False
         calendar = calendar or self.calendar
-        if since is not None and calendar.session_bounds(since)[0] < calendar.session_bounds(at)[0]:
-            return True  # A missed close stays due when the market next opens.
+        if since is not None:
+            if self.historical:
+                if since.astimezone(calendar.zone).date() < at.astimezone(calendar.zone).date():
+                    return True
+            elif calendar.session_day(since) < calendar.session_day(at):
+                return True  # A missed close stays due when the market next opens.
         deadline = self.square_off_deadline(since if since is not None else at, calendar=calendar)
         return deadline is not None and at >= deadline
 
@@ -336,7 +365,7 @@ def compile_strategy(config: dict, version: int, *, calendar, signal_calendar=No
     market_features = {'signal': {}, 'trade': {}}
 
     def operand(kind: str, params: dict, timeframe: str, source='signal') -> Operand:
-        kind = OperandType(kind)
+        kind = _resolve_operand_kind(kind)
         timeframe = CandleTimeframe(timeframe or base)
         parameters = normalize_parameters(kind, params)
         if kind == OperandType.MATH_EXPRESSION:
@@ -357,6 +386,8 @@ def compile_strategy(config: dict, version: int, *, calendar, signal_calendar=No
         # Shift belongs to the reader, not the indicator. Two shifts reuse one node.
         numerical = {key: value for key, value in parameters.items() if key != 'shift'}
         key = kind, timeframe, json.dumps(numerical, sort_keys=True, separators=(',', ':'))
+        if key not in features and len(features) >= 128:
+            raise ValueError('A strategy may reference at most 128 distinct indicator features.')
         result = Operand(kind, timeframe, parameters, feature=key, source=source)
         features[key] = result
         market_features[source][key] = result
@@ -413,7 +444,6 @@ def compile_strategy(config: dict, version: int, *, calendar, signal_calendar=No
     for group in sorted(config['rule_groups'], key=lambda item: item.get('priority') or 1):
         if not group.get('is_active', True):
             continue
-        from dataclasses import replace
         compiled = condition_group(group['condition'], group.get('name', ''), RuleType(group['rule_type']))
         if group.get('setup'):
             raw = group['setup']
@@ -469,6 +499,11 @@ def compile_strategy(config: dict, version: int, *, calendar, signal_calendar=No
     # Analytics can observe numeric formulas without inventing comparison rules.
     outputs = {name: compile_numeric(validate_tree(tree, expected='number', expressions=expressions), operand, named, window)
                for name, tree in numeric_outputs.items()}
+    raw_product = str(entry.get('product_type') or '')
+    if config.get('strategy_type') == StrategyType.INTRADAY and raw_product in ('', ProductType.CNC):
+        resolved_product = ProductType.INTRADAY
+    else:
+        resolved_product = raw_product
     return Program(version, base, counts, sources, tuple(groups), operators, features,
         Side(entry.get('entry_side', Side.BUY)), calendar, ZoneInfo(timing['timezone']),
         frozenset(day.title() for day in timing.get('trading_days') or []),
@@ -480,7 +515,8 @@ def compile_strategy(config: dict, version: int, *, calendar, signal_calendar=No
                 market_features[role]) for role in market_features},
         square_off_time=time.fromisoformat(timing['square_off_time']) if timing.get('square_off_time') else None,
         market_calendars={'signal': signal_calendar or calendar, 'trade': calendar}, initial_risk=initial_risk,
-        rebind_rules=frozenset(rebind_rules), rebind_setups=frozenset(rebind_setups), outputs=outputs)
+        rebind_rules=frozenset(rebind_rules), rebind_setups=frozenset(rebind_setups), outputs=outputs,
+        product_type=resolved_product)
 
 
 class CandleHistoryConflict(ValueError):
@@ -500,9 +536,14 @@ class FeatureGraph:
     def __init__(self, calendar, *, capacity: int):
         self.calendar, self.capacity = calendar, capacity
         self.features: dict[FeatureKey, Feature | RollingFeature] = {}
+        self._by_timeframe: dict[str, list[Feature | RollingFeature]] = {}
         self.completed: dict[str, datetime] = {}
         self.counts: dict[str, int] = {}
-        self.completions: dict[str, deque] = {}
+        self._completion_times: dict[str, deque[datetime]] = {}
+
+    def _add_feature(self, identity: FeatureKey, timeframe: str, node: Feature | RollingFeature) -> None:
+        self.features[identity] = node
+        self._by_timeframe.setdefault(timeframe, []).append(node)
 
     def register(self, program: Program) -> None:
         # Even a newly listed instrument with no completed bars must start
@@ -516,8 +557,9 @@ class FeatureGraph:
                 source = numerical.get('source', OperandType.CLOSE)
                 nested = None if source in PRICE_SOURCES else create(source,
                     normalize_parameters(source, numerical.get('source_params', {})), timeframe)
-                self.features[identity] = Feature(kind, numerical, calendar=self.calendar,
+                node = Feature(kind, numerical, calendar=self.calendar,
                     capacity=max(self.capacity, program.counts[timeframe]), source=nested)
+                self._add_feature(identity, timeframe, node)
             return self.features[identity]
         def reader(item):
             # Resolve readers once, before ticks. Insertion order is topological:
@@ -525,8 +567,9 @@ class FeatureGraph:
             if item.window is not None:
                 if item.feature not in self.features:
                     source = reader(item.variables[0][1])
-                    self.features[item.feature] = RollingFeature(*item.window, source=source,
+                    node = RollingFeature(*item.window, source=source,
                         capacity=max(self.capacity, program.counts[item.timeframe]))
+                    self._add_feature(item.feature, item.timeframe, node)
                 return self.features[item.feature].at
             if item.feature is not None:
                 feature = create(item.kind, item.parameters, item.timeframe)
@@ -546,13 +589,15 @@ class FeatureGraph:
     def append(self, timeframe: str, candle: Candle) -> None:
         if timeframe in self.completed and candle.closed_at <= self.completed[timeframe]:
             raise CandleHistoryConflict('Repeated or out-of-order candle; prepare a new graph after a history correction.')
-        for identity, feature in self.features.items():
-            if identity[1] == timeframe:
-                feature.update(candle)
+        for feature in self._by_timeframe.get(timeframe, ()):
+            feature.update(candle)
         self.completed[timeframe] = candle.closed_at
         self.counts[timeframe] = self.counts.get(timeframe, 0) + 1
-        self.completions.setdefault(timeframe, deque(maxlen=self.capacity)).append(
-            (candle.closed_at, self.counts[timeframe]))
+        times = self._completion_times.get(timeframe)
+        if times is None:
+            times = deque(maxlen=self.capacity)
+            self._completion_times[timeframe] = times
+        times.append(candle.closed_at)
 
     def completed_at(self, timeframe: str, at: datetime) -> tuple[datetime | None, int]:
         latest = self.completed.get(timeframe)
@@ -560,10 +605,23 @@ class FeatureGraph:
             return None, 0
         if latest <= at:
             return latest, self.counts[timeframe]
-        for completed, count in reversed(self.completions[timeframe]):
-            if completed <= at:
-                return completed, count
-        return None, 0
+        times = self._completion_times[timeframe]
+        idx = bisect_right(times, at) - 1
+        if idx < 0:
+            return None, 0
+        # Retained completions are consecutive, even after the deque rolls over.
+        return times[idx], self.counts[timeframe] - len(times) + idx + 1
+
+    def completions_between(self, timeframe: str, after: datetime | None, up_to: datetime) -> int:
+        times = self._completion_times.get(timeframe)
+        if not times:
+            return 0
+        _, end_count = self.completed_at(timeframe, up_to)
+        if after is None:
+            return end_count
+        _, previous_count = self.completed_at(timeframe, after)
+        evicted = self.counts[timeframe] - len(times)
+        return max(0, end_count - max(evicted, previous_count))
 
     def ready(self, program: Program, at: datetime) -> bool:
         return all(self.completed_at(tf, at)[1] >= count for tf, count in program.counts.items())

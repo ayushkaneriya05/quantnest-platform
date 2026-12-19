@@ -145,6 +145,11 @@ def resolve_charge_rates(profile, instrument_type, classification, segment, exch
         market = f'{exchange.lower()}_cash'
     rates.update({key: str(value) for key, value in profile.get('market_rates', {}).get(market, {}).items()})
     if not derivative and classification == ProductType.CNC:
-        rates['brokerage_pct'] = rates.get('brokerage_delivery_pct', rates.get('brokerage_pct', '0'))
+        delivery_pct = rates.get('brokerage_delivery_pct', rates.get('brokerage_pct', '0'))
+        rates['brokerage_pct'] = delivery_pct
+        # Honor explicit ₹0 delivery brokerage (e.g. Zerodha/discount zero-delivery)
+        # instead of falling back to flat intraday brokerage_per_order.
+        if 'brokerage_delivery_pct' in rates and Decimal(str(delivery_pct)) == 0:
+            rates['brokerage_per_order'] = '0'
         rates['stamp_duty_pct'] = rates.get('stamp_delivery_pct', rates.get('stamp_duty_pct', '0'))
     return rates

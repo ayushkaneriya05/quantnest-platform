@@ -78,7 +78,12 @@ export default function StrategyList() {
     setLoading(true);
     setError("");
     try {
-      const data = await strategyApi.getAll({ page, page_size: pageSize, ...(filter !== 'all' ? { status: filter.toUpperCase() } : {}) });
+      const data = await strategyApi.getAll({
+        page,
+        page_size: pageSize,
+        ...(filter !== 'all' ? { status: filter.toUpperCase() } : {}),
+        ...(search.trim() ? { search: search.trim() } : {}),
+      });
       if (generation !== request.current) return;
       setStrategies(data.results); setMetadata(data); accept(data);
       if (refreshSummary || !summaryLoaded.current) {
@@ -99,7 +104,8 @@ export default function StrategyList() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [filter, setFilter] = useQueryState("status", 'all', { namespace: "", replace: false });
-  const { page, pageSize, setPage, setPageSize, accept } = usePagination(filter);
+  const [search, setSearch] = useQueryState("search", "", { namespace: "", replace: true });
+  const { page, pageSize, setPage, setPageSize, accept } = usePagination(JSON.stringify([filter, search]));
   const [metadata, setMetadata] = useState({ count: 0 });
   const [summary, setSummary] = useState({ total: 0, statuses: {} });
   const request = useRef(0);
@@ -126,11 +132,10 @@ export default function StrategyList() {
 
 
   useEffect(() => {
-    fetchStrategies(false);
-    const guard = request; return () => { guard.current++; };
-  }, [fetchStrategies, page, pageSize, filter]);
-
-
+    const timer = setTimeout(() => fetchStrategies(false), search ? 250 : 0);
+    const guard = request;
+    return () => { clearTimeout(timer); guard.current++; };
+  }, [fetchStrategies, page, pageSize, filter, search]);
 
   // Set page actions in header
   const pageActions = useMemo(() => (
@@ -358,7 +363,16 @@ export default function StrategyList() {
   return (
     <div className="page-content">
       {/* Filters */}
-      <PageTabs appearance="outline" label="Strategy status" value={filter} onValueChange={setFilter} items={['all', 'draft', 'active', 'paused', 'archived'].map(value => ({ value, label: value.charAt(0).toUpperCase() + value.slice(1), count: filterCounts[value] || undefined }))} />
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <PageTabs appearance="outline" label="Strategy status" value={filter} onValueChange={setFilter} items={['all', 'draft', 'active', 'paused', 'archived'].map(value => ({ value, label: value.charAt(0).toUpperCase() + value.slice(1), count: filterCounts[value] || undefined }))} />
+        <Input
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          placeholder="Search strategies by name..."
+          aria-label="Search strategies"
+          className="w-full sm:w-64"
+        />
+      </div>
 
       {/* Strategy Grid */}
       {loading ? (
@@ -397,8 +411,17 @@ export default function StrategyList() {
             return (
               <Card
                 key={strategy.id}
-                className="bg-card/40 border-border/80 hover:border-border hover:bg-card/60 transition-all duration-200 cursor-pointer group"
+                role="button"
+                tabIndex={0}
+                aria-label={`Open strategy ${strategy.name}`}
+                className="bg-card/40 border-border/80 hover:border-border hover:bg-card/60 transition-all duration-200 cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 onClick={() => handleEdit(strategy.id)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' || event.key === ' ') {
+                    event.preventDefault();
+                    handleEdit(strategy.id);
+                  }
+                }}
               >
                 <CardHeader className="pb-3">
                   <div className="flex justify-between items-start">
@@ -449,6 +472,7 @@ export default function StrategyList() {
                       onClick={() => handleEdit(strategy.id)}
                       className="w-8 p-0"
                       title="Edit strategy"
+                      aria-label={`Edit ${strategy.name}`}
                     >
                       <Edit className="h-3.5 w-3.5" />
                     </Button>
@@ -458,6 +482,7 @@ export default function StrategyList() {
                       onClick={() => handleClone(strategy.id)}
                       className="w-8 p-0"
                       title="Clone strategy"
+                      aria-label={`Clone ${strategy.name}`}
                     >
                       <Copy className="h-3.5 w-3.5" />
                     </Button>
@@ -467,6 +492,7 @@ export default function StrategyList() {
                       onClick={() => handleBacktest(strategy.id)}
                       className="w-8 p-0"
                       title="Backtest strategy"
+                      aria-label={`Backtest ${strategy.name}`}
                     >
                       <TestTube className="h-3.5 w-3.5" />
                     </Button>
@@ -477,6 +503,7 @@ export default function StrategyList() {
                         onClick={() => openPaperDeploy(strategy)}
                         className="w-8 p-0"
                         title="Deploy to paper trading"
+                        aria-label={`Deploy ${strategy.name} to paper trading`}
                         disabled={deployingId === strategy.id}
                       >
                         {deployingId === strategy.id ? <LoaderMark className="h-3.5 w-3.5" /> : <FlaskConical className="h-3.5 w-3.5" />}
@@ -489,6 +516,7 @@ export default function StrategyList() {
                         onClick={() => openLiveDeploy(strategy)}
                         className="w-8 p-0"
                         title="Deploy to connected broker"
+                        aria-label={`Deploy ${strategy.name} to connected broker`}
                         disabled={deployingId === strategy.id}
                       >
                         <Rocket className="h-3.5 w-3.5" />
@@ -501,6 +529,7 @@ export default function StrategyList() {
                         onClick={() => handleActivate(strategy.id)}
                         className="w-8 p-0"
                         title="Activate strategy"
+                        aria-label={`Activate ${strategy.name}`}
                       >
                         <Play className="h-3.5 w-3.5" />
                       </Button>
@@ -513,6 +542,7 @@ export default function StrategyList() {
                           onClick={() => handlePause(strategy.id)}
                           className="w-8 p-0"
                           title="Pause strategy"
+                          aria-label={`Pause ${strategy.name}`}
                         >
                           <Pause className="h-3.5 w-3.5" />
                         </Button>
@@ -522,6 +552,7 @@ export default function StrategyList() {
                           onClick={() => handleArchive(strategy.id)}
                           className="w-8 p-0"
                           title="Archive strategy"
+                          aria-label={`Archive ${strategy.name}`}
                         >
                           <Archive className="h-3.5 w-3.5" />
                         </Button>
@@ -534,6 +565,7 @@ export default function StrategyList() {
                         onClick={() => handleActivate(strategy.id)}
                         className="w-8 p-0"
                         title="Resume strategy"
+                        aria-label={`Resume ${strategy.name}`}
                       >
                         <Play className="h-3.5 w-3.5" />
                       </Button>
@@ -545,6 +577,7 @@ export default function StrategyList() {
                         onClick={() => handleUnarchive(strategy.id)}
                         className="w-8 p-0"
                         title="Unarchive strategy"
+                        aria-label={`Unarchive ${strategy.name}`}
                       >
                         <RotateCcw className="h-3.5 w-3.5" />
                       </Button>
@@ -555,6 +588,7 @@ export default function StrategyList() {
                       onClick={() => handleDelete(strategy)}
                       className="w-8 p-0 ml-auto"
                       title="Delete strategy"
+                      aria-label={`Delete ${strategy.name}`}
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </Button>

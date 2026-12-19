@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta, timezone as utc
 import hmac
 import hashlib
+import re
 from dateutil.relativedelta import relativedelta
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -120,14 +121,27 @@ def get_checkout_data(attempt):
         "catalog_revision": attempt.catalog.revision, "error_code": attempt.error_code}
 
 
+_PROVIDER_ID_RE = re.compile(r"^(pay|order|sub|inv|plan|rfnd|disp)_[A-Za-z0-9]{1,80}$")
+
+
+def validate_provider_id(value, expected_prefix: str) -> str:
+    if not isinstance(value, str) or not value.startswith(f"{expected_prefix}_") or not _PROVIDER_ID_RE.match(value):
+        reject_request("invalid_provider_id", f"Invalid payment provider identifier ({expected_prefix}).")
+    return value
+
+
 def verify_payment(payment_id, *, user=None):
+    payment_id = validate_provider_id(payment_id, "pay")
     payment_data = request_razorpay("GET", "payments/" + payment_id)
     order_id = payment_data.get("order_id")
     subscription_id = payment_data.get("subscription_id")
     invoice_data = {}
     if payment_data.get("invoice_id"):
-        invoice_data = request_razorpay("GET", "invoices/" + payment_data["invoice_id"])
+        invoice_id = validate_provider_id(payment_data["invoice_id"], "inv")
+        invoice_data = request_razorpay("GET", "invoices/" + invoice_id)
         subscription_id = invoice_data.get("subscription_id")
+    if subscription_id:
+        subscription_id = validate_provider_id(subscription_id, "sub")
     attempt = PaymentAttempt.objects.filter(provider_subscription_id=subscription_id).first() if subscription_id else None
     if not attempt and order_id:
         attempt = PaymentAttempt.objects.filter(provider_order_id=order_id).first()
@@ -210,7 +224,8 @@ def verify_payment(payment_id, *, user=None):
         if not subscription.paid_through or end > subscription.paid_through:
             subscription.plan, subscription.catalog = purchased_plan, purchased_catalog
             subscription.period_start, subscription.paid_through = start, end
-            subscription.provider_id = subscription_id
+            if subscription_id:
+                subscription.provider_id = subscription_id
             subscription.status = "active"
             if subscription.scheduled_plan == purchased_plan:
                 subscription.scheduled_plan = ""
@@ -244,16 +259,19 @@ def process_payment_webhook(payload):
         verified = verify_payment(payment_id)
         if event_type.startswith("refund."):
             if refund.get("id"):
-                verified_refund = request_razorpay("GET", f"payments/{verified.provider_id}/refunds/{refund['id']}")
+                refund_id = validate_provider_id(refund["id"], "rfnd")
+                verified_refund = request_razorpay("GET", f"payments/{verified.provider_id}/refunds/{refund_id}")
                 record_refund(verified, verified_refund)
                 request = RefundRequest.objects.filter(payment=verified, provider_id=verified_refund["id"]).first()
                 if request:
                     apply_verified_refund(request, verified_refund)
         if event_type.startswith("payment.dispute.") and dispute.get("id"):
-            record_dispute(verified, request_razorpay("GET", "disputes/" + dispute["id"]))
+            dispute_id = validate_provider_id(dispute["id"], "disp")
+            record_dispute(verified, request_razorpay("GET", "disputes/" + dispute_id))
     subscription_data = entities.get("subscription", {}).get("entity", {})
     if subscription_data.get("id"):
-        state = request_razorpay("GET", "subscriptions/" + subscription_data["id"])
+        sub_id = validate_provider_id(subscription_data["id"], "sub")
+        state = request_razorpay("GET", "subscriptions/" + sub_id)
         Subscription.objects.filter(provider_id=state["id"]).update(cancel_at_end=
             state.get("status") in {"cancelled", "completed"} or bool(state.get("cancel_at_cycle_end")))
 
@@ -262,12 +280,19 @@ def cancel_subscription_renewal(user):
     subscription = Subscription.objects.filter(user=user).first()
     if not subscription:
         reject_request("subscription_required", "There is no paid subscription to cancel.")
-    if subscription.provider_id and not subscription.cancel_at_end:
-        request_razorpay("POST", f"subscriptions/{subscription.provider_id}/cancel", {"cancel_at_cycle_end": 1})
-    subscription.cancel_at_end = True
-    subscription.scheduled_plan = ""
-    subscription.save(update_fields=["cancel_at_end", "scheduled_plan", "updated_at"])
-    return subscription
+    provider_id = subscription.provider_id if subscription.provider_id and not subscription.cancel_at_end else None
+    if provider_id:
+        provider_id = validate_provider_id(provider_id, "sub")
+        request_razorpay("POST", f"subscriptions/{provider_id}/cancel", {"cancel_at_cycle_end": 1})
+    with transaction.atomic():
+        get_user_model().objects.select_for_update().get(pk=user.pk)
+        subscription = Subscription.objects.select_for_update().filter(user=user).first()
+        if not subscription:
+            reject_request("subscription_required", "There is no paid subscription to cancel.")
+        subscription.cancel_at_end = True
+        subscription.scheduled_plan = ""
+        subscription.save(update_fields=["cancel_at_end", "scheduled_plan", "updated_at"])
+        return subscription
 
 
 def schedule_plan_change(user, plan, approved_total=None):
@@ -278,7 +303,13 @@ def schedule_plan_change(user, plan, approved_total=None):
     if plan == "explore":
         return cancel_subscription_renewal(user)
     subscription = Subscription.objects.select_related("catalog").filter(user=user).first()
-    if not subscription or not subscription.provider_id or not subscription.paid_through:
+    if (
+        not subscription
+        or subscription.status != "active"
+        or subscription.cancel_at_end
+        or not subscription.provider_id
+        or not subscription.paid_through
+    ):
         reject_request("automatic_subscription_required", "Choose a new plan through reviewed checkout for manual renewal.")
     if plan == subscription.plan and not subscription.scheduled_plan:
         return subscription
@@ -287,10 +318,13 @@ def schedule_plan_change(user, plan, approved_total=None):
     base, total = reviewed["base_minor"], reviewed["total_minor"]
     if approved_total != total:
         reject_request("checkout_total_changed", "Review the renewal total before confirming.", total_minor=total)
-    mapping = PriceMapping.objects.filter(catalog=catalog, plan=plan, total_minor=total).first()
+    mapping = PriceMapping.objects.filter(
+        catalog=catalog, plan=plan, total_minor=total, tax_bps=settings.BILLING_TAX_BPS
+    ).first()
     if not mapping:
         reject_request("provider_price_unavailable", "Automatic plan changes await an approved provider price mapping.")
-    verified_plan = request_razorpay("GET", "plans/" + mapping.provider_plan_id)
+    plan_id = validate_provider_id(mapping.provider_plan_id, "plan")
+    verified_plan = request_razorpay("GET", "plans/" + plan_id)
     if verified_plan.get("item", {}).get("amount") != total or verified_plan.get("item", {}).get("currency") != "INR" or verified_plan.get("period") != "monthly" or verified_plan.get("interval") != 1:
         reject_request("provider_price_mismatch", "The provider plan does not match the reviewed price.")
     with transaction.atomic():

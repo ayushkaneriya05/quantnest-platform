@@ -82,7 +82,7 @@ For a new installation:
 ```sh
 umask 077
 cp infra/public/backend.env.example infra/public/backend.env
-cp infra/public/research.env.example infra/public/research.env
+cp infra/shared/research.env.example infra/public/research.env
 chmod 600 infra/public/backend.env infra/public/research.env
 nano infra/public/backend.env
 ```

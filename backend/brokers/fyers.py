@@ -1,4 +1,5 @@
 """FYERS V3 authentication and trading adapter. Vendor keys stay in this module."""
+import logging
 import re
 import time
 from hashlib import sha256
@@ -9,16 +10,17 @@ from zoneinfo import ZoneInfo
 
 import requests
 from django.conf import settings
-from django.core.cache import cache
 from django.urls import reverse
 from fyers_apiv3 import fyersModel
 from rest_framework import serializers
 
-from common.enums import BrokerName, OrderStatus, Side
-from .base import BROKER_SESSION_EXPIRED_CACHE_KEY, BaseBrokerAdapter
+from common.enums import BrokerName, OrderStatus, OrderType, Side
+from .base import BaseBrokerAdapter
+from .dto import BrokerCapabilities, BrokerPosition, BrokerTrade
 from .models import BrokerSession
 
 FYERS_API_URL = "https://api-t1.fyers.in/api/v3"
+logger = logging.getLogger(__name__)
 
 
 class FyersConfigurationSerializer(serializers.Serializer):
@@ -83,6 +85,44 @@ class FyersAdapter(BaseBrokerAdapter):
         5: OrderStatus.REJECTED, 6: OrderStatus.PENDING, 7: OrderStatus.EXPIRED,
     }
     API_URL = FYERS_API_URL
+    capabilities = BrokerCapabilities(
+        supported_order_types=frozenset({OrderType.MARKET, OrderType.LIMIT, OrderType.STOP_MARKET, OrderType.STOP_LIMIT}),
+        supported_exchanges=frozenset({"NSE", "BSE", "MCX"}),
+        supports_modify_order=False,
+        supports_ws_order_stream=True,
+        supports_positions_sync=True,
+        supports_tradebook_sync=True,
+        auth_type="INDIVIDUAL_APP",
+        callback_code_param="auth_code",
+        enabled=True,
+    )
+    _FYERS_ORDER_TYPE_MAP = {
+        OrderType.LIMIT: 1,
+        OrderType.MARKET: 2,
+        OrderType.STOP_MARKET: 3,
+        OrderType.STOP_LIMIT: 4,
+    }
+    _AUTH_ERROR_CODES = frozenset({-8, -15, -16, -17, -99})
+    _RETRYABLE_CODES = frozenset({-429, 429, 500, 502, 503, 504})
+    _http_session = None
+
+    @classmethod
+    def _session(cls) -> requests.Session:
+        """Process-wide HTTP keep-alive connection pool eliminating TCP+TLS handshakes per order."""
+        if cls._http_session is None:
+            from requests.adapters import HTTPAdapter
+            session = requests.Session()
+            adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32, max_retries=0)
+            session.mount("https://", adapter)
+            session.mount("http://", adapter)
+            cls._http_session = session
+        return cls._http_session
+
+    def _invalidate_session(self, session) -> None:
+        if session and session.pk and BrokerSession.objects.filter(pk=session.pk, is_valid=True).update(is_valid=False):
+            session.is_valid = False
+            from .base import notify_broker_session_expired
+            notify_broker_session_expired(self.credential)
 
     @staticmethod
     def connection_details() -> dict:
@@ -100,40 +140,51 @@ class FyersAdapter(BaseBrokerAdapter):
     def _log_response(self, endpoint, request, response, started_at):
         self._log(endpoint, request, response, started_at=started_at,
                   status_code=400 if response.get("s") == "error" else 200,
-                  error_message=response["message"] if response.get("s") == "error" else "")
+                  error_message=response.get("message", "") if response.get("s") == "error" else "")
 
     def _request(self, method: str, path: str, session, data=None) -> dict:
-        # The SDK hides transport errors and leaves GET calls without timeouts.
-        # Bound every broker call; uncertain mutations must reach reconciliation.
+        # Use pooled keep-alive HTTP session; bound every call and invalidate revoked tokens immediately.
         try:
-            response = requests.request(
+            response = self._session().request(
                 method, self.API_URL + path, json=data,
                 headers={"Authorization": f"{self.credential.client_id}:{session.access_token}", "version": "3"},
-                timeout=(5, 10),
+                timeout=(3, 8), allow_redirects=False,
             )
+            if response.status_code in (401, 403):
+                self._invalidate_session(session)
+                raise ValueError("Broker session expired or revoked. Reconnect this broker account.")
+            if response.status_code == 429:
+                return {"s": "error", "code": 429, "message": "Broker rate limit exceeded; retry shortly."}
             if response.status_code >= 500:
                 response.raise_for_status()
-            return response.json()
+            if 300 <= response.status_code < 400:
+                raise requests.RequestException("Unexpected broker redirect.")
+            payload = response.json()
+            if not isinstance(payload, dict):
+                raise requests.RequestException("Invalid broker response.")
+            if payload.get("s") == "error" and payload.get("code") in self._AUTH_ERROR_CODES:
+                self._invalidate_session(session)
+            return payload
         except requests.RequestException as exc:
             if method == "GET":
                 raise ValueError("FYERS account data is temporarily unavailable. Retry after the connection recovers.") from exc
-            raise
+            # requests.JSONDecodeError is also a ValueError. The dispatcher treats
+            # ValueError as a definite rejection, which a malformed reply cannot prove.
+            raise RuntimeError("Broker response unavailable. Reconcile the order before retrying.") from exc
 
     def generate_auth_url(self, state: str) -> str:
         return self._auth().authorization_url(state)
 
     def exchange_auth_code(self, auth_code: str):
         token = self._auth().exchange_code(auth_code)
-        BrokerSession.objects.filter(credential=self.credential, is_valid=True).update(is_valid=False)
-        session = BrokerSession.objects.create(
+        return BrokerSession(
             credential=self.credential, access_token=token["access_token"], token_expiry=token["expires_at"],
+            is_valid=False,
         )
-        cache.delete(BROKER_SESSION_EXPIRED_CACHE_KEY.format(credential_id=self.credential.pk))
-        return session
 
-    def get_profile(self) -> dict:
+    def get_profile(self, *, session=None) -> dict:
         started_at = time.perf_counter()
-        response = self._request("GET", "/profile", self.get_session())
+        response = self._request("GET", "/profile", session or self.get_session())
         # Do not persist masked personal/security fields in API logs.
         if response["s"] != "ok":
             raise ValueError(response["message"])
@@ -160,20 +211,36 @@ class FyersAdapter(BaseBrokerAdapter):
 
     def normalize_order(self, row: dict) -> dict:
         """Consume the documented REST / Python SDK camel-case order schema."""
-        ordered_at = datetime.strptime(row["orderDateTime"], "%d-%b-%Y %H:%M:%S").replace(
-            tzinfo=ZoneInfo("Asia/Kolkata")).astimezone(datetime_timezone.utc)
+        raw_dt = str(row.get("orderDateTime") or "").strip()
+        if raw_dt:
+            ordered_at = datetime.strptime(raw_dt, "%d-%b-%Y %H:%M:%S").replace(
+                tzinfo=ZoneInfo("Asia/Kolkata")).astimezone(datetime_timezone.utc)
+        else:
+            ordered_at = datetime.now(datetime_timezone.utc)
         # This raw documented OMS clock is retained by our socket's SDK mapper.
         event_epoch = row.get("brokerUpdateTime")
         event_at = datetime.fromtimestamp(event_epoch, datetime_timezone.utc) if event_epoch else None
+        raw_tag = str(row.get("orderTag") or "")
+        if ":" in raw_tag and raw_tag.split(":", 1)[0].isdigit():
+            clean_tag = raw_tag.split(":", 1)[1]
+        else:
+            clean_tag = raw_tag
+        raw_status = row.get("status")
+        status_code: int | None = None
+        if raw_status is not None:
+            try:
+                status_code = int(raw_status)
+            except (TypeError, ValueError):
+                status_code = None
         return {
-            "broker_order_id": row["id"], "exchange_order_id": row.get("exchOrdId", ""),
-            "order_tag": row.get("orderTag", "").removeprefix("1:"),
-            "symbol": row["symbol"], "product_type": row["productType"], "side": self.ORDER_SIDES[row["side"]],
-            "quantity": row["qty"], "filled_quantity": row.get("filledQty", 0),
-            "pending_quantity": row["remainingQuantity"],
-            "avg_fill_price": Decimal(str(row.get("tradedPrice", 0))),
-            "status": self.ORDER_STATUSES.get(row["status"], "UNKNOWN"),
-            "rejection_reason": row.get("message", ""), "broker_ordered_at": ordered_at.isoformat(),
+            "broker_order_id": str(row.get("id") or ""), "exchange_order_id": str(row.get("exchOrdId") or ""),
+            "order_tag": clean_tag,
+            "symbol": row["symbol"], "product_type": row.get("productType", ""), "side": self.ORDER_SIDES[row["side"]],
+            "quantity": int(row["qty"]), "filled_quantity": int(row.get("filledQty") or 0),
+            "pending_quantity": int(row.get("remainingQuantity") or 0),
+            "avg_fill_price": Decimal(str(row.get("tradedPrice") or 0)),
+            "status": self.ORDER_STATUSES.get(status_code, "UNKNOWN") if status_code is not None else "UNKNOWN",
+            "rejection_reason": str(row.get("message") or ""), "broker_ordered_at": ordered_at.isoformat(),
             "broker_updated_at": event_at.isoformat() if event_at else None,
         }
 
@@ -183,29 +250,98 @@ class FyersAdapter(BaseBrokerAdapter):
         self._log_response("fyers.orderbook", {}, response, started_at)
         if response["s"] != "ok":
             raise ValueError(response["message"])
-        return [self.normalize_order(row) for row in response["orderBook"]]
+        normalized: list[dict] = []
+        for row in response.get("orderBook") or []:
+            try:
+                normalized.append(self.normalize_order(row))
+            except Exception:
+                logger.warning("Skipping unparseable FYERS orderbook row id=%s", row.get("id") if isinstance(row, dict) else None)
+        return normalized
+
+    def get_positions(self) -> list[BrokerPosition]:
+        started_at = time.perf_counter()
+        response = self._request("GET", "/positions", self.get_session())
+        self._log_response("fyers.positions", {}, response, started_at)
+        if response.get("s") != "ok":
+            raise ValueError(response.get("message", "Could not fetch FYERS positions."))
+        positions: list[BrokerPosition] = []
+        for row in response.get("netPositions", []):
+            positions.append(BrokerPosition(
+                symbol=row.get("symbol", ""),
+                product_type=row.get("productType", ""),
+                net_quantity=int(row.get("netQty", 0)),
+                buy_avg=Decimal(str(row.get("buyAvg", 0))),
+                sell_avg=Decimal(str(row.get("sellAvg", 0))),
+                ltp=Decimal(str(row.get("ltp", 0))),
+                realized_pnl=Decimal(str(row.get("realized_profit", 0))),
+                unrealized_pnl=Decimal(str(row.get("unrealized_profit", 0))),
+                raw=row,
+            ))
+        return positions
+
+    def get_tradebook(self) -> list[BrokerTrade]:
+        started_at = time.perf_counter()
+        response = self._request("GET", "/tradebook", self.get_session())
+        self._log_response("fyers.tradebook", {}, response, started_at)
+        if response.get("s") != "ok":
+            raise ValueError(response.get("message", "Could not fetch FYERS tradebook."))
+        trades: list[BrokerTrade] = []
+        for row in response.get("tradeBook", []):
+            trades.append(BrokerTrade(
+                broker_order_id=str(row.get("orderNumber", "")),
+                trade_id=str(row.get("tradeNumber", "")),
+                symbol=row.get("symbol", ""),
+                side=self.ORDER_SIDES.get(row.get("side"), Side.BUY),
+                quantity=int(row.get("tradedQty", 0)),
+                price=Decimal(str(row.get("tradePrice", 0))),
+                raw=row,
+            ))
+        return trades
 
     def place_order(self, payload: dict, session) -> dict:
         self.validate_order(payload)
         if not re.fullmatch(r"[A-Za-z0-9]{1,30}", payload["order_tag"]):
             raise ValueError("FYERS order tags must contain 1 to 30 letters or digits.")
+        fyers_type = self._FYERS_ORDER_TYPE_MAP[payload["order_type"]]
         request = {
-            "symbol": payload["instrument"], "qty": payload["quantity"], "type": 2,
-            "side": 1 if payload["side"] == Side.BUY else -1, "productType": payload["product_type"],
-            "limitPrice": 0, "stopPrice": 0, "validity": "DAY", "disclosedQty": 0,
-            "offlineOrder": False, "orderTag": payload["order_tag"], "isSliceOrder": False,
+            "symbol": payload["instrument"],
+            "qty": payload["quantity"],
+            "type": fyers_type,
+            "side": 1 if payload["side"] == Side.BUY else -1,
+            "productType": payload["product_type"],
+            "limitPrice": float(payload["limit_price"]) if payload.get("limit_price") is not None else 0,
+            "stopPrice": float(payload["trigger_price"]) if payload.get("trigger_price") is not None else 0,
+            "validity": payload.get("validity", "DAY"),
+            "disclosedQty": 0,
+            "offlineOrder": False,
+            "orderTag": payload["order_tag"],
+            "isSliceOrder": False,
         }
         started_at = time.perf_counter()
         response = self._request("POST", "/orders/sync", session, request)
         self._log_response("fyers.place_order", request, response, started_at)
         status = "UNKNOWN"
-        if response.get("code") != 201:
+        error_kind = ""
+        code = response.get("code")
+        if code != 201:
             if response.get("s") == "ok" and response.get("id"):
                 status = OrderStatus.PLACED
             elif response.get("s") == "error":
                 status = OrderStatus.REJECTED
-        return {"broker_order_id": response.get("id", ""), "exchange_order_id": "",
-                "status": status, "message": response.get("message", ""), "raw_response": response}
+                if code in self._AUTH_ERROR_CODES:
+                    error_kind = "AUTH_EXPIRED"
+                elif code in self._RETRYABLE_CODES:
+                    error_kind = "RETRYABLE"
+                else:
+                    error_kind = "TERMINAL"
+        return {
+            "broker_order_id": response.get("id", ""),
+            "exchange_order_id": "",
+            "status": status,
+            "error_kind": error_kind,
+            "message": response.get("message", ""),
+            "raw_response": response,
+        }
 
     def cancel_order(self, broker_order_id: str) -> dict:
         started_at = time.perf_counter()

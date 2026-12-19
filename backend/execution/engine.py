@@ -37,6 +37,9 @@ class EvaluationUnit:
     peak: float = nan
     risk_distance: float = 0.0
     exit_reason: str = ''
+    exit_retries: int = 0
+    exit_cooldown_until: float = 0.0
+    last_evaluated_ts: float = 0.0
     previous: dict[int, tuple[float, float]] = field(default_factory=dict)
     samples: dict[int, tuple] = field(default_factory=dict)
     setups: dict[str, dict] = field(default_factory=dict)
@@ -99,17 +102,30 @@ class EvaluationUnit:
     def update_position(self, position: PositionView) -> None:
         if position.revision < self.position.revision:
             return
-        if position.revision != self.position.revision:
+        revision_changed = position.revision != self.position.revision
+        was_pending = self.position.pending
+        if revision_changed:
             # Today's position values must never be broadcast across yesterday's
             # candles to manufacture a historical crossing.
             self.previous.clear()
             self.samples.clear()
+            self.exit_retries = 0
+            self.exit_cooldown_until = 0.0
             if not self.position.quantity or self.position.quantity * position.quantity <= 0:
                 self.peak = float(position.average) if position.quantity else nan
                 self.risk_distance = 0.0
                 self.exit_reason = ''
+        elif not position.pending and (was_pending or self.pending) and self.exit_reason:
+            # An exit order for the owned position was rejected/cancelled without changing exposure;
+            # apply bounded retry + 15s cooldown to prevent tick-rate broker exit storms.
+            self.exit_retries += 1
+            if self.exit_retries >= 3:
+                self.exit_reason = ''
+            else:
+                self.exit_cooldown_until = self.last_evaluated_ts + 15.0
         self.position = position
-        self.pending = ''
+        if revision_changed or not position.pending:
+            self.pending = ''
         self._restore_owned_setup()
         for state in self.setups.values():
             if position.quantity and state['phase'] == 'fired':
@@ -122,6 +138,12 @@ class EvaluationUnit:
     def reject_intent(self, identity: str) -> None:
         if self.pending == identity:
             self.pending = ''
+            if self.exit_reason:
+                self.exit_retries += 1
+                if self.exit_retries >= 3:
+                    self.exit_reason = ''
+                else:
+                    self.exit_cooldown_until = self.last_evaluated_ts + 15.0
             if not self.position.quantity and not self.position.pending:
                 for state in self.setups.values():
                     if state['phase'] == 'fired':
@@ -151,7 +173,8 @@ class EvaluationUnit:
             observed = self.source_quotes.get(operand.source) if self.source_cursors else tick
             return observed.price if observed is not None and observed.event_time <= tick.evaluated_at else nan
         if kind == OperandType.MATH_EXPRESSION:
-            assert operand.calculation is not None, 'Arithmetic operands must be compiled before evaluation.'
+            if operand.calculation is None:
+                raise RuntimeError('Arithmetic operands must be compiled before evaluation.')
             name = operand.expression_name
             if name and name in self.expression_values:
                 return self.expression_values[name]
@@ -180,10 +203,17 @@ class EvaluationUnit:
                 return nan
             if not self.risk_distance:
                 # Freeze risk from inputs available when the position opened.
-                # Later ATR/stop changes must not rewrite the initial R multiple.
+                # Swap expression_values so current-tick cached expressions never
+                # leak into the historical entry-time risk denominator.
                 initial = replace(tick, event_time=position.opened_at or tick.event_time, closed_at=None, price=entry)
-                self.risk_distance = self.program.stop_distance(entry,
-                    lambda operand: self.value(operand, graph, initial), position.quantity > 0)
+                saved_expr_values = self.expression_values
+                self.expression_values = {}
+                try:
+                    self.risk_distance = self.program.stop_distance(
+                        entry, lambda op: self.value(op, graph, initial), position.quantity > 0
+                    )
+                finally:
+                    self.expression_values = saved_expr_values
             distance = self.risk_distance
             if distance <= 0:
                 # A gap can fill an entry beyond its inferred stop. R is then
@@ -290,8 +320,7 @@ class EvaluationUnit:
             return False, False
         closed = graph.completed_at(setup.timeframe, tick.evaluated_at)[0]
         if closed is not None and closed != state['last_bar']:
-            state['bars'] += sum(1 for at, _ in graph.completions.get(setup.timeframe, ())
-                                 if (state['last_bar'] is None or at > state['last_bar']) and at <= tick.evaluated_at)
+            state['bars'] += graph.completions_between(setup.timeframe, state['last_bar'], tick.evaluated_at)
             state['last_bar'] = closed
         invalid = self.condition(setup.invalidate, graph, tick)[0] if setup.invalidate else False
         # Update all stateful comparisons even when another step is waiting.
@@ -328,6 +357,8 @@ class EvaluationUnit:
         trade = self.source_quotes.get('trade')
         if trade is None or trade.event_time > event.evaluated_at:
             return None
+        if self.program.historical and trade.event_time != event.evaluated_at:
+            return None
         # Network delivery can reorder exchange timestamps across connections.
         # Keep the observation but do not evaluate an impossible joined state.
         if not self.position.quantity:
@@ -341,9 +372,17 @@ class EvaluationUnit:
         # Open exposure can use ready protective inputs while another history
         # graph rebuilds. Missing inputs stay UNKNOWN, never borrowed by role.
         self.source_graphs = graphs
-        joined = replace(event, sequence=self.sequence + 1, generation=0, price=trade.price)
+        joined = replace(event, sequence=self.sequence + 1, generation=trade.generation, price=trade.price)
         intent = self.evaluate(graphs.get('signal'), joined)
-        return replace(intent, sequence=trade.sequence, generation=trade.generation) if intent is not None else None
+        if intent is None:
+            return None
+        # Include real traded stream (generation, sequence) in identity so restarts never collide on sequence=1.
+        identity = str(uuid5(
+            NAMESPACE_URL,
+            f'quantnest:{self.key}:{self.program.version}:{self.position.revision}:{trade.generation}:{trade.sequence}:{self.clock}:{intent.intent}',
+        ))
+        self.pending = identity
+        return replace(intent, identity=identity, sequence=trade.sequence, generation=trade.generation)
 
     def evaluate_selected(self, graphs: dict, event: Tick, signal_symbol: str) -> Intent | None:
         """Resolve a prepared route in memory and pin it for the owned cycle.
@@ -362,7 +401,8 @@ class EvaluationUnit:
             if signal is None or signal.event_time > event.evaluated_at:
                 return None
             try:
-                assert self.program.selection is not None and self.program.binding is not None
+                if self.program.selection is None or self.program.binding is None:
+                    raise ValueError('Automatic contract selection requires a prepared route binding.')
                 selected = self.program.selection.select(Decimal(str(signal.price)),
                     event.evaluated_at.astimezone(self.program.calendar.zone).date())
             except ValueError:
@@ -404,6 +444,7 @@ class EvaluationUnit:
             self.reset_observations()
         self.sequence, self.generation = tick.sequence, tick.generation
         self.clock = tick.cursor[1]
+        self.last_evaluated_ts = tick.evaluated_at.timestamp()
         # Pure named formulas share work only inside this observation. A later
         # tick/bar/source event always sees its own values, including UNKNOWN.
         self.expression_values.clear()
@@ -427,6 +468,8 @@ class EvaluationUnit:
             matched, changed = (self.setup_condition(group, graph, tick) if group.setup else self.condition(group, graph, tick))
             results[group.kind].append((matched is True, changed, group.name))
         if self.pending or position.pending and (not position.quantity or self.exit_reason):
+            return None
+        if position.quantity and self.exit_cooldown_until and tick.evaluated_at.timestamp() < self.exit_cooldown_until:
             return None
         if not position.quantity and (self.status != ExecutionSessionStatus.RUNNING or not self.program.allows_entry(tick.evaluated_at)):
             return None
@@ -464,6 +507,7 @@ class EvaluationUnit:
                 intent=OrderIntent.EXIT if exiting else OrderIntent.ENTRY, generation=tick.generation,
                 initial_risk_distance=initial_risk,
                 binding=self.program.binding,
+                product_type=self.program.product_type,
                 setup_state={key: deepcopy(state) for key, state in self.setups.items()
                              if state['phase'] == 'fired'} if not exiting else {})
         return None

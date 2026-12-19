@@ -1,7 +1,7 @@
 import { useLocation, matchPath } from "react-router-dom";
 
 const pages = [
-  ["/overview", "Overview", "Your trading overview and quick actions"],
+  ["/overview", "Overview", ""],
   ["/settings/profile", "Profile & Settings", "Manage your account, security, and preferences"],
   ["/settings/billing", "Billing and Usage", "Plans, allowances, invoices and renewal"],
   ["/support", "Support", "Your requests, feedback and replies"],
@@ -11,6 +11,7 @@ const pages = [
   ["/strategies", "My Strategies", "Create and manage your trading strategies"],
   ["/strategies/create", "Create Strategy", "Build a new trading strategy"],
   ["/strategies/:id/edit", "Strategy Details", "Configure your strategy"],
+  ["/strategies/:id/studio", "Strategy Studio", "Design rules, risk controls, and contract selection"],
   ["/strategies/:id/versions", "Strategy Versions", "Review saved configurations and changes"],
   ["/strategies/:id/permissions", "Strategy Sharing", "Manage your strategy's share link"],
   ["/backtests", "Backtesting Lab", "Launch, monitor, and analyze historical simulations"],

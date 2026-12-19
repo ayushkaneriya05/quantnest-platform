@@ -2,25 +2,43 @@
 import argparse
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
 import tarfile
 import tempfile
 
 from backup import file_hash
-from compose_config import DATA_SERVICES, DEPLOYMENT_MODES, compose_command, running_application_services
+from compose_config import DATA_SERVICES, DEPLOYMENT_MODES, compose_command, compose_configuration, running_application_services
 
 
 def safe_extract(archive, folder):
     with tarfile.open(archive) as stream:
         members = stream.getmembers()
-        if len(members) != 3 or {member.name for member in members} != {'database.dump', 'media.tar', 'manifest.json'}:
-            raise ValueError('Backup must contain one database dump, media archive and manifest.')
+        names = {member.name for member in members}
+        valid_sets = (
+            {'database.dump', 'media.tar', 'manifest.json'},
+            {'basebackup.tar.gz', 'media.tar', 'manifest.json'},
+        )
+        if len(members) != 3 or names not in valid_sets:
+            raise ValueError('Backup must contain one database dump/basebackup, media archive and manifest.')
         for member in members:
             if not member.isfile():
                 raise ValueError('Unexpected backup member or unsafe archive path.')
         stream.extractall(folder, filter='data')
+
+
+def validate_basebackup(archive):
+    required = {'PG_VERSION', 'backup_label'}
+    with tarfile.open(archive, 'r:gz') as stream:
+        for member in stream:
+            path = PurePosixPath(member.name)
+            if path.is_absolute() or '..' in path.parts or not (member.isfile() or member.isdir()):
+                raise ValueError('Unsafe PostgreSQL base backup member.')
+            if member.isfile():
+                required.discard(path.as_posix())
+    if required:
+        raise ValueError('The archive is missing PostgreSQL base backup files.')
 
 
 def restore(root, mode, backup, identity):
@@ -30,6 +48,8 @@ def restore(root, mode, backup, identity):
     if running:
         raise RuntimeError(f'Stop application services before restoring: {", ".join(running)}')
     command = compose_command(root, mode)
+    all_services = set(compose_configuration(root, mode)["services"])
+    data_services = [svc for svc in DATA_SERVICES if svc in all_services]
 
     def compose(*arguments, **kwargs):
         return subprocess.run([*command, *arguments], cwd=root, check=True, **kwargs)
@@ -41,7 +61,14 @@ def restore(root, mode, backup, identity):
         subprocess.run(['age', '--decrypt', '--identity', str(identity), '--output', str(archive), str(backup)], check=True)
         safe_extract(archive, folder)
         manifest = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))
-        if manifest.get('format') != 3 or manifest.get('mode') != mode or set(manifest.get('files', {})) != {'database.dump', 'media.tar'}:
+        backup_type = manifest.get('backup_type') if manifest.get('format') == 4 else 'logical'
+        expected_db_file = 'basebackup.tar.gz' if backup_type == 'basebackup' else 'database.dump'
+        if (
+            manifest.get('format') not in (3, 4)
+            or manifest.get('mode') != mode
+            or backup_type not in ('logical', 'basebackup')
+            or set(manifest.get('files', {})) != {expected_db_file, 'media.tar'}
+        ):
             raise ValueError('Backup format/mode mismatch. Older backup formats require their original restore tool.')
         for name, checksum in manifest['files'].items():
             if file_hash(folder / name) != checksum:
@@ -51,21 +78,32 @@ def restore(root, mode, backup, identity):
             for member in stream.getmembers():
                 if not (folder / member.name).resolve().is_relative_to(folder.resolve()) or not (member.isfile() or member.isdir()):
                     raise ValueError('Unsafe media archive member.')
-        # Even a valid backup must never overwrite an existing application database.
-        compose('up', '-d', '--wait', *DATA_SERVICES)
-        result = compose('exec', '-T', 'postgres', 'sh', '-c',
-            'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT count(*) FROM information_schema.tables WHERE table_schema=\'public\'"',
-            capture_output=True, text=True)
-        if int(result.stdout.strip()):
-            raise RuntimeError('Database is not empty. Use a new server/empty deployment; existing data was not overwritten.')
-        compose('exec', '-T', 'postgres', 'sh', '-c',
-            'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT timescaledb_pre_restore()"')
-        with (folder / 'database.dump').open('rb') as stream:
+        if backup_type == 'basebackup':
+            validate_basebackup(folder / expected_db_file)
+            compose('stop', 'postgres')
+            with (folder / expected_db_file).open('rb') as stream:
+                compose(
+                    'run', '--rm', '--no-deps', '-T', '--entrypoint', 'sh', 'postgres', '-c',
+                    'if [ -n "$(ls -A /var/lib/postgresql/data 2>/dev/null)" ]; then echo "PGDATA is not empty" >&2; exit 1; fi && tar -xzf - -C /var/lib/postgresql/data',
+                    stdin=stream,
+                )
+            compose('up', '-d', '--wait', *data_services)
+        else:
+            # Even a valid backup must never overwrite an existing application database.
+            compose('up', '-d', '--wait', *data_services)
+            result = compose('exec', '-T', 'postgres', 'sh', '-c',
+                'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT count(*) FROM information_schema.tables WHERE table_schema=\'public\'"',
+                capture_output=True, text=True)
+            if int(result.stdout.strip()):
+                raise RuntimeError('Database is not empty. Use a new server/empty deployment; existing data was not overwritten.')
             compose('exec', '-T', 'postgres', 'sh', '-c',
-                'exec pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --no-owner --no-privileges --exit-on-error', stdin=stream)
-        # Restore runs as the bootstrap administrator for Timescale catalogs.
-        # Return application tables to the non-superuser role before API startup.
-        ownership_sql = r"""
+                'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT timescaledb_pre_restore()"')
+            with (folder / 'database.dump').open('rb') as stream:
+                compose('exec', '-T', 'postgres', 'sh', '-c',
+                    'exec pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --no-owner --no-privileges --exit-on-error', stdin=stream)
+            # Restore runs as the bootstrap administrator for Timescale catalogs.
+            # Return application tables to the non-superuser role before API startup.
+            ownership_sql = r"""
 SELECT timescaledb_post_restore();
 SELECT format('ALTER %s %I.%I OWNER TO %I',
   CASE c.relkind WHEN 'S' THEN 'SEQUENCE' WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW' ELSE 'TABLE' END,
@@ -76,8 +114,8 @@ WHERE n.nspname = 'public' AND c.relkind IN ('r','p','S','v','m')
 ORDER BY CASE WHEN c.relkind = 'S' THEN 1 ELSE 0 END
 \gexec
 """
-        compose('exec', '-T', 'postgres', 'sh', '-c',
-            'exec psql -v ON_ERROR_STOP=1 --set=app_user="$DB_USER" -U "$POSTGRES_USER" -d "$POSTGRES_DB"', input=ownership_sql.encode())
+            compose('exec', '-T', 'postgres', 'sh', '-c',
+                'exec psql -v ON_ERROR_STOP=1 --set=app_user="$DB_USER" -U "$POSTGRES_USER" -d "$POSTGRES_DB"', input=ownership_sql.encode())
         # New recovery volumes inherit the application UID from the image.
         with (folder / 'media.tar').open('rb') as stream:
             compose('run', '--rm', '--no-deps', '-T', 'api', 'tar', '-C', '/opt/quantnest/backend/media', '-xf', '-', stdin=stream)

@@ -16,10 +16,13 @@ from .streaming import MarketDataStreamer
 
 
 logger = logging.getLogger(__name__)
+MAX_SYMBOL_SUBSCRIPTIONS = 200
+MAX_CHART_SUBSCRIPTIONS = 20
 remove_client_subscription = sync_to_async(
     LiveMarketDataRegistry.remove_client_subscription,
     thread_sensitive=False,
 )
+zrem_chart_subscriptions = sync_to_async(runtime_redis().zrem, thread_sensitive=False)
 get_display_quote = database_sync_to_async(read_quote, thread_sensitive=False)
 
 
@@ -36,13 +39,15 @@ class MarketDataConsumer(AuthSessionConsumerMixin, AsyncWebsocketConsumer):
             await self.close()
             return
 
-        await self.accept()
+        if await self.accept() is False:
+            return
         self.user_group_name = f"user_{user.id}"
         await self.channel_layer.group_add(self.user_group_name, self.channel_name)
 
-    async def disconnect(self, close_code):
+    async def disconnect(self, code):
+        had_subs = bool(self.subscriptions or self.chart_subscriptions)
         if self.chart_subscriptions:
-            await sync_to_async(runtime_redis().zrem)(
+            await zrem_chart_subscriptions(
                 'quantnest:chart-subscriptions',
                 *(json.dumps([*key, self.channel_name]) for key in self.chart_subscriptions),
             )
@@ -50,6 +55,8 @@ class MarketDataConsumer(AuthSessionConsumerMixin, AsyncWebsocketConsumer):
             await self.channel_layer.group_discard(group, self.channel_name)
         for symbol in self.subscribed_symbols:
             await remove_client_subscription(symbol, self.channel_name)
+        if had_subs:
+            await sync_to_async(LiveMarketDataRegistry.request_refresh, thread_sensitive=False)()
         if self.user_group_name:
             await self.channel_layer.group_discard(self.user_group_name, self.channel_name)
 
@@ -76,7 +83,9 @@ class MarketDataConsumer(AuthSessionConsumerMixin, AsyncWebsocketConsumer):
                 await self.send(json.dumps({"type": "subscription.error", "symbol": symbol, "message": reason}))
         self.subscription_errors = errors
 
-    async def receive(self, text_data):
+    async def receive(self, text_data=None, bytes_data=None):
+        if not text_data:
+            return
         try:
             data = json.loads(text_data)
             if not isinstance(data, dict):
@@ -108,6 +117,8 @@ class MarketDataConsumer(AuthSessionConsumerMixin, AsyncWebsocketConsumer):
                 if message_type == 'subscribe_chart':
                     if key in self.chart_subscriptions:
                         return
+                    if len(self.chart_subscriptions) >= MAX_CHART_SUBSCRIPTIONS:
+                        raise ValueError(f'Maximum of {MAX_CHART_SUBSCRIPTIONS} concurrent chart subscriptions reached.')
                     await self.channel_layer.group_add(chart_group, self.channel_name)
                     self.chart_subscriptions[key] = chart_group
                 else:
@@ -115,11 +126,13 @@ class MarketDataConsumer(AuthSessionConsumerMixin, AsyncWebsocketConsumer):
                         return
                     await self.channel_layer.group_discard(chart_group, self.channel_name)
                     self.chart_subscriptions.pop(key, None)
-                    await sync_to_async(runtime_redis().zrem)(
+                    await zrem_chart_subscriptions(
                         'quantnest:chart-subscriptions', json.dumps([*key, self.channel_name]))
             elif message_type == "subscribe":
                 if group_name in self.subscriptions:
                     return
+                if len(self.subscriptions) >= MAX_SYMBOL_SUBSCRIPTIONS:
+                    raise ValueError(f'Maximum of {MAX_SYMBOL_SUBSCRIPTIONS} concurrent symbol subscriptions reached.')
                 await self.channel_layer.group_add(group_name, self.channel_name)
                 self.subscriptions[group_name] = normalized_instrument
             else:

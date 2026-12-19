@@ -1,9 +1,10 @@
 import Pagination from "@/shared/components/Pagination";
+import PageTabs from "@/shared/components/PageTabs";
 import { usePagination, useQueryState } from "@/shared/hooks/usePagination";
 import api from "@/shared/services/api";
 import { getApiErrorMessage } from "@/shared/utils/apiErrors";
 import { GlobalLoader } from "@/shared/components/ui/global-loader";
-import { describeRule } from "@/features/research/researchDescriptions";
+import { describeRule, describeScreenComparison, screenComparisons } from "@/features/research/researchDescriptions";
 import { chartTooltipProps } from "@/shared/lib/chartTheme";
 import { useEffect, useState } from "react";
 import PropTypes from "prop-types";
@@ -11,24 +12,41 @@ import { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer } from "rec
 import { Button } from "@/shared/components/ui/button";
 import { Input } from "@/shared/components/ui/input";
 import { Checkbox } from "@/shared/components/ui/checkbox";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/components/ui/select";
 import { formatCurrency, formatDate, formatDateTime, formatNumber } from "@/shared/utils/formatters";
 import StrategyConfiguration, { ConfigurationFields as ConfigFields } from "@/shared/components/StrategyConfiguration";
 import Markdown from '@/shared/components/ui/markdown';
 
 const number = (value) => value == null ? "N/A" : formatNumber(value);
 const pct = (value) => value == null ? "N/A" : `${formatNumber(value)}%`;
-const marketColumns = [["Symbol", "symbol"], ["Close", "close"], ["Return", "return_20_bars_pct"], ["Volatility", "volatility_20_bars_pct"]];
+const marketColumns = [
+  ["Symbol", "symbol"], ["Close", "close", formatCurrency], ["20-bar return", "return_20_bars_pct", pct],
+  ["20-bar volatility", "volatility_20_bars_pct", pct],
+];
+const screenColumns = [
+  ...marketColumns.slice(0, 2),
+  ["Change", "change_pct", pct], ["Volume", "volume", number],
+  ["Relative volume", "relative_volume_20", value => value == null ? "N/A" : `${number(value)}×`],
+  ["Avg. traded value", "average_traded_value_20", value => value == null ? "N/A" : formatCurrency(value)],
+  ...marketColumns.slice(2),
+];
+const metricViews = [
+  { key: "overview", label: "Overview", fields: ["symbol", "close", "change_pct", "relative_volume_20"] },
+  { key: "liquidity", label: "Volume & liquidity", fields: ["symbol", "close", "volume", "relative_volume_20", "average_traded_value_20"] },
+  { key: "performance", label: "Performance", fields: ["symbol", "close", "change_pct", "return_20_bars_pct", "volatility_20_bars_pct"] },
+  { key: "all", label: "All columns" },
+];
 function Summary({ items }) {
   return <dl className="grid grid-cols-2 gap-3 sm:grid-cols-4">{items.map(([label, value]) => <div key={label} className="min-w-0 rounded-lg bg-card/60 p-3"><dt className="text-xs text-muted-foreground">{label}</dt><dd className="mt-2 break-words text-base font-semibold tabular-nums sm:text-lg">{value}</dd></div>)}</dl>;
 }
 Summary.propTypes = { items: PropTypes.array.isRequired };
 
-const evidenceProps = { evidence: PropTypes.object.isRequired, enums: PropTypes.object, detailed: PropTypes.bool, selected: PropTypes.array, onSelect: PropTypes.func, onResearch: PropTypes.func, onDetails: PropTypes.func, onChoose: PropTypes.func };
+const evidenceProps = { evidence: PropTypes.object.isRequired, enums: PropTypes.object, detailed: PropTypes.bool, screen: PropTypes.bool, selected: PropTypes.array, onSelect: PropTypes.func, onResearch: PropTypes.func, onDetails: PropTypes.func, onChoose: PropTypes.func };
 
 function StockConditions({ row, rules, enums }) {
   if (!row.operand_values?.length) return <div className="space-y-1 text-xs text-muted-foreground">{Object.entries(row.indicators || {}).map(([name, value]) => <p key={name}>{name}: <span className="text-foreground">{number(value)}</span></p>)}{!Object.keys(row.indicators || {}).length && 'Market observations'}</div>;
   return <details className="text-sm"><summary className="cursor-pointer text-brand">Conditions: {row.operand_values.filter((value) => value.passed).length}/{row.operand_values.length} passed</summary>
-    <ul className="mt-3 space-y-3">{row.operand_values.map((value, index) => <li key={index} className="break-words text-xs leading-relaxed"><p>{rules[index] ? describeRule(rules[index], enums) : `Comparison ${index + 1} · ${value.comparison}`}</p><p className={value.passed ? "mt-1 font-medium text-success" : "mt-1 font-medium text-warning"}>{number(value.a)} vs {number(value.b)} · {value.passed ? "Passed" : "Not met"}</p></li>)}</ul>
+    <ul className="mt-3 space-y-3">{row.operand_values.map((value, index) => <li key={index} className="break-words text-xs leading-relaxed"><p>{rules[index]?.op === "compare" ? describeScreenComparison(rules[index], enums) : rules[index] ? describeRule(rules[index], enums) : `Comparison ${index + 1} · ${value.comparison}`}</p><p className={value.passed ? "mt-1 font-medium text-success" : "mt-1 font-medium text-warning"}>{number(value.a)} vs {number(value.b)} · {value.passed ? "Passed" : "Not met"}</p></li>)}</ul>
   </details>;
 }
 StockConditions.propTypes = { row: PropTypes.object.isRequired, rules: PropTypes.array.isRequired, enums: PropTypes.object };
@@ -51,12 +69,21 @@ function StockDetail({ row, rules, enums }) {
 }
 StockDetail.propTypes = StockConditions.propTypes;
 
-function MarketEvidence({ evidence, enums, detailed, selected, onSelect, onResearch, onDetails }) {
+function MarketEvidence({ evidence, enums, detailed, screen, selected, onSelect, onResearch, onDetails }) {
   const data = evidence.data;
   const identity = `${evidence.storage_run_id}/${evidence.evidence_id}`;
-  const namespace = `evidence_${identity.replace('/', '_')}`;
-  const [query, setQuery] = useQueryState('search', '', { namespace, replace: true });
-  const [ordering, setOrdering] = useQueryState('ordering', 'symbol', { namespace });
+  const namespace = `evidence_${identity.replace("/", "_")}`;
+  const rules = data.conditions?.rules || screenComparisons(data.conditions?.condition);
+  const canFilterMatches = screen && data.screen_results;
+  const [query, setQuery] = useQueryState("search", "", { namespace, replace: true });
+  const [ordering, setOrdering] = useQueryState("ordering", "symbol", { namespace });
+  const [match, setMatch] = useQueryState("match", "matched", { namespace });
+  const [view, setView] = useQueryState("columns", "overview", { namespace, resetPage: false });
+  const unavailable = canFilterMatches && data.unavailable_rows && match === "unavailable";
+  const fields = metricViews.find(item => item.key === view)?.fields;
+  const columns = unavailable ? marketColumns.slice(0, 1) : screen ?
+    screenColumns.filter(([, key]) => !fields || fields.includes(key) || ordering.replace("-", "") === key) : marketColumns;
+  const allowSelect = onSelect && !unavailable;
   const [result, setResult] = useState({ results: [], count: 0 });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -64,25 +91,30 @@ function MarketEvidence({ evidence, enums, detailed, selected, onSelect, onResea
   const [detail, setDetail] = useState(null);
   const [detailRevision, setDetailRevision] = useState(0);
   const [detailLoading, setDetailLoading] = useState(false);
-  const { page, pageSize, setPage, setPageSize, accept } = usePagination(JSON.stringify([identity, query, ordering]), namespace);
-  const endpoint = `/research/runs/${identity.split('/')[0]}/evidence/${evidence.evidence_id}/rows/`;
+  const { page, pageSize, setPage, setPageSize, accept } = usePagination(JSON.stringify([identity, query, ordering, match]), namespace);
+  const endpoint = `/research/runs/${identity.split("/")[0]}/evidence/${evidence.evidence_id}/rows/`;
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true); setError("");
     const timer = setTimeout(async () => {
       try {
-        const response = await api.get(endpoint, { signal: controller.signal, params: { page, page_size: pageSize, search: query, ordering } });
+        const response = await api.get(endpoint, { signal: controller.signal,
+          params: { page, page_size: pageSize, search: query, ordering, ...(canFilterMatches ? { match } : {}) } });
         if (!controller.signal.aborted) { setResult(response.data); accept(response.data); }
-      } catch (failure) { if (!controller.signal.aborted) setError(getApiErrorMessage(failure)); }
-      finally { if (!controller.signal.aborted) setLoading(false); }
+      } catch (failure) {
+        if (!controller.signal.aborted) setError(getApiErrorMessage(failure));
+      } finally {
+        if (!controller.signal.aborted) setLoading(false);
+      }
     }, query ? 250 : 0);
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [endpoint, page, pageSize, query, ordering, revision, accept]);
-  useEffect(() => { setResult({ results: [], count: 0 }); setDetail(null); }, [identity, query, ordering]);
+  }, [endpoint, page, pageSize, query, ordering, match, canFilterMatches, revision, accept]);
+  useEffect(() => { setResult({ results: [], count: 0 }); setDetail(null); }, [identity, query, ordering, match]);
   const detailOrdinal = detail?.ordinal;
   useEffect(() => {
     if (detailOrdinal == null) return undefined;
-    const controller = new AbortController(); setDetailLoading(true);
+    const controller = new AbortController();
+    setDetailLoading(true);
     api.get(`${endpoint}${detailOrdinal}/`, { signal: controller.signal })
       .then(response => { if (!controller.signal.aborted) setDetail(current => ({ ...current, row: response.data })); })
       .catch(failure => { if (!controller.signal.aborted) setError(getApiErrorMessage(failure)); })
@@ -90,23 +122,66 @@ function MarketEvidence({ evidence, enums, detailed, selected, onSelect, onResea
     return () => controller.abort();
   }, [endpoint, detailOrdinal, detailRevision]);
   const sort = key => setOrdering(ordering === key ? `-${key}` : key);
+  const excluded = data.excluded_count ?? data.excluded.length;
   return <>
-    <Summary items={[["Evaluated", data.evaluated], ["Matched", data.matched], ["Excluded", data.excluded.length], ["Timeframe", data.timeframe]]} />
-    <p className="text-xs text-muted-foreground">Latest completed candles as of {formatDateTime(data.as_of)}. Return and volatility use 20 {data.timeframe} bars.</p>
-    <Input aria-label="Search evidence symbols" placeholder="Search symbols" value={query} onChange={event => setQuery(event.target.value)} />
+    {screen ? (
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm tabular-nums">
+        <span><strong>{number(data.evaluated)}</strong> evaluated</span>
+        <span><strong>{number(data.matched)}</strong> matched</span>
+        <span><strong>{number(excluded)}</strong> unavailable</span>
+        <span className="text-muted-foreground">{data.timeframe} · {formatDateTime(data.as_of)}</span>
+      </div>
+    ) : <Summary items={[["Evaluated", data.evaluated], ["Matched", data.matched], ["Excluded", excluded], ["Timeframe", data.timeframe]]} />}
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      {canFilterMatches && <PageTabs value={match} onValueChange={setMatch} label="Scan results" appearance="outline"
+        items={[{ value: "matched", label: "Matches", count: data.matched },
+          { value: "unmatched", label: "Did not match", count: data.evaluated - data.matched },
+          { value: "all", label: "All evaluated", count: data.evaluated },
+          ...(data.unavailable_rows ? [{ value: "unavailable", label: "Unavailable", count: excluded }] : [])]} />}
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        {screen && !unavailable && <Select value={view} onValueChange={setView}>
+          <SelectTrigger className="w-40" aria-label="Result columns"><SelectValue /></SelectTrigger>
+          <SelectContent>{metricViews.map(item => <SelectItem key={item.key} value={item.key}>{item.label}</SelectItem>)}</SelectContent>
+        </Select>}
+        <Input className={screen ? "w-52 max-w-full" : ""} aria-label="Search results by name or symbol" placeholder="Search name or symbol"
+          value={query} onChange={event => setQuery(event.target.value)} />
+      </div>
+    </div>
     {error && <div role="alert" className="text-sm text-destructive">{error}<Button variant="ghost" onClick={() => { setRevision(value => value + 1); setDetailRevision(value => value + 1); }}>Retry</Button></div>}
-    <div className="scrollbar-thin-theme overflow-x-auto rounded-lg border border-border"><table className="w-full text-left text-sm">
-      <thead className="bg-card text-xs text-muted-foreground"><tr>{onSelect && <th className="p-2">Select</th>}{marketColumns.map(([label, key]) => <th className="p-2" key={key}><Button variant="ghost" onClick={() => sort(key)} aria-label={`Sort by ${label}`}>{label}{ordering.replace('-', '') === key ? ordering.startsWith('-') ? " ↓" : " ↑" : ""}</Button></th>)}<th className="p-2">Conditions</th>{detailed && <th className="p-2">Chart</th>}</tr></thead>
-      <tbody>{result.results.map(row => <tr key={row.instrument_id} className="border-t border-border align-top">
-        {onSelect && <td className="p-2"><Checkbox aria-label={`Select ${row.symbol}`} checked={selected.includes(row.instrument_id)} onCheckedChange={() => onSelect(row.instrument_id)} /></td>}
-        <td className="p-2 font-medium">{row.name || row.symbol}<p className="text-xs text-muted-foreground">{row.ticker || row.symbol}</p></td><td className="p-2 whitespace-nowrap">{formatCurrency(row.close)}</td><td className="p-2">{pct(row.return_20_bars_pct)}</td><td className="p-2">{pct(row.volatility_20_bars_pct)}</td>
-        <td className="min-w-44 p-2"><StockConditions row={row} rules={data.conditions?.rules || []} enums={enums} /></td>
-        {detailed && <td className="p-2"><Button variant="outline" size="sm" onClick={() => { setDetail({ ordinal: row.ordinal }); setDetailRevision(value => value + 1); }}>View chart</Button></td>}
-      </tr>)}</tbody>
-    </table>{!result.results.length && <p className="p-3 text-sm text-muted-foreground">{loading ? <GlobalLoader inline text="Loading evidence…" /> : "No instruments match this view."}</p>}</div>
+    <div className="scrollbar-thin-theme relative overflow-x-auto rounded-lg border border-border">
+      <table className="w-full text-left text-sm">
+        <thead className="bg-card text-xs text-muted-foreground"><tr>
+          {allowSelect && <th className="p-2"><span className="sr-only">Select</span></th>}
+          {columns.map(([label, key]) => <th className="p-1 whitespace-nowrap" key={key}
+            aria-sort={ordering.replace("-", "") === key ? (ordering.startsWith("-") ? "descending" : "ascending") : undefined}>
+            <Button size="sm" variant="ghost" onClick={() => sort(key)} aria-label={`Sort by ${label}`}>
+              {label}{ordering.replace("-", "") === key ? ordering.startsWith("-") ? " ↓" : " ↑" : ""}
+            </Button>
+          </th>)}
+          <th className="p-2">{unavailable ? "Reason" : "Conditions"}</th>
+          {!unavailable && (detailed || screen) && <th className="p-2"><span className="sr-only">Details</span></th>}
+        </tr></thead>
+        <tbody>{result.results.map(row => <tr key={row.instrument_id} className="border-t border-border align-top">
+          {allowSelect && <td className="p-2"><Checkbox aria-label={`Select ${row.symbol}`} checked={selected.includes(row.instrument_id)}
+            onCheckedChange={() => onSelect(row.instrument_id, row)} /></td>}
+          <td className="min-w-36 p-2 font-medium">{row.symbol}<p className="max-w-52 truncate text-xs text-muted-foreground" title={row.name}>{row.name || row.ticker}</p></td>
+          {columns.slice(1).map(([, key, format]) => <td key={key} className="p-2 whitespace-nowrap tabular-nums">{format(row[key])}</td>)}
+          <td className="min-w-40 p-2">{unavailable ? row.unavailable_reason : <StockConditions row={row} rules={rules} enums={enums} />}</td>
+          {!unavailable && (detailed || screen) && <td className="p-2"><Button variant="ghost" size="sm" aria-label={`Details for ${row.symbol}`}
+            onClick={() => { setDetail({ ordinal: row.ordinal }); setDetailRevision(value => value + 1); }}>Details</Button></td>}
+        </tr>)}</tbody>
+      </table>
+      {!result.results.length && <p className="p-3 text-sm text-muted-foreground">
+        {loading ? <GlobalLoader inline text="Loading results…" /> : "No instruments match this view."}
+      </p>}
+    </div>
     <Pagination {...result} page={page} pageSize={pageSize} loading={loading} onPageChange={setPage} onPageSizeChange={setPageSize} label={`${evidence.evidence_id} instrument pages`} />
-    {detail && (detailLoading ? <GlobalLoader inline text="Loading chart…" /> : detail.row && <StockDetail row={detail.row} rules={data.conditions?.rules || []} enums={enums} />)}
-    {data.excluded.length > 0 && <details className="rounded-lg border border-warning/30 p-3 text-sm"><summary className="cursor-pointer text-warning">Excluded instruments ({data.excluded.length})</summary><ul className="mt-3 space-y-2 text-muted-foreground">{data.excluded.map(item => <li key={item.instrument_id}>{item.symbol || item.instrument_id}: {item.reason}</li>)}</ul></details>}
+    {detail && (detailLoading ? <GlobalLoader inline text="Loading instrument details…" /> : detail.row && <StockDetail row={detail.row} rules={rules} enums={enums} />)}
+    {data.excluded.length > 0 && <details className="rounded-lg border border-warning/30 p-3 text-sm">
+      <summary className="cursor-pointer text-warning">Unavailable instruments ({excluded})</summary>
+      {excluded > data.excluded.length && <p className="mt-2 text-xs text-muted-foreground">Showing {data.excluded.length} exclusion examples.</p>}
+      <ul className="mt-2 max-h-64 overflow-auto space-y-1 text-muted-foreground">{data.excluded.map(item => <li key={item.instrument_id}>{item.symbol || item.instrument_id} · {item.reason}</li>)}</ul>
+    </details>}
     <div className="flex flex-wrap gap-2">{onDetails && <Button size="sm" variant="outline" onClick={() => onDetails(evidence)}>View conditions and charts</Button>}{onResearch && <Button size="sm" variant="outline" disabled={!selected.length} onClick={() => onResearch(evidence, selected)}>Ask AI about selected instruments</Button>}</div>
   </>;
 }
@@ -174,12 +249,12 @@ const renderers = {
   research_web: WebEvidence, get_conversation_evidence: ConversationEvidence,
 };
 
-export default function ResearchEvidence({ evidence, enums = {}, detailed = false, selected = [], onSelect, onResearch, onDetails, onChoose }) {
+export default function ResearchEvidence({ evidence, enums = {}, detailed = false, screen = false, selected = [], onSelect, onResearch, onDetails, onChoose }) {
   const data = evidence.data;
   const Renderer = renderers[evidence.tool];
-  return <div className={`min-w-0 max-w-full space-y-3 break-words ${detailed ? "" : "rounded-xl border border-border bg-background/40 p-3"}`}>
-    <p className="text-xs text-brand">{evidence.evidence_id} · {evidence.tool.replaceAll("_", " ")} · observed {formatDateTime(evidence.source_as_of || data.as_of)}{evidence.source_run_id ? ` · source turn #${evidence.source_run_id}` : ""}</p>
-    {Renderer ? <Renderer {...{ evidence, enums, detailed, selected, onSelect, onResearch, onDetails, onChoose }} /> : <p className="text-sm text-muted-foreground">Builder metadata retrieved for this research.</p>}
+  return <div className={`min-w-0 max-w-full space-y-3 break-words ${detailed || screen ? "" : "rounded-xl border border-border bg-background/40 p-3"}`}>
+    {!screen && <p className="text-xs text-brand">{evidence.evidence_id} · {evidence.tool.replaceAll("_", " ")} · observed {formatDateTime(evidence.source_as_of || data.as_of)}{evidence.source_run_id ? ` · source turn #${evidence.source_run_id}` : ""}</p>}
+    {Renderer ? <Renderer {...{ evidence, enums, detailed, screen, selected, onSelect, onResearch, onDetails, onChoose }} /> : <p className="text-sm text-muted-foreground">Builder metadata retrieved for this research.</p>}
     {detailed && <details className="rounded-lg border border-border p-3 text-xs text-muted-foreground"><summary className="cursor-pointer">Technical details</summary><pre className="mt-3 whitespace-pre-wrap break-all">{JSON.stringify(data, null, 2)}</pre></details>}
   </div>;
 }

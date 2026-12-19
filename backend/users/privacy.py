@@ -84,7 +84,7 @@ def shutdown_account(user, *, erase=False):
             for device in devices_for_user(user):
                 device.delete()
             BrokerSession.objects.filter(credential__user=user).update(access_token="")
-            BrokerCredential.objects.filter(user=user).update(api_secret="")
+            BrokerCredential.objects.filter(user=user).update(api_secret="", encrypted_config={})
             Strategy.objects.filter(user=user).update(visibility="PRIVATE")
             avatar = user.avatar
             if avatar:

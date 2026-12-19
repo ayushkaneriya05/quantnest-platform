@@ -3,10 +3,12 @@ from copy import deepcopy
 from .models import ResearchEvidenceRow
 
 
-def hydrate_evidence(item):
+def hydrate_evidence(item, *, instrument_ids=None):
     if not item.get('storage_run_id'):
         return item
     rows = ResearchEvidenceRow.objects.filter(run_id=item['storage_run_id'], evidence_id=item['evidence_id']).order_by('ordinal')
+    if instrument_ids is not None:
+        rows = rows.filter(instrument_id__in=instrument_ids)
     return {**item, 'data': {**item['data'], 'rows': [row.payload for row in rows]}}
 
 

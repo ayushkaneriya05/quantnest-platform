@@ -7,12 +7,14 @@ from django.db import models
 from django.db.models.functions import Coalesce, Greatest
 from django.conf import settings
 from django.utils import timezone
+from common.list_filters import day_bounds
 from common.models import BaseTimestampModel
 from common.enums import (
     Side, OrderType, OrderStatus, ProductType,
     TransactionType, ExecutionSessionStatus
 )
 from decimal import Decimal
+from typing import Any, ClassVar
 from execution.order_reports import ACTIVE
 from execution.models import RouteOwnership
 import uuid
@@ -51,10 +53,60 @@ class Portfolio(BaseTimestampModel):
     def __str__(self):
         return f"{self.name} - {self.user.username}"
 
+    def summary_metrics(self) -> dict[str, Decimal | int]:
+        """Compute all portfolio summary metrics in minimal consolidated queries."""
+        today_start, today_end = day_bounds(timezone.localdate())
+        account_balance = (
+            self.user.paper_accounts.aggregate(total=models.Sum("current_balance"))["total"] or Decimal("0")
+        )
+        allocated = (
+            self.allocations.aggregate(total=models.Sum("allocated_amount"))["total"] or Decimal("0")
+        )
+        pos_agg = PaperPosition.objects.filter(account__user_id=self.user_id).aggregate(
+            invested=models.Sum(models.F("quantity") * models.F("avg_price") * models.F("instrument__qty_multiplier")),
+            settled=models.Sum("settled_pnl"),
+            unrealized=models.Sum("unrealized_pnl"),
+        )
+        trade_agg = PaperTrade.objects.filter(account__user_id=self.user_id).aggregate(
+            closed=models.Sum("net_pnl"),
+            realized_today=models.Sum(
+                models.F("net_pnl") - models.F("settled_pnl"),
+                filter=models.Q(exit_time__gte=today_start, exit_time__lt=today_end),
+            ),
+            today_trades=models.Count(
+                "id",
+                filter=models.Q(exit_time__gte=today_start, exit_time__lt=today_end),
+            ),
+        )
+        from execution.models import SettlementPosting
+        from common.enums import ExecutionMode, SettlementKind
+
+        mtm = (
+            SettlementPosting.objects.filter(
+                mode=ExecutionMode.PAPER,
+                account_id__in=self.user.paper_accounts.values("pk"),
+                price__kind=SettlementKind.DAILY,
+                price__effective_at__gte=today_start,
+                price__effective_at__lt=today_end,
+            ).aggregate(total=models.Sum("cash_change"))["total"]
+            or Decimal("0")
+        )
+        unrealized = pos_agg["unrealized"] or Decimal("0")
+        realized = (trade_agg["closed"] or Decimal("0")) + (pos_agg["settled"] or Decimal("0"))
+        realized_today = trade_agg["realized_today"] or Decimal("0")
+        return {
+            "total_value": self.current_capital + account_balance + unrealized,
+            "allocated_capital": allocated,
+            "invested_value": pos_agg["invested"] or Decimal("0"),
+            "realized_pnl": realized,
+            "unrealized_pnl": unrealized,
+            "today_pnl": realized_today + mtm + unrealized,
+            "today_trades": trade_agg["today_trades"] or 0,
+        }
+
     @property
     def total_value(self):
-        account_balance = self.user.paper_accounts.aggregate(total=models.Sum("current_balance"))["total"] or Decimal("0")
-        return self.current_capital + account_balance + self.unrealized_pnl
+        return self.summary_metrics()["total_value"]
 
     @property
     def allocated_capital(self):
@@ -81,20 +133,31 @@ class Portfolio(BaseTimestampModel):
 
     @property
     def today_pnl(self):
-        from django.utils import timezone
-        realized_today = PaperTrade.objects.filter(account__user_id=self.user_id,
-            exit_time__date=timezone.localdate()).aggregate(total=models.Sum(models.F('net_pnl') - models.F('settled_pnl')))['total'] or Decimal('0')
+        today_start, today_end = day_bounds(timezone.localdate())
+        realized_today = PaperTrade.objects.filter(
+            account__user_id=self.user_id,
+            exit_time__gte=today_start,
+            exit_time__lt=today_end,
+        ).aggregate(total=models.Sum(models.F('net_pnl') - models.F('settled_pnl')))['total'] or Decimal('0')
         from execution.models import SettlementPosting
         from common.enums import ExecutionMode, SettlementKind
-        mtm = SettlementPosting.objects.filter(mode=ExecutionMode.PAPER,
-            account_id__in=self.user.paper_accounts.values('pk'), price__kind=SettlementKind.DAILY,
-            price__effective_at__date=timezone.localdate()).aggregate(total=models.Sum('cash_change'))['total'] or Decimal('0')
+        mtm = SettlementPosting.objects.filter(
+            mode=ExecutionMode.PAPER,
+            account_id__in=self.user.paper_accounts.values('pk'),
+            price__kind=SettlementKind.DAILY,
+            price__effective_at__gte=today_start,
+            price__effective_at__lt=today_end,
+        ).aggregate(total=models.Sum('cash_change'))['total'] or Decimal('0')
         return realized_today + mtm + self.unrealized_pnl
 
     @property
     def today_trades(self):
-        from django.utils import timezone
-        return PaperTrade.objects.filter(account__user_id=self.user_id, exit_time__date=timezone.localdate()).count()
+        today_start, today_end = day_bounds(timezone.localdate())
+        return PaperTrade.objects.filter(
+            account__user_id=self.user_id,
+            exit_time__gte=today_start,
+            exit_time__lt=today_end,
+        ).count()
 
 class CapitalAllocation(BaseTimestampModel):
     """
@@ -180,12 +243,13 @@ class PaperAccountQuerySet(models.QuerySet):
         zero = models.Value(Decimal("0"), output_field=money)
         positions = PaperPosition.objects.filter(account_id=models.OuterRef("pk")).order_by().values("account_id")
         orders = PaperOrder.objects.filter(account_id=models.OuterRef("pk"), status__in=ACTIVE).order_by().values("account_id")
+        today_start, today_end = day_bounds(timezone.localdate())
         return self.annotate(
             annotated_realized_pnl=Coalesce(models.Sum("trades__net_pnl"), zero) + Coalesce(models.Subquery(
                 positions.annotate(total=models.Sum("settled_pnl")).values("total")[:1], output_field=money), zero),
             annotated_trade_count=models.Count("trades"),
             annotated_today_trades=models.Count("trades", filter=models.Q(
-                trades__exit_time__date=timezone.localdate())),
+                trades__exit_time__gte=today_start, trades__exit_time__lt=today_end)),
             annotated_used_capital=Coalesce(models.Subquery(
                 positions.annotate(total=models.Sum("margin_blocked")).values("total")[:1],
                 output_field=money), zero),
@@ -202,7 +266,7 @@ class PaperAccountQuerySet(models.QuerySet):
         )
 
 
-class PaperAccountManager(models.Manager):
+class PaperAccountManager(models.Manager[Any]):
     _hints: dict
 
     def get_queryset(self):
@@ -235,7 +299,7 @@ class PaperAccount(BaseTimestampModel):
         help_text="Capital allocation this paper account was created from"
     )
     
-    objects: PaperAccountManager = PaperAccountManager()
+    objects: ClassVar[PaperAccountManager] = PaperAccountManager()  # pyright: ignore[reportIncompatibleVariableOverride]
 
     name = models.CharField(max_length=100, default='Paper Account')
     
@@ -267,21 +331,26 @@ class PaperAccount(BaseTimestampModel):
 
     @property
     def today_pnl(self):
-        from django.utils import timezone
+        today_start, today_end = day_bounds(timezone.localdate())
         realized_today = self.trades.filter(
-            exit_time__date=timezone.localdate()
+            exit_time__gte=today_start,
+            exit_time__lt=today_end,
         ).aggregate(value=models.Sum(models.F("net_pnl") - models.F("settled_pnl")))["value"] or Decimal("0")
         from execution.models import SettlementPosting
         from common.enums import ExecutionMode, SettlementKind
-        mtm = SettlementPosting.objects.filter(mode=ExecutionMode.PAPER, account_id=self.pk,
-            price__kind=SettlementKind.DAILY, price__effective_at__date=timezone.localdate()
+        mtm = SettlementPosting.objects.filter(
+            mode=ExecutionMode.PAPER,
+            account_id=self.pk,
+            price__kind=SettlementKind.DAILY,
+            price__effective_at__gte=today_start,
+            price__effective_at__lt=today_end,
         ).aggregate(value=models.Sum('cash_change'))['value'] or Decimal('0')
         return realized_today + mtm + self.unrealized_pnl
 
     @property
     def today_trades(self):
-        from django.utils import timezone
-        return self.trades.filter(exit_time__date=timezone.localdate()).count()
+        today_start, today_end = day_bounds(timezone.localdate())
+        return self.trades.filter(exit_time__gte=today_start, exit_time__lt=today_end).count()
 
     @property
     def margin_used(self):
@@ -415,6 +484,10 @@ class PaperOrder(BaseTimestampModel, RouteOwnership):
         verbose_name = 'Paper Order'
         verbose_name_plural = 'Paper Orders'
         ordering = ['-placed_at']
+        indexes = [
+            models.Index(fields=['account', 'status'], name='paper_ord_acct_status_idx'),
+            models.Index(fields=['account', '-placed_at'], name='paper_ord_acct_placed_idx'),
+        ]
 
     def __str__(self):
         return f"{self.order_type} {self.side} {self.quantity} {self.instrument.symbol}"

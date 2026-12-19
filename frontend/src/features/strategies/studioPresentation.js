@@ -106,6 +106,8 @@ export function rollingInputIssue(node, enums, formulas, defaultTimeframe) {
 }
 
 export function sizingText(value, enums) {
+  if (value.sizing_method === "RISK_PERCENT")
+    return `${value.risk_percentage ?? "—"}% equity risk per trade`;
   if (value.sizing_method !== "FIXED")
     return `${value.capital_percentage ?? "—"}% of available capital`;
   const unit =

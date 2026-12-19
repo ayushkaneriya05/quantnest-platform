@@ -22,15 +22,16 @@ from .snapshots import active_account, decode, encode
 from .types import ZERO
 
 
-def prepare_price(record, *, expiry=None):
-    """Check expiry against the segment calendar, not a UTC date or cash hours."""
+def prepare_price(record, *, expiry=None, calendar=None, historical=False):
+    """Check contract terms and the provenance of the settlement clock."""
     instrument = record.instrument
     expiry = expiry if expiry is not None else instrument.expiry_date
-    calendar = MarketSessionCalendar.for_instrument(instrument)
+    calendar = calendar or MarketSessionCalendar.for_instrument(instrument)
     day = record.effective_at.astimezone(calendar.zone).date()
-    calendar.load_holidays(day, day)
-    if not calendar.is_trading_day(day) or record.effective_at != calendar.session_close(day):
-        raise ValueError('effective_at must be the exchange/segment session close.')
+    if not historical:
+        calendar.load_holidays(day, day)
+        if not calendar.is_trading_day(day) or record.effective_at != calendar.session_close(day):
+            raise ValueError('effective_at must be the exchange/segment session close.')
     if expiry is None or day > expiry:
         raise ValueError('Settlement requires known, unexpired contract terms at its cutoff.')
     if record.available_at < record.effective_at:
@@ -131,34 +132,14 @@ def command_values(command, *, now):
         quantity=command.payload['quantity'], opened_at=datetime.fromisoformat(command.payload['opened_at']))
 
 
-def historical_prices(instrument, start, end, calendar, *, expiry, required=True):
-    """Prove overnight/expiry accounting coverage before replay starts.
-
-    A last-session position can close through the existing end-of-test policy.
-    Earlier futures sessions require official MTM; expiry requires its final
-    event. Publication time, not the retrospectively known price, clocks replay.
-    """
-    if instrument.instrument_type not in (InstrumentType.FUTURE, InstrumentType.OPTION):
+def historical_prices(instrument, start, end, calendar, *, expiry):
+    """Use stored settlement evidence and its recorded publication timestamp."""
+    if expiry is None or instrument.instrument_type not in (InstrumentType.FUTURE, InstrumentType.OPTION):
         return ()
-    start_day, end_day = start.astimezone(calendar.zone).date(), end.astimezone(calendar.zone).date()
-    records = list(SettlementPrice.objects.select_related('instrument').filter(
-        instrument=instrument, effective_at__gte=start, effective_at__lte=end))
-    by_day = {(row.effective_at.astimezone(calendar.zone).date(), row.kind): row for row in records}
-    prices = []
-    for day in calendar._date_range(start_day, min(end_day, expiry)):
-        if not calendar.is_trading_day(day):
-            continue
-        kind = (SettlementKind.FINAL if day == expiry else
-                SettlementKind.DAILY if instrument.instrument_type == InstrumentType.FUTURE and day < end_day else None)
-        if kind is None or calendar.session_close(day) > end:
-            continue
-        record = by_day.get((day, kind))
-        if record is None or record.available_at > end:
-            if not required:
-                continue
-            raise ValueError(f'{instrument.name}: sourced {kind} settlement is missing or unavailable by replay end for {day}.')
-        prices.append(prepare_price(record, expiry=expiry))
-    return tuple(sorted(prices, key=lambda item: (item.available_at, item.identity)))
+    records = SettlementPrice.objects.select_related('instrument').filter(
+        instrument=instrument, effective_at__gte=start, effective_at__lt=end, available_at__lte=end,
+    ).order_by('available_at', 'pk')
+    return tuple(prepare_price(record, expiry=expiry, calendar=calendar, historical=True) for record in records)
 
 
 def queue_settlements(accounts):
@@ -281,6 +262,7 @@ def project_settlement(state, result):
                 side='LONG' if trade.side == Side.BUY else 'SHORT', quantity=trade.quantity,
                 entry_price=trade.entry_price, exit_price=trade.exit_price, gross_pnl=trade.gross,
                 realized_pnl=trade.net, recorded_charges=result.fees, exit_reason=TerminalExitReason.OFFICIAL_SETTLEMENT,
+                charges_breakdown=trade.charges,
                 entry_time=trade.entry_time, exit_time=trade.exit_time)
         Account.objects.filter(pk=account_id).update(**terminal_account_values(state))
         from common.channels import publish_trading_update

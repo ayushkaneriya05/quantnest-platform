@@ -6,7 +6,7 @@ import requests
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 
-from instruments.models import Instrument
+from instruments.models import Instrument, InstrumentProviderMapping
 from marketdata.providers import provider
 
 logger = logging.getLogger(__name__)
@@ -129,6 +129,12 @@ class Command(BaseCommand):
 
         stale_updates = []
         all_instruments = []  # Single list for upsert
+        staged_token_changes = []
+        staged_new_entries = []
+        # Work on shallow copies of lookup views so a rolled-back transaction
+        # never corrupts the in-memory maps for subsequent sources.
+        working_by_token = dict(existing_by_token)
+        working_by_ticker = dict(existing_by_ticker)
 
         for sym_ticker, entry in data.items():
             try:
@@ -143,20 +149,20 @@ class Command(BaseCommand):
                 synced_tickers.add(sym_ticker)
 
                 # Handle fy_token recycled by the exchange to a different sym_ticker
-                existing_token_row = existing_by_token.get(fy_token)
+                existing_token_row = working_by_token.get(fy_token)
                 if existing_token_row and existing_token_row['sym_ticker'] != sym_ticker:
                     stale_id = existing_token_row['id']
                     new_stale_token = f"STALE_{stale_id}_{fy_token}"[:30]
                     stale_inst = Instrument(id=stale_id, fy_token=new_stale_token, is_active=False)
                     stale_updates.append(stale_inst)
 
-                    # Update memory maps so subsequent iterations don't collide
-                    del existing_by_token[fy_token]
-                    existing_token_row['fy_token'] = new_stale_token
-                    existing_by_token[new_stale_token] = existing_token_row
+                    del working_by_token[fy_token]
+                    staged_row = {**existing_token_row, 'fy_token': new_stale_token}
+                    working_by_token[new_stale_token] = staged_row
+                    staged_token_changes.append((fy_token, new_stale_token, staged_row))
 
                 # Count creates vs updates for reporting
-                existing_ticker_row = existing_by_ticker.get(sym_ticker)
+                existing_ticker_row = working_by_ticker.get(sym_ticker)
                 if existing_ticker_row:
                     updated += 1
                 else:
@@ -170,11 +176,12 @@ class Command(BaseCommand):
                 inst = Instrument(sym_ticker=sym_ticker, **mapped)
                 all_instruments.append(inst)
 
-                # Track new entries in memory maps
+                # Track new entries in working maps until commit succeeds
                 if not existing_ticker_row:
                     new_rec = {'id': None, 'sym_ticker': sym_ticker, 'fy_token': fy_token}
-                    existing_by_ticker[sym_ticker] = new_rec
-                    existing_by_token[fy_token] = new_rec
+                    working_by_ticker[sym_ticker] = new_rec
+                    working_by_token[fy_token] = new_rec
+                    staged_new_entries.append((sym_ticker, fy_token, new_rec))
 
             except Exception as exc:
                 errors += 1
@@ -183,14 +190,13 @@ class Command(BaseCommand):
 
         if not dry_run:
             try:
+                provider_name = getattr(self.master, 'provider_name', provider().name)
                 with transaction.atomic():
                     # Step 1: Free up recycled fy_tokens (tiny list, usually 0)
                     if stale_updates:
                         Instrument.objects.bulk_update(stale_updates, ['fy_token', 'is_active'], batch_size=2000)
 
                     # Step 2: Upsert all instruments in one shot.
-                    # This generates: INSERT INTO ... ON CONFLICT (sym_ticker) DO UPDATE SET ...
-                    # which is a SINGLE SQL statement per batch instead of one per row.
                     if all_instruments:
                         Instrument.objects.bulk_create(
                             all_instruments,
@@ -199,13 +205,42 @@ class Command(BaseCommand):
                             update_fields=SYNC_FIELDS,
                             batch_size=2000,
                         )
+                        # Sync provider-neutral InstrumentProviderMapping rows for this batch.
+                        synced_rows = dict(
+                            Instrument.objects.filter(sym_ticker__in=[i.sym_ticker for i in all_instruments])
+                            .values_list('sym_ticker', 'id')
+                        )
+                        mappings = [
+                            InstrumentProviderMapping(
+                                instrument_id=synced_rows[inst.sym_ticker],
+                                provider=provider_name,
+                                provider_symbol=inst.sym_ticker,
+                                provider_token=inst.fy_token,
+                                segment_code=str(inst.segment),
+                            )
+                            for inst in all_instruments
+                            if inst.sym_ticker in synced_rows
+                        ]
+                        if mappings:
+                            InstrumentProviderMapping.objects.bulk_create(
+                                mappings,
+                                update_conflicts=True,
+                                unique_fields=['provider', 'provider_symbol'],
+                                update_fields=['instrument', 'provider_token', 'segment_code'],
+                                batch_size=2000,
+                            )
                         from django.utils import timezone
                         from instruments.specifications import record_observed_specifications
-                        # The upsert holds row locks until this transaction ends.
-                        # Archive changed terms at observation time, never at a
-                        # guessed historical listing/effective date.
                         record_observed_specifications(all_instruments, at=timezone.now(),
                             source=f'{self.master.__class__.__module__}: observed instrument master')
+
+                # Commit succeeded — now safely apply mutations to shared lookup maps.
+                for old_tok, new_tok, row in staged_token_changes:
+                    existing_by_token.pop(old_tok, None)
+                    existing_by_token[new_tok] = row
+                for sym_ticker, fy_token, rec in staged_new_entries:
+                    existing_by_ticker[sym_ticker] = rec
+                    existing_by_token[fy_token] = rec
 
             except Exception as exc:
                 logger.error("Bulk database operation failed: %s", exc)

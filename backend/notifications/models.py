@@ -19,6 +19,9 @@ class Notification(BaseTimestampModel):
     class Meta:
         db_table = "notification"
         ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["user", "is_read", "-created_at"], name="notif_user_read_dt_idx"),
+        ]
 
 
 class NotificationPreference(BaseTimestampModel):
@@ -26,6 +29,7 @@ class NotificationPreference(BaseTimestampModel):
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="notification_preferences")
     type = models.CharField(max_length=20, choices=NotificationType.choices)
     in_app_enabled = models.BooleanField(default=True)
+    email_enabled = models.BooleanField(default=False)
 
     class Meta:
         db_table = "notification_preference"

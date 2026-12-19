@@ -5,7 +5,7 @@ from django.db import models, transaction
 from django.db.models.deletion import ProtectedError
 from django.db.models.signals import post_save
 from django.dispatch import receiver
-from common.encryption import EncryptedTextField
+from common.encryption import EncryptedJSONField, EncryptedTextField
 from django.utils import timezone
 
 from common.enums import BrokerName
@@ -26,6 +26,7 @@ class BrokerCredential(BaseTimestampModel):
     label = models.CharField(max_length=80, blank=True)
     client_id = models.CharField(max_length=120, blank=True, help_text="Owner's broker App ID, distinct from the trading account ID")
     api_secret = EncryptedTextField(blank=True, help_text="Owner's App Secret, encrypted at rest")
+    encrypted_config = EncryptedJSONField(default=dict, blank=True, help_text="Broker-specific encrypted configuration")
     permissions = models.JSONField(default=dict, blank=True)
     is_active = models.BooleanField(default=False)
     is_verified = models.BooleanField(default=False)
@@ -55,6 +56,9 @@ class BrokerSession(BaseTimestampModel):
     class Meta:
         db_table = "broker_session"
         ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["credential", "is_valid", "token_expiry"], name="broker_sess_cred_valid_idx"),
+        ]
 
     def __str__(self):
         return f"{self.credential.broker_name} session {self.id}"
@@ -81,6 +85,9 @@ class BrokerAPILog(BaseTimestampModel):
     class Meta:
         db_table = "broker_api_log"
         ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["credential", "-created_at"], name="broker_apilog_cred_dt_idx"),
+        ]
 
     def __str__(self):
         return f"{self.endpoint} [{self.status_code}]"
@@ -107,6 +114,9 @@ class BrokerFundsSnapshot(BaseTimestampModel):
     class Meta:
         db_table = "broker_funds_snapshot"
         ordering = ["-snapshot_time", "-created_at"]
+        indexes = [
+            models.Index(fields=["credential", "-snapshot_time", "-created_at"], name="broker_funds_cred_time_idx"),
+        ]
 
     def __str__(self):
         return f"{self.credential} funds @ {self.snapshot_time:%Y-%m-%d %H:%M:%S}"

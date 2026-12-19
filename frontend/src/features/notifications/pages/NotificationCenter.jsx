@@ -31,7 +31,8 @@ export default function NotificationCenter() {
   const { syncUnreadCount } = useSystemNotificationsContext();
   const [search, setSearch] = useQueryState("search", "", { namespace: "", replace: true });
   const [activeTab, setActiveTab] = useQueryState("type", "ALL", { namespace: "", replace: false });
-  const { page, pageSize, setPage, setPageSize, accept } = usePagination(JSON.stringify([search, activeTab]));
+  const [readFilter, setReadFilter] = useQueryState("filter", "all", { namespace: "", replace: false });
+  const { page, pageSize, setPage, setPageSize, accept } = usePagination(JSON.stringify([search, activeTab, readFilter]));
   const [metadata, setMetadata] = useState({ count: 0 });
   const request = useRef(0);
   const [items, setItems] = useState([]);
@@ -46,7 +47,13 @@ export default function NotificationCenter() {
     try {
       setLoading(true);
       const [itemsResponse, summaryResponse] = await Promise.all([
-        notificationApi.getNotifications({ page, page_size: pageSize, search, ...(activeTab !== "ALL" ? { type: activeTab } : {}) }),
+        notificationApi.getNotifications({
+          page,
+          page_size: pageSize,
+          search,
+          filter: readFilter,
+          ...(activeTab !== "ALL" ? { type: activeTab } : {}),
+        }),
         notificationApi.getSummary(),
       ]);
       const nextSummary = summaryResponse.data || {};
@@ -59,7 +66,7 @@ export default function NotificationCenter() {
     } finally {
       if (generation === request.current) setLoading(false);
     }
-  }, [syncUnreadCount, page, pageSize, search, activeTab, accept]);
+  }, [syncUnreadCount, page, pageSize, search, activeTab, readFilter, accept]);
 
   useEffect(() => {
     const timer = setTimeout(loadData, search ? 250 : 0); const guard = request;
@@ -154,14 +161,34 @@ export default function NotificationCenter() {
             <CardTitle className="text-foreground">Notification Feed</CardTitle>
             <Input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search notifications" className="max-w-xs border-border bg-background/70 text-foreground" />
           </div>
-          <Tabs value={activeTab} onValueChange={setActiveTab}>
-            <TabsList >
-              <TabsTrigger value="ALL">All</TabsTrigger>
-              <TabsTrigger value="INFO">Info</TabsTrigger>
-              <TabsTrigger value="WARNING">Warnings</TabsTrigger>
-              <TabsTrigger value="CRITICAL">Critical</TabsTrigger>
-            </TabsList>
-          </Tabs>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <Tabs value={activeTab} onValueChange={setActiveTab}>
+              <TabsList >
+                <TabsTrigger value="ALL">All</TabsTrigger>
+                <TabsTrigger value="INFO">Info</TabsTrigger>
+                <TabsTrigger value="WARNING">Warnings</TabsTrigger>
+                <TabsTrigger value="CRITICAL">Critical</TabsTrigger>
+              </TabsList>
+            </Tabs>
+            <div className="flex items-center gap-1 rounded-md border border-border bg-muted/40 p-0.5 text-xs">
+              {[
+                { key: "all", label: "All" },
+                { key: "unread", label: "Unread only" },
+                { key: "read", label: "Read" },
+              ].map((opt) => (
+                <button
+                  key={opt.key}
+                  type="button"
+                  onClick={() => setReadFilter(opt.key)}
+                  className={`rounded px-2.5 py-1 font-medium transition-colors ${
+                    readFilter === opt.key ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
         </CardHeader>
         <CardContent className="space-y-3">
           {loading ? (

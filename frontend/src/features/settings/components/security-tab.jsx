@@ -1,7 +1,7 @@
 import { LoaderMark } from '@/shared/components/ui/global-loader';
 import { getApiErrorDetails, getApiErrorMessage } from "@/shared/utils/apiErrors";
 import { useState, useEffect, useCallback, useRef } from "react";
-import { useDispatch } from "react-redux";
+import { useDispatch, useSelector } from "react-redux";
 import { Button } from "@/shared/components/ui/button";
 import { useNotifications } from "@/shared/hooks/useNotifications";
 
@@ -16,6 +16,9 @@ import {
   Tablet,
   Eye,
   EyeOff,
+  Copy,
+  Download,
+  RefreshCw,
 } from "lucide-react";
 import {
   Dialog,
@@ -40,6 +43,8 @@ import WorkspaceState from '@/shared/components/WorkspaceState';
 
 export default function SecurityTab() {
   const dispatch = useDispatch();
+  const user = useSelector((state) => state.auth.user);
+  const hasUsablePassword = user?.has_usable_password !== false;
   const { notify } = useNotifications();
 
   const [passwordData, setPasswordData] = useState({
@@ -59,8 +64,11 @@ export default function SecurityTab() {
   };
 
   const [isTwoFAEnabled, setIsTwoFAEnabled] = useState(false);
+  const [backupCodesRemaining, setBackupCodesRemaining] = useState(null);
   const [isTwoFASetupModalOpen, setIsTwoFASetupModalOpen] = useState(false);
   const [isTwoFADisableModalOpen, setIsTwoFADisableModalOpen] = useState(false);
+  const [isRegenerateModalOpen, setIsRegenerateModalOpen] = useState(false);
+  const [regeneratedCodes, setRegeneratedCodes] = useState([]);
   const [disablePassword, setDisablePassword] = useState("");
   const [activeSessions, setActiveSessions] = useState([]);
 
@@ -77,7 +85,11 @@ export default function SecurityTab() {
   const loadSecurityData = useCallback(async () => {
     setIsLoadingSessions(true); setStatusKnown(false); setSecurityError('');
     const [status, sessions] = await Promise.allSettled([api.get('/users/auth/2fa/status/'), api.get('/users/auth/sessions/')]);
-    if (status.status === 'fulfilled') { setIsTwoFAEnabled(status.value.data.is_2fa_enabled); setStatusKnown(true); }
+    if (status.status === 'fulfilled') {
+      setIsTwoFAEnabled(status.value.data.is_2fa_enabled);
+      setBackupCodesRemaining(status.value.data.backup_codes_remaining ?? null);
+      setStatusKnown(true);
+    }
     if (sessions.status === 'fulfilled') setActiveSessions(sessions.value.data.sessions || []);
     const errors = [status, sessions].filter(result => result.status === 'rejected');
     if (errors.length) setSecurityError(errors.map(result => getApiErrorMessage(result.reason)).join(' '));
@@ -165,23 +177,57 @@ export default function SecurityTab() {
     }
   };
 
+  const buildReauthPayload = (secret) =>
+    hasUsablePassword
+      ? { password: secret }
+      : { otp_token: secret.trim(), backup_code: secret.trim() };
+
   const handleDisable2FA = async (e) => {
     e.preventDefault();
     if (twoFALock.current) return;
     twoFALock.current = true;
     setIsLoading2FA(true);
     try {
-      await api.post("/users/2fa/disable/", {
-        password: disablePassword,
-      });
+      await api.post("/users/2fa/disable/", buildReauthPayload(disablePassword));
       setIsTwoFAEnabled(false);
+      setBackupCodesRemaining(0);
       setIsTwoFADisableModalOpen(false);
       setDisablePassword("");
       await dispatch(fetchUserProfile());
       notify.success("Two-factor authentication disabled successfully");
     } catch (err) {
       console.error("Failed to disable 2FA:", err);
-      notify.error(getApiErrorMessage(err, "Failed to disable 2FA. Please check your password."));
+      notify.error(
+        getApiErrorMessage(
+          err,
+          hasUsablePassword
+            ? "Failed to disable 2FA. Please check your password."
+            : "Failed to disable 2FA. Please check your authenticator or backup code.",
+        ),
+      );
+    } finally {
+      twoFALock.current = false;
+      setIsLoading2FA(false);
+    }
+  };
+
+  const handleRegenerateBackupCodes = async (e) => {
+    e.preventDefault();
+    if (twoFALock.current) return;
+    twoFALock.current = true;
+    setIsLoading2FA(true);
+    try {
+      const { data } = await api.post(
+        "/users/2fa/backup-codes/regenerate/",
+        buildReauthPayload(disablePassword),
+      );
+      const codes = data.backup_codes || [];
+      setRegeneratedCodes(codes);
+      setBackupCodesRemaining(codes.length);
+      setDisablePassword("");
+      notify.success("Generated 10 new backup recovery codes.");
+    } catch (err) {
+      notify.error(getApiErrorMessage(err, "Failed to regenerate backup codes."));
     } finally {
       twoFALock.current = false;
       setIsLoading2FA(false);
@@ -191,7 +237,7 @@ export default function SecurityTab() {
   const handle2FASetupComplete = async () => {
     setIsTwoFAEnabled(true);
     setIsTwoFASetupModalOpen(false);
-    await dispatch(fetchUserProfile());
+    await Promise.all([dispatch(fetchUserProfile()), loadSecurityData()]);
     notify.success("Two-factor authentication enabled successfully");
   };
 
@@ -238,10 +284,19 @@ export default function SecurityTab() {
       <div className="grid items-start gap-3 xl:grid-cols-2">
         <Card className="min-w-0">
           <CardHeader className="p-3 pb-4">
-            <CardTitle className="text-lg">Change password</CardTitle>
-            <CardDescription>Update your password. Other signed-in sessions will be ended.</CardDescription>
+            <CardTitle className="text-lg">{hasUsablePassword ? "Change password" : "Sign-in method"}</CardTitle>
+            <CardDescription>
+              {hasUsablePassword
+                ? "Update your password. Other signed-in sessions will be ended."
+                : "Your account authenticates via Google Sign-In."}
+            </CardDescription>
           </CardHeader>
           <CardContent className="space-y-3 px-4 pb-5">
+            {!hasUsablePassword ? (
+              <p className="text-sm leading-6 text-muted-foreground">
+                No local password is set on this account. Sign in with Google, or use password reset on the login page if you want to add a local password.
+              </p>
+            ) : (
             <form onSubmit={handlePasswordSubmit} className="space-y-3" aria-busy={isLoadingPassword}>
               <div className="grid gap-3 sm:grid-cols-2">
                 {[
@@ -297,6 +352,7 @@ export default function SecurityTab() {
                 </Button>
               </div>
             </form>
+            )}
           </CardContent>
         </Card>
 
@@ -320,10 +376,26 @@ export default function SecurityTab() {
             </div>
             <p className="text-sm leading-6 text-muted-foreground">
               {statusKnown && isTwoFAEnabled
-                ? "Keep the backup codes from setup somewhere safe. Each code can be used once if you lose access to your app."
+                ? `Keep your backup codes somewhere safe (${backupCodesRemaining ?? 0} unused remaining). Each code can be used once if you lose access to your app.`
                 : "Set up an authenticator app and save your backup codes to help protect access to your account."}
             </p>
-            <div className="flex justify-end border-t pt-4">
+            <div className="flex flex-wrap justify-end gap-2 border-t pt-4">
+              {statusKnown && isTwoFAEnabled && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => {
+                    setRegeneratedCodes([]);
+                    setDisablePassword("");
+                    setIsRegenerateModalOpen(true);
+                  }}
+                  disabled={isLoading2FA}
+                  className="w-full sm:w-auto"
+                >
+                  <RefreshCw className="mr-1.5 h-4 w-4" />
+                  Regenerate backup codes
+                </Button>
+              )}
               <Button
                 type="button"
                 onClick={handleToggle2FA}
@@ -422,17 +494,23 @@ export default function SecurityTab() {
         <DialogContent className="max-w-md">
           <DialogHeader>
             <DialogTitle>Disable two-factor authentication?</DialogTitle>
-            <DialogDescription>Confirm your account password to turn off authenticator verification when signing in.</DialogDescription>
+            <DialogDescription>
+              {hasUsablePassword
+                ? "Confirm your account password to turn off authenticator verification when signing in."
+                : "Enter a 6-digit authenticator code or backup recovery code to turn off two-factor authentication."}
+            </DialogDescription>
           </DialogHeader>
           <form onSubmit={handleDisable2FA} className="space-y-3" aria-busy={isLoading2FA}>
             <div className="space-y-2">
-              <Label htmlFor="disable-password">Account password</Label>
+              <Label htmlFor="disable-password">
+                {hasUsablePassword ? "Account password" : "Authenticator or backup code"}
+              </Label>
               <Input
                 id="disable-password"
-                type="password"
+                type={hasUsablePassword ? "password" : "text"}
                 value={disablePassword}
                 onChange={(event) => setDisablePassword(event.target.value)}
-                autoComplete="current-password"
+                autoComplete={hasUsablePassword ? "current-password" : "one-time-code"}
                 disabled={isLoading2FA}
                 required
               />
@@ -452,6 +530,124 @@ export default function SecurityTab() {
               </Button>
             </DialogFooter>
           </form>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={isRegenerateModalOpen}
+        onOpenChange={(open) => {
+          if (!isLoading2FA) {
+            setIsRegenerateModalOpen(open);
+            if (!open) {
+              setDisablePassword("");
+              setRegeneratedCodes([]);
+            }
+          }
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>
+              {regeneratedCodes.length ? "Save your new backup codes" : "Regenerate backup codes?"}
+            </DialogTitle>
+            <DialogDescription>
+              {regeneratedCodes.length
+                ? "Your previous recovery codes have been invalidated. Save these 10 codes somewhere secure."
+                : hasUsablePassword
+                  ? "Confirm your account password to replace your existing recovery codes."
+                  : "Enter a 6-digit authenticator code or backup recovery code to generate new backup codes."}
+            </DialogDescription>
+          </DialogHeader>
+          {regeneratedCodes.length > 0 ? (
+            <div className="space-y-3">
+              <div className="grid grid-cols-2 gap-x-4 gap-y-2 rounded-lg border bg-muted/40 p-3">
+                {regeneratedCodes.map((code) => (
+                  <span key={code} className="text-center font-mono text-sm tracking-wider text-foreground">
+                    {code}
+                  </span>
+                ))}
+              </div>
+              <div className="flex justify-center gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() =>
+                    navigator.clipboard
+                      .writeText(regeneratedCodes.join("\n"))
+                      .then(() => notify.success("Backup codes copied."))
+                      .catch(() => notify.error("Clipboard unavailable."))
+                  }
+                >
+                  <Copy className="mr-1.5 h-4 w-4" />
+                  Copy
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    const blob = new Blob([regeneratedCodes.join("\n")], { type: "text/plain" });
+                    const url = URL.createObjectURL(blob);
+                    const anchor = document.createElement("a");
+                    anchor.href = url;
+                    anchor.download = "quantnest-backup-codes.txt";
+                    anchor.click();
+                    setTimeout(() => URL.revokeObjectURL(url), 1000);
+                  }}
+                >
+                  <Download className="mr-1.5 h-4 w-4" />
+                  Download
+                </Button>
+              </div>
+              <DialogFooter>
+                <Button
+                  type="button"
+                  className="w-full"
+                  onClick={() => {
+                    setIsRegenerateModalOpen(false);
+                    setRegeneratedCodes([]);
+                  }}
+                >
+                  Done
+                </Button>
+              </DialogFooter>
+            </div>
+          ) : (
+            <form onSubmit={handleRegenerateBackupCodes} className="space-y-3" aria-busy={isLoading2FA}>
+              <div className="space-y-2">
+                <Label htmlFor="regen-secret">
+                  {hasUsablePassword ? "Account password" : "Authenticator or backup code"}
+                </Label>
+                <Input
+                  id="regen-secret"
+                  type={hasUsablePassword ? "password" : "text"}
+                  value={disablePassword}
+                  onChange={(event) => setDisablePassword(event.target.value)}
+                  autoComplete={hasUsablePassword ? "current-password" : "one-time-code"}
+                  disabled={isLoading2FA}
+                  required
+                />
+              </div>
+              <DialogFooter>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => {
+                    setIsRegenerateModalOpen(false);
+                    setDisablePassword("");
+                  }}
+                  disabled={isLoading2FA}
+                >
+                  Cancel
+                </Button>
+                <Button type="submit" disabled={isLoading2FA}>
+                  {isLoading2FA && <LoaderMark aria-hidden="true" className="h-4 w-4" />}
+                  {isLoading2FA ? "Regenerating…" : "Generate new codes"}
+                </Button>
+              </DialogFooter>
+            </form>
+          )}
         </DialogContent>
       </Dialog>
     </div>

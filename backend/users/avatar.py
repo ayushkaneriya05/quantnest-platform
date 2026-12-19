@@ -1,36 +1,43 @@
-"""Short-lived image capabilities avoid making the media volume public."""
-import mimetypes
-from pathlib import PurePath
+"""Authenticated avatar delivery with Pillow-verified MIME types (no URL tokens)."""
 from io import BytesIO
+from pathlib import PurePath
 
-from django.core import signing
 from django.http import FileResponse
-from .models import User
+from PIL import Image, UnidentifiedImageError
 from rest_framework.exceptions import NotFound
-from rest_framework.permissions import AllowAny
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.views import APIView
+
+_SAFE_MIME = {
+    "JPEG": "image/jpeg",
+    "PNG": "image/png",
+    "WEBP": "image/webp",
+}
 
 
 class AvatarView(APIView):
-    permission_classes = [AllowAny]
-    authentication_classes = []
+    permission_classes = [IsAuthenticated]
 
     def get(self, request):
+        user = request.user
+        if not user.avatar:
+            raise NotFound("No avatar is set for this account.")
         try:
-            claims = signing.loads(request.query_params.get("token", ""), salt="profile-avatar", max_age=1800)
-            user = User.objects.get(pk=claims["user"], is_active=True)
-            if not user.avatar or user.avatar.name != claims["name"]:
-                raise NotFound()
-            # Avatars are small; buffer them in the synchronous view's worker thread.
             with user.avatar.open("rb") as image:
                 content = image.read()
-        except (signing.BadSignature, KeyError, TypeError, ValueError, FileNotFoundError, User.DoesNotExist):
-            raise NotFound("This image link is unavailable or expired.")
+            with Image.open(BytesIO(content)) as parsed:
+                content_type = _SAFE_MIME.get((parsed.format or "").upper())
+        except (FileNotFoundError, OSError, UnidentifiedImageError):
+            raise NotFound("This avatar image is unavailable.")
+        if not content_type:
+            raise NotFound("This avatar image is unavailable.")
         response = FileResponse(
-            BytesIO(content), filename=PurePath(user.avatar.name).name,
-            content_type=mimetypes.guess_type(user.avatar.name)[0] or "application/octet-stream",
+            BytesIO(content),
+            filename=PurePath(user.avatar.name).name,
+            content_type=content_type,
         )
         response["Content-Length"] = len(content)
         response["Cache-Control"] = "private, max-age=300"
         response["X-Content-Type-Options"] = "nosniff"
+        response["Content-Security-Policy"] = "default-src 'none'; sandbox"
         return response

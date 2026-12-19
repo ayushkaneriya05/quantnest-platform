@@ -1,8 +1,10 @@
 import { useEffect } from "react";
 import PropTypes from "prop-types";
-import { PanelLeft, PanelLeftClose } from "lucide-react";
+import { useNavigate } from "react-router-dom";
+import { Bell, PanelLeft, PanelLeftClose } from "lucide-react";
 import { Button } from "@/shared/components/ui/button";
 import { useSidebar } from "@/shared/hooks/useSidebar";
+import { useSystemNotificationsContext } from "@/shared/context/SystemNotificationsContext";
 
 export default function MainContentHeader({
   title,
@@ -11,6 +13,8 @@ export default function MainContentHeader({
   customContent,
 }) {
   const { toggle, isOpen } = useSidebar();
+  const navigate = useNavigate();
+  const { unreadCount } = useSystemNotificationsContext();
   useEffect(() => {
     const handleKeyDown = (event) => {
       if (
@@ -56,7 +60,24 @@ export default function MainContentHeader({
           )}
         </div>
       </div>
-      {actions && <div className="workspace-header-actions">{actions}</div>}
+      <div className="workspace-header-actions">
+        {actions}
+        <Button
+          variant="ghost"
+          size="icon"
+          onClick={() => navigate("/notifications")}
+          className="relative shrink-0"
+          aria-label={unreadCount > 0 ? `Notifications (${unreadCount} unread)` : "Notifications"}
+          title="Notifications"
+        >
+          <Bell className="h-4 w-4" />
+          {unreadCount > 0 && (
+            <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-loss px-1 text-[10px] font-semibold leading-none text-white">
+              {unreadCount > 99 ? "99+" : unreadCount}
+            </span>
+          )}
+        </Button>
+      </div>
     </header>
   );
 }

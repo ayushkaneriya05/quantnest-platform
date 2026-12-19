@@ -15,7 +15,7 @@ from strategies.serializers import (
 
 from .serializers import ScreenConditionSerializer
 
-SCREEN_DEFAULTS = {'timeframe': CandleTimeframe.D1, 'logical_operator': LogicalOperator.AND}
+SCREEN_DEFAULTS = {'timeframe': CandleTimeframe.D1}
 
 
 def json_data(value):
@@ -39,7 +39,7 @@ def validate_screen_condition(data):
 
 
 def _validate_parameter_keys(operand, params, *, source=False):
-    schema = get_operand_parameter_config(OperandType(operand))
+    schema = get_operand_parameter_config(operand)
     keys = {item["key"] for item in schema}
     if source:
         keys -= {"source", "shift"}
@@ -160,21 +160,55 @@ def finalize_result(run, result):
 
 
 def screen_configuration(arguments):
+    from execution.expressions import validate_tree
+
     if not isinstance(arguments, dict):
         raise ValidationError("Screening conditions must be an object.")
-    if set(arguments) - {"timeframe", "conditions", "logical_operator"}:
+    if set(arguments) - {"timeframe", "condition", "conditions", "logical_operator"}:
         raise ValidationError("Unsupported screening fields.")
     timeframe = arguments.get("timeframe", SCREEN_DEFAULTS['timeframe'])
-    operator = arguments.get("logical_operator", SCREEN_DEFAULTS['logical_operator'])
-    conditions = arguments.get("conditions", [])
-    if timeframe not in CandleTimeframe.values or operator not in LogicalOperator.values:
-        raise ValidationError("Choose a supported timeframe and group operator.")
-    if not isinstance(conditions, list) or not conditions:
-        raise ValidationError("Provide at least one screening condition.")
-    rules = [validate_screen_condition(value) for value in conditions]
-    if any(not rule["is_active"] for rule in rules):
-        raise ValidationError("Screening conditions must be active.")
+    if timeframe not in CandleTimeframe.values:
+        raise ValidationError("Choose a supported timeframe.")
+    if "condition" in arguments:
+        if set(arguments) & {"conditions", "logical_operator"}:
+            raise ValidationError("Provide one condition tree.")
+        tree = arguments["condition"]
+    else:
+        operator = arguments.get("logical_operator", LogicalOperator.AND)
+        conditions = arguments.get("conditions", [])
+        if operator not in LogicalOperator.values or not isinstance(conditions, list) or not 1 <= len(conditions) <= 20:
+            raise ValidationError("Choose a group operator and up to 20 screening conditions.")
+        rules = [validate_screen_condition(value) for value in conditions]
+        if any(not rule["is_active"] for rule in rules):
+            raise ValidationError("Screening conditions must be active.")
+        tree = {"op": "all" if operator == LogicalOperator.AND else "any", "args": [
+            {"op": "compare", "comparison": rule["comparison"], **{
+                name: {"op": "input", "type": rule[f"operand_{side}_type"], "params": rule[f"operand_{side}_params"],
+                       "timeframe": rule[f"operand_{side}_timeframe"]}
+                for name, side in (("left", "a"), ("right", "b"))
+            }} for rule in rules
+        ]}
+
+    from strategies.specification.operands import operand_types
+    from strategies.validation import validate_operand_parameters
+
+    allowed, math_types = set(operand_types('screen')), set(operand_types('screen', math=True))
+
+    def validate_input(node):
+        kind = node["type"]
+        if kind not in allowed or node["source"] != "signal":
+            raise ValueError("Screening inputs must use completed candles for the stock being evaluated.")
+        if node["timeframe"] not in (None, *CandleTimeframe.values):
+            raise ValueError("Choose a supported timeframe for the input.")
+        params = validate_operand_parameters(kind, node["params"], "params", math_variable_types=math_types)
+        _validate_parameter_keys(kind, params)
+        return {**node, "params": params}
+
+    try:
+        tree = validate_tree(tree, validate_input=validate_input, captures=set())
+    except (ValueError, TypeError, KeyError) as exc:
+        raise ValidationError(str(exc)) from None
     return {
         "time_rule": {"candle_timeframe": timeframe},
-        "rule_groups": [{"rule_type": "ENTRY", "logical_operator": operator, "rules": rules}],
+        "rule_groups": [{"rule_type": "ENTRY", "condition": tree}],
     }

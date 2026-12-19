@@ -66,6 +66,9 @@ def add_usage(total, reported):
             total[key] = total.get(key, 0) + value
 
 
+MAX_TOOL_CALLS = 16
+
+
 async def research_events(request, provider, *, gateway=None):
     conversation = provider.conversation(request, SYSTEM_INSTRUCTION)
     usage = {'provider': provider.name, 'model': provider.model, 'requests': 0,
@@ -85,7 +88,11 @@ async def research_events(request, provider, *, gateway=None):
                 return {'error': 'This data tool could not be reached. Continue with available evidence or try another approach.'}
             if response.status_code in (401, 403):
                 raise ResearchError('Research authorization expired or the run was cancelled.')
-            return {'error': response.json()} if response.is_error else response.json()
+            try:
+                payload = response.json()
+            except ValueError:
+                return {'error': f'Data tool returned HTTP {response.status_code}. Continue with available evidence.'}
+            return {'error': payload} if response.is_error else payload
 
         execute = gateway or call_tool
         while time.time() < request.deadline:
@@ -95,12 +102,14 @@ async def research_events(request, provider, *, gateway=None):
             yield {'type': 'progress', 'message': 'Writing the answer' if final_only else 'Reviewing your question and evidence'}
             # A callback transports actual provider deltas without exposing SDK objects.
             queue = asyncio.Queue()
-            async def model_step():
+            async def model_step(step_results, final, step_feedback, text_queue):
                 try:
-                    return await conversation.step(results, final_only=final_only, feedback=feedback, on_text=queue.put)
+                    return await conversation.step(
+                        step_results, final_only=final, feedback=step_feedback, on_text=text_queue.put,
+                    )
                 finally:
-                    await queue.put(None)
-            task = asyncio.create_task(model_step())
+                    await text_queue.put(None)
+            task = asyncio.create_task(model_step(results, final_only, feedback, queue))
             try:
                 while True:
                     partial = await queue.get()
@@ -134,9 +143,13 @@ async def research_events(request, provider, *, gateway=None):
                 if call.name not in allowed:
                     return {'id': call.id, 'name': call.name, 'result': {'error': 'Unknown capability. Use the supplied tool definitions.'}}
                 if key not in cache:
+                    if usage['tool_calls'] >= MAX_TOOL_CALLS:
+                        return {'id': call.id, 'name': call.name, 'result': {'error': 'Tool call budget reached. Answer using collected evidence.'}}
+                    # Each distinct call reserves its slot before yielding to
+                    # the semaphore, so concurrent calls cannot oversubscribe.
+                    usage['tool_calls'] += 1
                     async def fetch():
                         async with slots:
-                            usage['tool_calls'] += 1
                             result = await execute(call.name, call.arguments)
                             if result.get('provider_usage') and not result.get('reused'):
                                 add_usage(usage, result['provider_usage'])
@@ -155,6 +168,6 @@ async def research_events(request, provider, *, gateway=None):
                     value.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
             repeated = repeated + 1 if usage['tool_calls'] == previous else 0
-            final_only = repeated >= 2
+            final_only = repeated >= 2 or usage['tool_calls'] >= MAX_TOOL_CALLS
             yield {'type': 'usage', 'usage': dict(usage)}
     raise ResearchError('Research reached its execution deadline.')

@@ -1,5 +1,6 @@
 import uuid
 from decimal import Decimal
+from typing import Any, ClassVar
 
 from common.enums import (
     ExecutionSessionStatus,
@@ -76,6 +77,9 @@ class LiveStrategyAllocationQuerySet(models.QuerySet):
         realized_pnl = LiveTrade.objects.filter(allocation_id=OuterRef("pk")).order_by().values(
             "allocation_id"
         ).annotate(total=Sum("realized_pnl")).values("total")[:1]
+        open_settled_pnl = open_positions.order_by().values("allocation_id").annotate(
+            total=Sum("settled_pnl")
+        ).values("total")[:1]
         reserved_capital = LiveOrder.objects.filter(
             allocation_id=OuterRef("pk"), intent=OrderIntent.ENTRY, status__in=ACTIVE
         ).order_by().values("allocation_id").annotate(total=Sum("reserved_capital")).values("total")[:1]
@@ -88,7 +92,10 @@ class LiveStrategyAllocationQuerySet(models.QuerySet):
         ).annotate(
             annotated_used_capital=Coalesce(Subquery(used_capital, output_field=decimal_field), zero_money),
             annotated_reserved_capital=Coalesce(Subquery(reserved_capital, output_field=decimal_field), zero_money),
-            annotated_realized_pnl=Coalesce(Subquery(realized_pnl, output_field=decimal_field), zero_money),
+            annotated_realized_pnl=(
+                Coalesce(Subquery(realized_pnl, output_field=decimal_field), zero_money)
+                + Coalesce(Subquery(open_settled_pnl, output_field=decimal_field), zero_money)
+            ),
             annotated_unrealized_pnl=Coalesce(Subquery(unrealized_pnl, output_field=decimal_field), zero_money),
             annotated_trade_count=Coalesce(Subquery(allocation_trades, output_field=IntegerField()), Value(0)),
         ).annotate(
@@ -105,7 +112,7 @@ class LiveStrategyAllocationQuerySet(models.QuerySet):
         )
 
 
-class LiveStrategyAllocationManager(models.Manager):
+class LiveStrategyAllocationManager(models.Manager[Any]):
     _hints: dict
 
     def get_queryset(self):
@@ -123,7 +130,7 @@ class LiveStrategyAllocation(BaseTimestampModel):
     strategy_id: int
     deployed_version_id: int | None
     broker_credential_id: int
-    objects: LiveStrategyAllocationManager = LiveStrategyAllocationManager()
+    objects: ClassVar[LiveStrategyAllocationManager] = LiveStrategyAllocationManager()  # pyright: ignore[reportIncompatibleVariableOverride]
 
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="live_strategy_allocations")
     strategy = models.ForeignKey("strategies.Strategy", on_delete=models.CASCADE, related_name="live_allocations")
@@ -165,12 +172,11 @@ class LiveStrategyAllocation(BaseTimestampModel):
 
     @property
     def realized_pnl(self):
-        """Total realized P&L from closed trades."""
+        """Total realized P&L from closed trades plus settled P&L on open positions."""
         from django.db.models import Sum
-        result = self.trades.aggregate(
-            total=Sum('realized_pnl')
-        )['total']
-        return result or Decimal("0")
+        closed = self.trades.aggregate(total=Sum('realized_pnl'))['total'] or Decimal("0")
+        settled = self.positions.filter(quantity__gt=0).aggregate(total=Sum('settled_pnl'))['total'] or Decimal("0")
+        return closed + settled
 
     @property
     def reserved_capital(self):
@@ -205,7 +211,7 @@ class LiveOrder(BaseTimestampModel, RouteOwnership):
     broker_credential_id: int | None
     instrument_id: int
     strategy_version_id: int | None
-    STATUS_CHOICES = list(OrderStatus.choices) + [("UNKNOWN", "Unknown")]
+    STATUS_CHOICES = OrderStatus.choices
 
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="live_orders")
     strategy = models.ForeignKey("strategies.Strategy", on_delete=models.SET_NULL, null=True, blank=True, related_name="live_orders")
@@ -250,6 +256,12 @@ class LiveOrder(BaseTimestampModel, RouteOwnership):
     class Meta:
         db_table = "live_order"
         ordering = ["-placed_at"]
+        indexes = [
+            models.Index(fields=["user", "-placed_at"], name="live_ord_user_placed_idx"),
+            models.Index(fields=["session", "status"], name="live_ord_sess_status_idx"),
+            models.Index(fields=["allocation", "intent", "status"], name="live_ord_alloc_int_st_idx"),
+            models.Index(fields=["broker_credential", "status"], name="live_ord_cred_status_idx"),
+        ]
         constraints = [
             models.UniqueConstraint(
                 fields=["broker_credential", "broker_order_id"],
@@ -315,6 +327,7 @@ class LiveTrade(BaseTimestampModel, RouteOwnership):
     # P&L (broker handles costs, but we track for analytics)
     gross_pnl = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0'))
     realized_pnl = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0'))
+    settled_pnl = models.DecimalField(max_digits=24, decimal_places=8, default=Decimal('0'))
     
     # Duration
     holding_duration_seconds = models.PositiveIntegerField(default=0)
@@ -338,11 +351,13 @@ class ExecutionLog(BaseTimestampModel):
     order_id: int
     EVENT_TYPES = [
         ("CREATED", "Created"),
+        ("PENDING", "Pending"),
         ("PLACED", "Placed"),
         ("PARTIAL_FILL", "Partial Fill"),
         ("FILLED", "Filled"),
         ("REJECTED", "Rejected"),
         ("CANCELLED", "Cancelled"),
+        ("EXPIRED", "Expired"),
         ("UNKNOWN", "Unknown"),
     ]
 
@@ -368,3 +383,21 @@ class SlippageRecord(BaseTimestampModel):
 
     class Meta:
         db_table = "live_slippage_record"
+
+
+class LivePositionDrift(BaseTimestampModel):
+    """Latest persisted QuantNest-vs-Broker net position comparison per credential."""
+    broker_credential_id: int
+    broker_credential = models.OneToOneField(
+        "brokers.BrokerCredential",
+        on_delete=models.CASCADE,
+        related_name="position_drift",
+    )
+    has_drift = models.BooleanField(default=False)
+    items = models.JSONField(default=list, blank=True)
+    checked_at = models.DateTimeField(default=timezone.now)
+    acknowledged_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "live_position_drift"
+        ordering = ["-checked_at"]

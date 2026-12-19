@@ -47,7 +47,15 @@ def run_monte_carlo_task(mc_id):
     Celery task to run Monte Carlo simulations.
     """
     from .monte_carlo import MonteCarloSimulator
-    if not MonteCarloRun.objects.filter(pk=mc_id, status=BacktestStatus.QUEUED).update(status=BacktestStatus.RUNNING):
+    from .services import publish_monte_carlo_update
+    from commercial.usage import complete_usage
+
+    now = timezone.now()
+    if not MonteCarloRun.objects.filter(pk=mc_id, status=BacktestStatus.QUEUED).update(
+        status=BacktestStatus.RUNNING,
+        heartbeat_at=now,
+        updated_at=now,
+    ):
         return
     try:
         simulator = MonteCarloSimulator(mc_id)
@@ -56,9 +64,74 @@ def run_monte_carlo_task(mc_id):
         return mc_id
     except Exception as e:
         logger.exception(f"Error in monte carlo task {mc_id}: {str(e)}")
-        MonteCarloRun.objects.filter(id=mc_id).update(
+        updated = MonteCarloRun.objects.filter(id=mc_id).exclude(
+            status__in=[BacktestStatus.COMPLETED, BacktestStatus.CANCELLED]
+        ).update(
             status=BacktestStatus.FAILED,
             error_message=str(e),
-            completed_at=timezone.now()
+            completed_at=timezone.now(),
         )
+        if updated:
+            complete_usage("monte_carlo", mc_id, BacktestStatus.FAILED)
+            mc_obj = MonteCarloRun.objects.filter(pk=mc_id).first()
+            if mc_obj is not None:
+                publish_monte_carlo_update(mc_obj)
         return mc_id
+
+
+@shared_task(name='backtesting.reap_orphaned_runs', soft_time_limit=60, time_limit=90)
+def reap_orphaned_runs_task():
+    """Fail and refund RUNNING or abandoned PENDING/QUEUED backtest/Monte Carlo jobs."""
+    from datetime import timedelta
+    from django.conf import settings
+    from django.db.models import Q
+    from commercial.usage import complete_usage
+    from .services import publish_backtest_update, publish_monte_carlo_update
+
+    now = timezone.now()
+    hard_limit = getattr(settings, 'CELERY_TASK_TIME_LIMIT', 1800) + 120
+    bt_cutoff = now - timedelta(seconds=hard_limit)
+    mc_cutoff = now - timedelta(minutes=30)
+    stale_queue_cutoff = now - timedelta(hours=2)
+
+    reaped_bt = 0
+    bt_filter = (
+        Q(status=BacktestStatus.RUNNING, started_at__lt=bt_cutoff)
+        | Q(status__in=[BacktestStatus.PENDING, BacktestStatus.QUEUED], updated_at__lt=stale_queue_cutoff)
+    )
+    for run in BacktestRun.objects.filter(bt_filter).only('id', 'status'):
+        updated = BacktestRun.objects.filter(pk=run.pk, status=run.status).update(
+            status=BacktestStatus.FAILED,
+            error_message='Backtest timed out or remained unstarted beyond queue window. Credits refunded.',
+            progress_message='Backtest failed: timed out or abandoned.',
+            completed_at=now,
+        )
+        if updated:
+            complete_usage('backtest', run.pk, BacktestStatus.FAILED)
+            bt_obj = BacktestRun.objects.filter(pk=run.pk).first()
+            if bt_obj is not None:
+                publish_backtest_update(bt_obj)
+            reaped_bt += 1
+
+    reaped_mc = 0
+    mc_filter = (
+        Q(status=BacktestStatus.RUNNING) & (
+            Q(heartbeat_at__lt=mc_cutoff) | Q(heartbeat_at__isnull=True, updated_at__lt=mc_cutoff)
+        )
+    ) | Q(status__in=[BacktestStatus.PENDING, BacktestStatus.QUEUED], updated_at__lt=stale_queue_cutoff)
+    for mc in MonteCarloRun.objects.filter(mc_filter).only('id', 'status'):
+        updated = MonteCarloRun.objects.filter(pk=mc.pk, status=mc.status).update(
+            status=BacktestStatus.FAILED,
+            error_message='Monte Carlo worker terminated or timed out. Credits refunded.',
+            completed_at=now,
+        )
+        if updated:
+            complete_usage('monte_carlo', mc.pk, BacktestStatus.FAILED)
+            mc_obj = MonteCarloRun.objects.filter(pk=mc.pk).first()
+            if mc_obj is not None:
+                publish_monte_carlo_update(mc_obj)
+            reaped_mc += 1
+
+    if reaped_bt or reaped_mc:
+        logger.warning('Reaped orphaned compute jobs backtests=%d monte_carlo=%d', reaped_bt, reaped_mc)
+    return {'reaped_backtests': reaped_bt, 'reaped_monte_carlo': reaped_mc}

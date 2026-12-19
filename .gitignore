@@ -26,6 +26,8 @@ build/
 .vscode/
 .idea/
 .mypy_cache/
+.ruff_cache/
+.venv/
 pip-log.txt
 pip-delete-this-directory.txt
 .pyre/
@@ -47,13 +49,7 @@ pnpm-debug.log*
 dist/
 build/
 .cache/
-**/.terraform/
-**/*.tfstate
-**/*.tfstate.*
-infra/public/oracle/*.tfvars
-**/*.tfplan
 infra/*/tls/
-infra/private/license/*.json
 infra/backups/
 .vite/
 *.tsbuildinfo
@@ -61,9 +57,6 @@ infra/backups/
 *.env.local
 *.env.development.local
 *.env.production.local
-# Vite/React static assets
-public/vite.svg
-src/assets/react.svg
 
 # === General ===
 *.swp

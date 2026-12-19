@@ -35,7 +35,7 @@ metric alarms and systemd jobs are not required by these application files.
 
 ```sh
 cp infra/public/backend.env.example infra/public/backend.env
-cp infra/public/research.env.example infra/public/research.env
+cp infra/shared/research.env.example infra/public/research.env
 chmod 600 infra/public/backend.env infra/public/research.env
 ```
 

@@ -1,27 +1,99 @@
 import { GlobalLoader } from '@/shared/components/ui/global-loader';
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import PropTypes from "prop-types";
 import { Input } from "@/shared/components/ui/input";
 import { Button } from "@/shared/components/ui/button";
 import { Badge } from "@/shared/components/ui/badge";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/components/ui/select";
 import { useInstrumentSearch } from "@/shared/hooks/useInstrumentSearch";
+import { researchApi } from "@/shared/services/researchApi";
 
-export default function ResearchUniverse({ value, onChange, disabled }) {
+export default function ResearchUniverse({ value, onChange, disabled, stockUniverses }) {
   const [query, setQuery] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
+  const [universes, setUniverses] = useState([]);
+  const [loadingUniverses, setLoadingUniverses] = useState(false);
+  const [universeError, setUniverseError] = useState("");
   const source = value.watchlist_id ? "watchlist" : value.strategy_id ? "strategy" : value.source || "manual";
   const { results: instruments, loading, error } = useInstrumentSearch(query,
-    {}, searchOpen && !disabled && source === "manual");
+    stockUniverses ? { instrument_type: "STOCK" } : {}, searchOpen && !disabled && source === "manual");
   const selected = value.instruments || [];
-  return <div className="space-y-3">
-    <Select disabled={disabled} value={source} onValueChange={(source) => onChange({ source, strategy_id: null, watchlist_id: null, instruments: [] })}>
+
+  useEffect(() => {
+    if (source !== "index" || universes.length > 0) return;
+    let active = true;
+    setLoadingUniverses(true);
+    setUniverseError("");
+    researchApi
+      .universes()
+      .then(({ data }) => {
+        if (active) setUniverses(data?.universes || []);
+      })
+      .catch(() => { if (active) setUniverseError("Could not load curated stock lists."); })
+      .finally(() => {
+        if (active) setLoadingUniverses(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [source, universes.length]);
+
+  return <div className="space-y-2">
+    <Select disabled={disabled} value={source} onValueChange={(nextSource) => onChange({
+      source: nextSource, index_key: "", strategy_id: null, watchlist_id: null, instruments: [],
+      stock_universe: nextSource === "catalog" ? stockUniverses?.[0]?.key : null,
+    })}>
       <SelectTrigger aria-label="Research instrument source"><SelectValue /></SelectTrigger>
-      <SelectContent><SelectItem value="manual">Select instruments manually</SelectItem>
+      <SelectContent>
+        {stockUniverses?.length > 0 && <SelectItem value="catalog">Exchange stock universe</SelectItem>}
+        <SelectItem value="index">Curated stock lists</SelectItem>
+        <SelectItem value="manual">Select instruments manually</SelectItem>
         <SelectItem value="watchlist">Terminal watchlist</SelectItem>
         <SelectItem value="strategy">Saved strategy</SelectItem>
       </SelectContent>
     </Select>
+    {source === "catalog" && stockUniverses?.length > 0 && <div className="space-y-1">
+      <Select disabled={disabled} value={value.stock_universe || ""}
+        onValueChange={(key) => onChange({ ...value, stock_universe: key })}>
+        <SelectTrigger aria-label="Exchange stock universe"><SelectValue placeholder="Choose an exchange" /></SelectTrigger>
+        <SelectContent>{stockUniverses.map(({ key, label }) => <SelectItem key={key} value={key}>{label}</SelectItem>)}</SelectContent>
+      </Select>
+      <p className="text-xs text-muted-foreground">Exchange-wide scans use stored candles. Lists can fetch missing history.</p>
+    </div>}
+    {source === "index" && (
+      <div className="space-y-2">
+        <Select
+          disabled={disabled || loadingUniverses}
+          value={value.index_key || ""}
+          onValueChange={(key) => {
+            const match = universes.find((u) => u.key === key);
+            onChange({
+              ...value,
+              source: "index",
+              index_key: key,
+              instruments: match?.instruments || [],
+            });
+          }}
+        >
+          <SelectTrigger aria-label="Built-in index universe">
+            <SelectValue placeholder={loadingUniverses ? "Loading index universes..." : "Choose an index universe"} />
+          </SelectTrigger>
+          <SelectContent>
+            {universes.map((u) => (
+              <SelectItem key={u.key} value={u.key}>
+                {u.label} ({u.count} stocks)
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        {universeError && <p role="alert" className="text-xs text-loss">{universeError}</p>}
+        {selected.length > 0 && (
+          <p className="text-xs text-muted-foreground">
+            Loaded {selected.length} instruments from universe.
+          </p>
+        )}
+      </div>
+    )}
     {source === "watchlist" && <Select resource="terminal-watchlists" disabled={disabled} value={String(value.watchlist_id || "")}
       onValueChange={(id, option) => onChange({ ...value, watchlist_id: Number(id), watchlist_name: option.name, instruments: [] })}>
       <SelectTrigger aria-label="Terminal watchlist"><SelectValue placeholder="Choose a terminal watchlist" /></SelectTrigger>
@@ -33,7 +105,7 @@ export default function ResearchUniverse({ value, onChange, disabled }) {
       <SelectContent searchPlaceholder="Search strategies" />
     </Select>}
     {source === "manual" && <div className="space-y-3" onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setSearchOpen(false); }}>
-      <Input aria-label="Search catalog instruments" placeholder="Search stocks, indices, futures or options…" value={query} disabled={disabled}
+      <Input aria-label="Search catalog instruments" placeholder={stockUniverses ? "Search stock names or symbols…" : "Search stocks, indices, futures or options…"} value={query} disabled={disabled}
         onFocus={() => setSearchOpen(true)} onChange={(event) => { setQuery(event.target.value); setSearchOpen(true); }}
         onKeyDown={(event) => { if (event.key === "Escape") setSearchOpen(false); }} />
       {loading && <p className="text-xs text-muted-foreground"><GlobalLoader inline text="Loading instruments…" /></p>}
@@ -43,7 +115,7 @@ export default function ResearchUniverse({ value, onChange, disabled }) {
       </div>}
       <div className="flex flex-wrap gap-2">{selected.map((item) => <Badge key={item.id} variant="outline"><Button variant="ghost" type="button" className="h-auto p-0 text-xs" disabled={disabled} aria-label={`Remove ${item.symbol}`} onClick={() => onChange({ ...value, instruments: selected.filter((value) => value.id !== item.id) })}>{item.symbol} ×</Button></Badge>)}</div>
     </div>}
-    <p className="text-xs text-muted-foreground">Supported catalog instruments · calculations use completed candles.</p>
+    {!stockUniverses && <p className="text-xs text-muted-foreground">Supported catalog instruments · calculations use completed candles.</p>}
   </div>;
 }
-ResearchUniverse.propTypes = { value: PropTypes.object.isRequired, onChange: PropTypes.func.isRequired, disabled: PropTypes.bool };
+ResearchUniverse.propTypes = { value: PropTypes.object.isRequired, onChange: PropTypes.func.isRequired, disabled: PropTypes.bool, stockUniverses: PropTypes.array };

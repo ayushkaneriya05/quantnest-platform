@@ -1,8 +1,9 @@
 import PropTypes from "prop-types";
 import { useMemo } from "react";
-import { Activity } from "lucide-react";
+import { Activity, X } from "lucide-react";
 import { Card, CardContent, CardHeader } from "@/shared/components/ui/card";
 import { Badge } from "@/shared/components/ui/badge";
+import { Button } from "@/shared/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/shared/components/ui/table";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/components/ui/select";
 import { formatNumber, formatBrokerAccount, formatDateTime, formatCurrency } from "@/shared/utils/formatters";
@@ -20,7 +21,20 @@ function Metric({ title, value, note, color = "text-foreground" }) {
   return <Card className="border-border bg-card/50"><CardContent className="p-3"><p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">{title}</p><p className={`mt-2 text-2xl font-semibold ${color}`}>{value}</p>{note && <p className="mt-1 text-xs text-muted-foreground">{note}</p>}</CardContent></Card>;
 }
 
-export default function LiveOrdersAnalysis({ orders = [], pagination, summary = {}, onPageChange, onPageSizeChange, loading, statusFilter = "", onStatusChange, allocationFilter = "", onAllocationChange }) {
+export default function LiveOrdersAnalysis({
+  orders = [],
+  pagination,
+  summary = {},
+  onPageChange,
+  onPageSizeChange,
+  loading,
+  statusFilter = "",
+  onStatusChange,
+  allocationFilter = "",
+  onAllocationChange,
+  onCancelOrder,
+  cancellingOrderId = null,
+}) {
   const stats = useMemo(() => ({
     filled: Number(summary.filled || 0) + Number(summary.partial || 0),
     active: Number(summary.active || 0),
@@ -43,7 +57,7 @@ export default function LiveOrdersAnalysis({ orders = [], pagination, summary = 
         ) : (
           <>
             <CardContent className="p-0"><div className="overflow-x-auto scrollbar-thin-theme"><Table>
-              <TableHeader className="bg-secondary/50"><TableRow className="border-border hover:bg-transparent"><TableHead className="text-foreground">Order</TableHead><TableHead className="text-foreground">Instrument</TableHead><TableHead className="text-foreground">Strategy</TableHead><TableHead className="text-foreground">Side / Type</TableHead><TableHead className="text-right text-foreground">Quantity</TableHead><TableHead className="text-right text-foreground">Filled</TableHead><TableHead className="text-right text-foreground">Average fill</TableHead><TableHead className="text-foreground">Status</TableHead><TableHead className="text-foreground">Placed</TableHead></TableRow></TableHeader>
+              <TableHeader className="bg-secondary/50"><TableRow className="border-border hover:bg-transparent"><TableHead className="text-foreground">Order</TableHead><TableHead className="text-foreground">Instrument</TableHead><TableHead className="text-foreground">Strategy</TableHead><TableHead className="text-foreground">Side / Type</TableHead><TableHead className="text-right text-foreground">Quantity</TableHead><TableHead className="text-right text-foreground">Filled</TableHead><TableHead className="text-right text-foreground">Average fill</TableHead><TableHead className="text-foreground">Status</TableHead><TableHead className="text-foreground">Placed</TableHead>{onCancelOrder && <TableHead className="text-right text-foreground">Action</TableHead>}</TableRow></TableHeader>
               <TableBody>{orders.map((order) => <TableRow key={order.id} className="border-border">
                 <TableCell className="font-mono text-xs text-muted-foreground">#{order.id}</TableCell>
                 <TableCell><div className="font-medium text-foreground">{order.instrument_symbol || "—"}</div><div className="text-xs text-muted-foreground">{order.broker_order_id || "Broker ID pending"}</div></TableCell>
@@ -54,6 +68,16 @@ export default function LiveOrdersAnalysis({ orders = [], pagination, summary = 
                 <TableCell className="text-right text-foreground">{order.avg_fill_price == null ? "—" : `${formatCurrency(Number(order.avg_fill_price))}`}</TableCell>
                 <TableCell><Badge variant="outline" className={tone(order.status)}>{order.status || "UNKNOWN"}</Badge>{order.rejection_reason && <div className="mt-1 max-w-48 text-xs text-loss">{order.rejection_reason}</div>}</TableCell>
                 <TableCell className="whitespace-nowrap text-muted-foreground">{formatDateTime(order.broker_ordered_at ?? order.placed_at)}<div className="mt-1 text-xs">{order.broker_ordered_at ? "Broker time" : "Submitted locally"}</div></TableCell>
+                {onCancelOrder && (
+                  <TableCell className="text-right">
+                    {ACTIVE.has(order.status) ? (
+                      <Button size="sm" variant="outline" className="h-7 border-loss/40 px-2.5 text-xs text-loss hover:bg-loss/10" disabled={cancellingOrderId === order.id} onClick={() => onCancelOrder(order)}>
+                        <X className="mr-1 h-3.5 w-3.5" />
+                        {cancellingOrderId === order.id ? "Cancelling..." : "Cancel"}
+                      </Button>
+                    ) : <span className="text-xs text-muted-foreground">—</span>}
+                  </TableCell>
+                )}
               </TableRow>)}</TableBody>
             </Table></div></CardContent>
           </>
@@ -78,6 +102,8 @@ LiveOrdersAnalysis.propTypes = {
   onPageSizeChange: PropTypes.func, loading: PropTypes.bool,
   allocationFilter: PropTypes.oneOfType([PropTypes.string, PropTypes.number]),
   onAllocationChange: PropTypes.func,
+  onCancelOrder: PropTypes.func,
+  cancellingOrderId: PropTypes.oneOfType([PropTypes.string, PropTypes.number]),
   onPageChange: PropTypes.func,
   onStatusChange: PropTypes.func,
   orders: PropTypes.array,

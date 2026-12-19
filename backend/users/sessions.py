@@ -2,10 +2,8 @@
 import ipaddress
 import logging
 import uuid
-from typing import cast
+from typing import Literal, cast
 
-from asgiref.sync import async_to_sync
-from channels.layers import get_channel_layer
 from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.middleware.csrf import get_token, rotate_token
@@ -52,20 +50,26 @@ def _request_metadata(request):
 
 
 def _blacklist_jtis(jtis):
-    for token in OutstandingToken.objects.filter(jti__in=jtis):
-        BlacklistedToken.objects.get_or_create(token=token)
+    if not jtis:
+        return
+    tokens = list(OutstandingToken.objects.filter(jti__in=jtis))
+    if tokens:
+        BlacklistedToken.objects.bulk_create(
+            [BlacklistedToken(token=token) for token in tokens],
+            ignore_conflicts=True,
+        )
 
 
 def _notify_revocation(session_ids, event_type="auth.session_revoked"):
-    layer = get_channel_layer()
-    if layer is None:
-        return
+    from common.channels import publish_channel_message_now
+    from .websocket import invalidate_ws_session_cache
+
+    invalidate_ws_session_cache(session_ids)
     for session_id in session_ids:
-        try:
-            async_to_sync(layer.group_send)(f"auth_session_{session_id}", {"type": event_type})
-        except Exception:
-            # Authentication is already revoked in the database even if delivery fails.
-            logger.exception("Could not broadcast session revocation")
+        publish_channel_message_now(
+            f"auth_session_{session_id}",
+            {"type": event_type},
+        )
 
 
 @transaction.atomic
@@ -83,12 +87,12 @@ def revoke_sessions(user, *, exclude_session_id=None, session_pk=None):
     if count:
         from audit.services import AuditService
         AuditService.log_action(user, "LOGOUT", user, actor_name=user.get_username(), reason=f"Ended {count} authorized browser session(s)")
-    transaction.on_commit(lambda: _notify_revocation([sid for sid, _ in records]))
+    transaction.on_commit(lambda: _notify_revocation([sid for sid, _ in records]), robust=True)
     return count
 
 
 def refresh_session_connections(session_id):
-    transaction.on_commit(lambda: _notify_revocation([session_id], "auth.credentials_changed"))
+    transaction.on_commit(lambda: _notify_revocation([session_id], "auth.credentials_changed"), robust=True)
 
 
 def _token_response(request, refresh, *, user=None, status=200):
@@ -139,7 +143,8 @@ def issue_login_response(user, request, *, refresh=None, status=200):
     response.set_cookie(
         DEVICE_COOKIE, str(device_id), max_age=365 * 86400,
         httponly=True, secure=auth_settings.JWT_AUTH_SECURE,
-        samesite=auth_settings.JWT_AUTH_SAMESITE, domain=auth_settings.JWT_AUTH_COOKIE_DOMAIN,
+        samesite=cast(Literal["Lax", "Strict", "None"], auth_settings.JWT_AUTH_SAMESITE),
+        domain=auth_settings.JWT_AUTH_COOKIE_DOMAIN,
         path=auth_settings.JWT_AUTH_REFRESH_COOKIE_PATH,
     )
     return response

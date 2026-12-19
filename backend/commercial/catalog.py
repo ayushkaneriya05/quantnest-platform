@@ -127,12 +127,45 @@ def validate_catalog_specification(data, revision):
         raise ValidationError("The backtest credit candle unit must be a positive integer.")
 
 
+ACTIVE_CATALOG_CACHE_KEY = "commercial:active_catalog:v1"
+ACTIVE_CATALOG_CACHE_TTL = 300
+
+
+def _catalog_cache():
+    from django.core.cache import cache, caches
+
+    try:
+        return caches["api"]
+    except Exception:
+        return cache
+
+
+def invalidate_active_catalog_cache() -> None:
+    try:
+        _catalog_cache().delete(ACTIVE_CATALOG_CACHE_KEY)
+    except Exception:
+        pass
+
+
 def get_active_catalog():
     from .models import CatalogRevision
+
+    c = _catalog_cache()
     try:
-        return CatalogRevision.objects.get(is_active=True)
+        cached = c.get(ACTIVE_CATALOG_CACHE_KEY)
+    except Exception:
+        cached = None
+    if cached is not None:
+        return cached
+    try:
+        row = CatalogRevision.objects.get(is_active=True)
     except CatalogRevision.DoesNotExist as exc:
         raise RuntimeError("No active catalog. Run database migrations, then publish a catalog in Operations Admin.") from exc
+    try:
+        c.set(ACTIVE_CATALOG_CACHE_KEY, row, timeout=ACTIVE_CATALOG_CACHE_TTL)
+    except Exception:
+        pass
+    return row
 
 
 def publish_catalog(catalog):
@@ -151,4 +184,5 @@ def publish_catalog(catalog):
         row.is_active = True
         row.published_at = row.published_at or timezone.now()
         row.save(update_fields=["is_active", "published_at"])
+        transaction.on_commit(invalidate_active_catalog_cache)
         return row

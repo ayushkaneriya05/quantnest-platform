@@ -1,28 +1,51 @@
 from rest_framework import serializers
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.utils import timezone
 from .charge_rates import validate_market_rates
 
 from .models import BrokerAPILog, BrokerChargeProfile, BrokerCredential, BrokerFundsSnapshot, BrokerSession
 
 
 class BrokerCredentialSerializer(serializers.ModelSerializer):
+    session_valid = serializers.SerializerMethodField()
+    session_expires_at = serializers.SerializerMethodField()
+
     class Meta:
         model = BrokerCredential
         fields = [
             "id", "broker_name", "label", "client_id", "permissions",
-            "is_active", "is_verified", "last_verified_at", "created_at", "updated_at",
+            "is_active", "is_verified", "last_verified_at",
+            "session_valid", "session_expires_at",
+            "created_at", "updated_at",
         ]
         read_only_fields = fields
+
+    @staticmethod
+    def _latest_valid_session(obj: BrokerCredential) -> BrokerSession | None:
+        sessions = [s for s in obj.sessions.all() if s.is_valid]
+        if not sessions:
+            return None
+        return max(sessions, key=lambda s: s.token_expiry)
+
+    def get_session_expires_at(self, obj: BrokerCredential):
+        session = self._latest_valid_session(obj)
+        return session.token_expiry if session is not None else None
+
+    def get_session_valid(self, obj: BrokerCredential) -> bool:
+        session = self._latest_valid_session(obj)
+        return bool(session is not None and session.token_expiry > timezone.now())
 
 
 class BrokerConfigurationSerializer(serializers.Serializer):
     broker_name = serializers.CharField(max_length=20)
 
     def validate(self, attrs):
-        from .services import BROKER_ADAPTERS
-        adapter_class = BROKER_ADAPTERS.get(attrs["broker_name"])
-        if adapter_class is None:
-            raise serializers.ValidationError({"broker_name": "This broker is not supported yet."})
+        from .registry import get_broker_adapter_class
+        attrs["broker_name"] = attrs["broker_name"].upper()
+        try:
+            adapter_class = get_broker_adapter_class(attrs["broker_name"])
+        except ValueError as exc:
+            raise serializers.ValidationError({"broker_name": "This broker is not supported yet."}) from exc
         configuration = adapter_class.configuration_serializer(data=self.initial_data)
         configuration.is_valid(raise_exception=True)
         return {**attrs, **configuration.validated_data}

@@ -2,10 +2,14 @@
 	import /srv/site/security.caddy
 	import /srv/site/routes.caddy
 	encode zstd gzip
+	log {
+		output stdout
+		format json
+	}
 	request_body {
 		max_size 12MB
 	}
-	@internal path /api/v1/research/tools /api/v1/research/tools/*
+	@internal path /api/v1/research/tools /api/v1/research/tools/* /metrics /metrics/*
 	respond @internal "Not found" 404
 	@backend path /api/* /ws/* /health /health/* /admin /admin/* /static/*
 	handle @backend {
@@ -15,6 +19,12 @@
 			header_up X-Forwarded-Proto https
 			header_up X-Forwarded-Host {$PUBLIC_HOSTNAME}
 		}
+	}
+	@immutable_assets path /assets/*
+	handle @immutable_assets {
+		root * /srv/site
+		header Cache-Control "public, max-age=31536000, immutable"
+		file_server
 	}
 	handle @frontend {
 		root * /srv/site
@@ -33,5 +43,6 @@
 	header {
 		X-Content-Type-Options nosniff
 		Referrer-Policy strict-origin-when-cross-origin
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
 	}
 }

@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from celery import shared_task
 
 from instruments.models import Instrument
-from .calendar import MarketSessionCalendar
+from .calendar import MarketSessionCalendar, day_start
 from .contracts import HistoryRequest
 from .history import ensure_history
 from .live_feed import LiveMarketDataRegistry
@@ -22,13 +22,9 @@ def reconcile_daily_market_data():
     for instrument in Instrument.objects.filter(sym_ticker__in=symbols):
         try:
             calendar = MarketSessionCalendar.for_instrument(instrument)
-            day = now.astimezone(calendar.zone).date()
-            calendar.load_holidays(day - timedelta(days=14), day + timedelta(days=1))
-            closing = datetime.fromtimestamp(calendar.completed_horizon("1D", now), timezone.utc)
-            session_day = calendar.session_bounds(closing - timedelta(microseconds=1))[0].date()
-            opening = calendar.session_open(session_day)
+            opening = day_start(now, calendar.zone) - timedelta(days=1)
             for source in requirements[instrument.sym_ticker]:
-                result = ensure_history(HistoryRequest(instrument, source, opening, closing, calendar), refresh=True)
+                result = ensure_history(HistoryRequest(instrument, source, opening, now, calendar), refresh=True)
                 results["changed"] += result.changed
                 if result.error:
                     results["failed"].append({"symbol": instrument.sym_ticker, "source": source, "error": result.error})

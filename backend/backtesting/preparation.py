@@ -4,22 +4,23 @@ This is the cold preparation boundary. Provider calls and ORM queries finish
 before Replay starts; the numerical clock only reads prepared in-memory values.
 """
 from dataclasses import replace
-from datetime import date, datetime
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from threading import Event
 
 from common.enums import InstrumentType, QuantityType, QuantityUnit
-from execution.compiler import source_windows
+from execution.compiler import historical_source_windows
 from execution.preparation import compile_markets, contract_from_instrument, historical_contract
 from execution.replay import observation_timeframe
 from execution.snapshots import encode, decode
 from instruments.models import Instrument
 from instruments.selection import Candidate, PreparedSelector, SelectionPolicy
 from instruments.services import InstrumentResolver
-from marketdata.calendar import MarketSessionCalendar
+from marketdata.calendar import MarketSessionCalendar, day_start
 from marketdata.candles import prepare_frames
-from marketdata.contracts import source_timeframe
+from marketdata.contracts import HistoryRequest, interval_minutes, source_timeframe
+from marketdata.history import completed_request, ensure_history, estimate_source_rows
 
 
 def acquire_plan(compiled, plan, *, report, check_cancelled):
@@ -30,8 +31,6 @@ def acquire_plan(compiled, plan, *, report, check_cancelled):
     Every HTTP call still passes the shared provider request budget.
     """
     from django.db import close_old_connections
-    from marketdata.history import ensure_history
-    from marketdata.contracts import HistoryRequest
     stopped = Event()
 
     def fetch(row):
@@ -43,9 +42,7 @@ def acquire_plan(compiled, plan, *, report, check_cancelled):
                     return
                 start, end = (datetime.fromisoformat(value) for value in bounds)
                 request = HistoryRequest(instrument, source, start, end, calendar)
-                result = ensure_history(request)
-                if result.error and not result.retryable:
-                    raise ValueError(f'{instrument.sym_ticker}: {result.error}')
+                ensure_history(request)
         finally:
             close_old_connections()
 
@@ -67,14 +64,10 @@ def acquire_plan(compiled, plan, *, report, check_cancelled):
             stopped.set()
 
 
-def prepare_history(instrument, timeframes, windows, calendar, *, on_progress=None):
-    """Retry one transient read failure; confirmed ranges are reused on retry.
-
-    Backtests have no running feed loop to retry later. Authorization, invalid
-    symbols and successful empty data never trigger another provider request.
-    """
-    result = prepare_frames(instrument, timeframes, windows, calendar, on_progress=on_progress)
-    if any(row.get('retryable') for row in result[1]['timeframes'].values()):
+def prepare_history(instrument, timeframes, windows, calendar, *, on_progress=None, skip_acquire: bool = False):
+    """Read confirmed history without redundant re-acquisition when acquire_plan already fetched it."""
+    result = prepare_frames(instrument, timeframes, windows, calendar, on_progress=on_progress, skip_acquire=skip_acquire)
+    if not skip_acquire and any(row.get('retryable') for row in result[1]['timeframes'].values()):
         result = prepare_frames(instrument, timeframes, windows, calendar, on_progress=on_progress)
     return result
 
@@ -117,8 +110,8 @@ def build_plan(config, start, end, *, maximum=None, on_progress=None):
         from instruments.history import historical_selector
         underlying = originals[watch['instrument_id']]
         calendar = MarketSessionCalendar.for_instrument(underlying)
-        calendar.load_holidays(start.astimezone(calendar.zone).date(), end.astimezone(calendar.zone).date())
-        if maximum is not None and calendar.source_count(source_timeframe(base), start, end) > maximum:
+        request = completed_request(HistoryRequest(underlying, source_timeframe(base), start, end, calendar))
+        if maximum is not None and estimate_source_rows(request) > maximum:
             raise ValueError('The underlying history alone exceeds this plan’s backtest candle allowance. Choose a shorter range.')
         policy = SelectionPolicy.parse(watch['contract_selection'])
         if on_progress:
@@ -126,22 +119,29 @@ def build_plan(config, start, end, *, maximum=None, on_progress=None):
         selector, universe, template = historical_selector(underlying, policy,
             start.astimezone(calendar.zone), end.astimezone(calendar.zone))
         if underlying.pk not in reference_frames:
-            frames, quality = prepare_history(underlying, frozenset({base}),
+            frames, _ = prepare_history(underlying, frozenset({base}),
                 {source_timeframe(base): (start, end)}, calendar, on_progress=on_progress)
-            if not quality['complete'] or frames[base].empty:
+            if frames[base].empty:
                 raise ValueError(f'{underlying.sym_ticker}: confirmed underlying history is required for contract selection.')
             reference_frames[underlying.pk] = frames[base]
         used, seen, previous_close, unavailable_days = {}, set(), None, set()
         for bar in reference_frames[underlying.pk].itertuples():
             opening = bar.Index.to_pydatetime()
-            closing = calendar.candle_close(opening, base)
+            intraday = interval_minutes(base) is not None
+            if intraday:
+                opening = datetime.fromtimestamp(int(bar.source_start), opening.tzinfo)
+                closing = datetime.fromtimestamp(int(bar.source_end) + 60, opening.tzinfo)
+            else:
+                closing = opening
             span = closing - opening
             # Include both extremes regardless of entry side. Actual replay can
             # visit them in either declared OHLC ordering, using no future quote.
-            values = (bar.open, bar.low, bar.high, bar.close) + ((previous_close,) if previous_close is not None else ())
-            for index in range(4):
+            values = (bar.open, bar.low, bar.high, bar.close) if intraday else (bar.open,)
+            if previous_close is not None:
+                values += (previous_close,)
+            for index in range(4 if intraday else 1):
                 at = opening + span * (index / 3)
-                day = at.astimezone(calendar.zone).date()
+                day = opening.astimezone(calendar.zone).date()
                 for value in values:
                     key = day, Decimal(str(value))
                     if key in seen:
@@ -194,15 +194,14 @@ def build_plan(config, start, end, *, maximum=None, on_progress=None):
         counts.setdefault(base, 0)
         depths.setdefault(source_timeframe(base), 0)
         active = first_selected.get(instrument.pk, start)
-        # Start candidate preparation at a session opening, retaining the full
-        # warmup before its first possible selection and prices through expiry.
+        # Keep the full observed day when preparing a candidate for selection.
         if instrument.pk in first_selected:
-            active = max(start, calendar.session_open(active.astimezone(calendar.zone).date()))
-        stop = min(end, calendar.session_close(contract.expiry)) if contract and contract.expiry else end
-        windows = source_windows(frozenset(counts), depths, calendar, active, stop)
+            active = max(start, day_start(active, calendar.zone))
+        stop = min(end, datetime.combine(contract.expiry + timedelta(days=1), time.min, calendar.zone)) if contract and contract.expiry else end
+        windows = historical_source_windows(counts, depths, calendar, active, stop)
         warmup = min(left for left, _ in windows.values())
-        calendar.load_holidays(warmup.astimezone(calendar.zone).date(), stop.astimezone(calendar.zone).date())
-        count = sum(calendar.source_count(tf, left, right) for tf, (left, right) in windows.items())
+        count = sum(estimate_source_rows(completed_request(HistoryRequest(instrument, tf, left, right, calendar)))
+                    for tf, (left, right) in windows.items())
         total += count
         rows.append({'instrument_id': instrument.pk, 'source_candles': count,
             'warmup_start': warmup.isoformat(), 'active_from': active.isoformat(), 'counts': counts,
@@ -213,7 +212,7 @@ def build_plan(config, start, end, *, maximum=None, on_progress=None):
         warnings.insert(0, 'Automatic selection uses retrospective provider strike grids for each expiry; historical listing timestamps are unavailable.')
     for (source, lot, tick, multiplier, freeze), count in assumptions.items():
         warnings.append(f'{count} derivative contract(s) use current/last-observed details from {source}: lot {lot}, tick {tick}, multiplier {multiplier}, freeze quantity {freeze or "unspecified"}. Prices, expiry and strike remain specific to each historical contract.')
-    return {'schema_version': 1, 'rows': rows, 'selections': serialized,
+    return {'schema_version': 2, 'rows': rows, 'selections': serialized,
         'instrument_candles': total, 'warnings': warnings,
         'selection_policy': 'Retrospective FYERS expiry grids; select using each historical underlying observation. Listing timestamps are not available.'}
 

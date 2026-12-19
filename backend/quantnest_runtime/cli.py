@@ -52,12 +52,19 @@ def singleton(service, stop):
     failed = threading.Event()
 
     def renew():
+        consecutive_errors = 0
         while not stop.wait(LEASE_RENEW_SECONDS):
             try:
                 if lease.renew():
+                    consecutive_errors = 0
                     continue
+                logger.critical("%s ownership lease lost.", service)
             except Exception:
-                logger.exception("Could not renew %s ownership", service)
+                consecutive_errors += 1
+                logger.warning("Transient error renewing %s lease (%d/3)", service, consecutive_errors, exc_info=True)
+                if consecutive_errors < 3:
+                    continue
+                logger.critical("Could not renew %s ownership after 3 retries.", service)
             failed.set()
             stop.set()
     thread = threading.Thread(target=renew, daemon=True)
@@ -67,7 +74,10 @@ def singleton(service, stop):
             from marketdata.providers import live_client
             client = live_client()
             try:
-                client.connect()
+                try:
+                    client.connect()
+                except Exception:
+                    logger.exception("Initial market-data connect failed; subscription sync loop will retry.")
                 client.start_subscription_sync()
                 # A bounded wait lets Windows process Ctrl+C on Python 3.12.
                 while not stop.wait(1):
@@ -88,7 +98,10 @@ def singleton(service, stop):
     finally:
         stop.set()
         thread.join(timeout=2)
-        lease.release()
+        try:
+            lease.release()
+        except Exception:
+            logger.warning("Could not release %s Redis lease on shutdown", service, exc_info=True)
 
 
 def main():

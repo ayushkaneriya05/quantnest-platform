@@ -11,3 +11,4 @@ RUN npm run build
 FROM caddy:2.10.2
 COPY --from=builder /site/dist /srv/site
 COPY infra/private/Caddyfile /etc/caddy/Caddyfile
+HEALTHCHECK --interval=20s --timeout=5s --start-period=15s --retries=3 CMD caddy version || exit 1

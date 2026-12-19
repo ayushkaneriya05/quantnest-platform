@@ -1,3 +1,4 @@
+import PropTypes from "prop-types";
 import { useQueryState } from "@/shared/hooks/usePagination";
 import api from "@/shared/services/api";
 import RefreshButton from "@/shared/components/RefreshButton";
@@ -30,6 +31,52 @@ const PORTFOLIO_TABS = [
   { value: "trades", label: "History", icon: BookOpen },
   { value: "settlements", label: "Settlements" },
 ];
+
+function PaperPortfolioHeader({ activeTab, onTabChange, loading, accounts, selectedAccount, onAccountChange, onRefresh }) {
+  return (
+    <div className="flex min-w-0 w-full items-center justify-between gap-3">
+      <PageTabs items={PORTFOLIO_TABS} value={activeTab} onValueChange={onTabChange} label="Paper portfolio sections" />
+      <div className="flex shrink-0 items-center gap-2">
+        {!loading && accounts.length > 0 && (
+          <div className="flex items-center gap-2 rounded-md border border-border p-1 px-2">
+            <div className="flex shrink-0 items-center gap-2 sm:mr-2">
+              <div className="h-2 w-2 rounded-full bg-success shrink-0" />
+              <span className="hidden sm:inline text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Session</span>
+            </div>
+            <Select
+              resource="paper-accounts"
+              value={selectedAccount?.toString()}
+              onValueChange={onAccountChange}
+              disabled={loading}
+            >
+              <SelectTrigger aria-label="Paper session" className="min-w-0 flex-1 sm:flex-none sm:w-[280px] bg-transparent border-none text-foreground text-sm outline-none font-medium px-2 [&>span]:truncate">
+                <SelectValue placeholder="Select session" />
+              </SelectTrigger>
+              <SelectContent className="bg-card border-border text-foreground">
+                {accounts.map((account) => (
+                  <SelectItem key={account.id} value={account.id.toString()} className="focus:bg-secondary focus:text-foreground">
+                    {account.name} ({formatCurrency(account.current_balance)})
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <div className="h-4 w-[1px] shrink-0 bg-secondary mx-1" />
+            <RefreshButton onClick={onRefresh} label="Refresh paper portfolio" disabled={loading} loading={loading} />
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+PaperPortfolioHeader.propTypes = {
+  activeTab: PropTypes.string.isRequired,
+  onTabChange: PropTypes.func.isRequired,
+  loading: PropTypes.bool.isRequired,
+  accounts: PropTypes.array.isRequired,
+  selectedAccount: PropTypes.string,
+  onAccountChange: PropTypes.func.isRequired,
+  onRefresh: PropTypes.func.isRequired,
+};
 
 export default function PaperPortfolio() {
   const handleRefresh = useStableCallback(async () => {
@@ -100,50 +147,20 @@ export default function PaperPortfolio() {
   });
 
   useEffect(() => {
-    const HeaderContent = () => (
-      <div className="flex min-w-0 w-full items-center justify-between gap-3">
-        <PageTabs items={PORTFOLIO_TABS} value={activeTab} onValueChange={setActiveTab} label="Paper portfolio sections" />
-
-        <div className="flex shrink-0 items-center gap-2">
-          {/* Account Selector integrated in header */}
-          {!loading && accounts.length > 0 && (
-             <div className="flex items-center gap-2 rounded-md border border-border p-1 px-2">
-                <div className="flex shrink-0 items-center gap-2 sm:mr-2">
-                  <div className="h-2 w-2 rounded-full bg-success shrink-0" />
-                  <span className="hidden sm:inline text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Session</span>
-                </div>
-                <Select resource="paper-accounts"
-                  value={selectedAccount?.toString()}
-                  onValueChange={(val) => handleAccountChange(val)}
-                  disabled={loading}
-                >
-                  <SelectTrigger aria-label="Paper session" className="min-w-0 flex-1 sm:flex-none sm:w-[280px] bg-transparent border-none text-foreground text-sm outline-none font-medium px-2 [&>span]:truncate">
-                    <SelectValue placeholder="Select session" />
-                  </SelectTrigger>
-                  <SelectContent className="bg-card border-border text-foreground">
-                    {accounts.map((account) => (
-                      <SelectItem key={account.id} value={account.id.toString()} className="focus:bg-secondary focus:text-foreground">
-                        {account.name} ({formatCurrency(account.current_balance)})
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                <div className="h-4 w-[1px] shrink-0 bg-secondary mx-1" />
-                <RefreshButton onClick={handleRefresh} label="Refresh paper portfolio" disabled={loading} loading={loading} />
-             </div>
-          )}
-
-
-        </div>
-      </div>
+    setPageHeader(
+      <PaperPortfolioHeader
+        activeTab={activeTab}
+        onTabChange={setActiveTab}
+        loading={loading}
+        accounts={accounts}
+        selectedAccount={selectedAccount}
+        onAccountChange={handleAccountChange}
+        onRefresh={handleRefresh}
+      />
     );
+  }, [activeTab, setActiveTab, selectedAccount, accounts, loading, setPageHeader, handleRefresh, handleAccountChange]);
 
-    setPageHeader(<HeaderContent />);
-
-    return () => {
-      clearPageHeader();
-    };
-  }, [activeTab, setActiveTab, selectedAccount, accounts, loading, setPageHeader, clearPageHeader, handleRefresh, handleAccountChange]);
+  useEffect(() => clearPageHeader, [clearPageHeader]);
 
 
 

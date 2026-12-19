@@ -1,17 +1,49 @@
+import logging
+from typing import Any, cast
+
+from django.db import transaction
+from django.db.models import Count, Q
 from django.utils import timezone
 
 from common.enums import NotificationType
+from common.list_filters import day_bounds
 
 from .models import Notification, NotificationPreference
+
+logger = logging.getLogger(__name__)
 
 
 class NotificationService:
     @staticmethod
     def ensure_preferences(user):
-        return [
-            NotificationPreference.objects.get_or_create(user=user, type=notification_type)[0]
+        existing = list(NotificationPreference.objects.filter(user=user).order_by("type"))
+        existing_types = {pref.type for pref in existing}
+        missing = [
+            NotificationPreference(
+                user=user,
+                type=notification_type,
+                in_app_enabled=True,
+                email_enabled=(notification_type == NotificationType.CRITICAL),
+            )
             for notification_type, _label in NotificationType.choices
+            if notification_type not in existing_types
         ]
+        if missing:
+            NotificationPreference.objects.bulk_create(missing, ignore_conflicts=True)
+            existing = list(NotificationPreference.objects.filter(user=user).order_by("type"))
+        return existing
+
+    @staticmethod
+    def _dispatch_email(user_id: int, alert_type: str, title: str, message: str, data: dict) -> None:
+        from .tasks import send_alert_email_task
+
+        def _enqueue():
+            try:
+                cast(Any, send_alert_email_task).delay(user_id, alert_type, title, message, data)
+            except Exception:
+                logger.warning("Could not enqueue alert email user=%s title=%s", user_id, title)
+
+        transaction.on_commit(_enqueue)
 
     @staticmethod
     def notify(user=None, title="", message="", type=NotificationType.INFO, user_id=None, data=None, dedupe_key=None):
@@ -20,27 +52,46 @@ class NotificationService:
         if user is None and user_id is None:
             raise ValueError("A user or user_id is required to create a notification")
         resolved_user_id = user_id if user_id is not None else user.pk if user is not None else None
-        preference = NotificationPreference.objects.filter(user_id=resolved_user_id, type=type).only("in_app_enabled").first()
-        if preference and not preference.in_app_enabled:
+        if resolved_user_id is None:
+            raise ValueError("A persisted user or user_id is required to create a notification")
+        preference = (
+            NotificationPreference.objects.filter(user_id=resolved_user_id, type=type)
+            .only("in_app_enabled", "email_enabled")
+            .first()
+        )
+        in_app_enabled = preference.in_app_enabled if preference is not None else True
+        email_enabled = preference.email_enabled if preference is not None else (type == NotificationType.CRITICAL)
+        if not in_app_enabled and not email_enabled:
+            return None
+
+        payload = data or {}
+        if not in_app_enabled:
+            if email_enabled:
+                NotificationService._dispatch_email(resolved_user_id, str(type), title, message, payload)
             return None
 
         defaults = {
             "title": title,
             "message": message,
-            "data": data or {},
+            "data": payload,
         }
         if dedupe_key:
             notification, created = Notification.objects.get_or_create(
                 dedupe_key=dedupe_key,
                 defaults={"user_id": resolved_user_id, "type": type, **defaults},
             )
-            return notification if created else None
+            if not created:
+                return None
+        else:
+            notification = Notification.objects.create(
+                user_id=resolved_user_id,
+                type=type,
+                **defaults,
+            )
 
-        return Notification.objects.create(
-            user_id=resolved_user_id,
-            type=type,
-            **defaults,
-        )
+        if email_enabled:
+            NotificationService._dispatch_email(resolved_user_id, str(type), title, message, payload)
+        return notification
 
     @staticmethod
     def mark_read(notification):
@@ -59,13 +110,24 @@ class NotificationService:
 
     @staticmethod
     def summary(user):
-        queryset = Notification.objects.filter(user=user)
-        unread = queryset.filter(is_read=False)
-        counts = {notification_type: unread.filter(type=notification_type).count()
-                  for notification_type, _label in NotificationType.choices}
+        today_start, today_end = day_bounds(timezone.localdate())
+        aggregates = {
+            "total": Count("id"),
+            "unread": Count("id", filter=Q(is_read=False)),
+            "today": Count("id", filter=Q(created_at__gte=today_start, created_at__lt=today_end)),
+        }
+        for notification_type, _label in NotificationType.choices:
+            aggregates[f"type_{notification_type}"] = Count(
+                "id", filter=Q(is_read=False, type=notification_type)
+            )
+        result = Notification.objects.filter(user=user).aggregate(**aggregates)
+        counts = {
+            notification_type: result.get(f"type_{notification_type}") or 0
+            for notification_type, _label in NotificationType.choices
+        }
         return {
-            "total": queryset.count(),
-            "unread": unread.count(),
+            "total": result["total"] or 0,
+            "unread": result["unread"] or 0,
             "by_type": counts,
-            "today": queryset.filter(created_at__date=timezone.localdate()).count(),
+            "today": result["today"] or 0,
         }

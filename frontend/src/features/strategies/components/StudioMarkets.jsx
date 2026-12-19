@@ -14,7 +14,17 @@ import { formatDate, formatNumber } from "@/shared/utils/formatters";
 
 function SizingFields({ value, onChange, label = "", lotsOnly = false }) {
   const { enums, spec, choicesFor } = useStrategySpecification();
-  const update = (name, next) => onChange({ ...value, [name]: next });
+  const update = (name, next) => {
+    const patch = { ...value, [name]: next };
+    if (name === "sizing_method") {
+      if (next === "RISK_PERCENT" && patch.risk_percentage == null) {
+        patch.risk_percentage = Number(spec.sizing.fields.risk_percentage?.default ?? 1);
+      } else if (next === "CAPITAL_BASED" && patch.capital_percentage == null) {
+        patch.capital_percentage = Number(spec.sizing.fields.capital_percentage?.default ?? 10);
+      }
+    }
+    onChange(patch);
+  };
   return (
     <div className="studio-field-grid">
       <label className="studio-field sm:col-span-2">
@@ -56,6 +66,24 @@ function SizingFields({ value, onChange, label = "", lotsOnly = false }) {
             />
           </label>
         </>
+      ) : value.sizing_method === "RISK_PERCENT" ? (
+        <label className="studio-field sm:col-span-2">
+          <span>Equity risk per trade (%)</span>
+          <Input
+            aria-label={`${label}Risk percentage`}
+            type="number"
+            min={spec.sizing.fields.risk_percentage?.min ?? 0.01}
+            max={spec.sizing.fields.risk_percentage?.max ?? 100}
+            step={spec.sizing.fields.risk_percentage?.step ?? 0.01}
+            value={value.risk_percentage ?? ""}
+            onChange={(event) =>
+              update(
+                "risk_percentage",
+                event.target.value === "" ? null : Number(event.target.value),
+              )
+            }
+          />
+        </label>
       ) : (
         <label className="studio-field sm:col-span-2">
           <span>Available capital (%)</span>

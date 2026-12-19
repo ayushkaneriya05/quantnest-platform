@@ -15,4 +15,5 @@ COPY backend/ /opt/quantnest/backend/
 RUN useradd --system --uid 10001 quantnest && mkdir -p /var/lib/quantnest/runtime /var/lib/quantnest/scheduler /opt/quantnest/backend/media /opt/quantnest/backend/staticfiles /opt/quantnest/backend/logs && chown -R quantnest:quantnest /var/lib/quantnest /opt/quantnest/backend/media /opt/quantnest/backend/staticfiles /opt/quantnest/backend/logs
 USER quantnest
 WORKDIR /opt/quantnest/backend
-CMD ["uvicorn","backend.asgi:application","--host","0.0.0.0","--port","8000","--no-proxy-headers","--no-access-log"]
+HEALTHCHECK --interval=20s --timeout=5s --start-period=30s --retries=3 CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live/', timeout=3).close()"
+CMD ["uvicorn","backend.asgi:application","--host","0.0.0.0","--port","8000","--timeout-graceful-shutdown","15","--no-server-header","--no-proxy-headers","--no-access-log"]

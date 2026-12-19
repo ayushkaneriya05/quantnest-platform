@@ -9,14 +9,14 @@ from strategies.serializers import StrategyVersionListSerializer
 
 
 class PortfolioSerializer(serializers.ModelSerializer):
-    total_value = serializers.ReadOnlyField()
-    invested_value = serializers.ReadOnlyField()
-    allocated_capital = serializers.ReadOnlyField()
-    realized_pnl = serializers.ReadOnlyField()
-    unrealized_pnl = serializers.ReadOnlyField()
-    today_pnl = serializers.ReadOnlyField()
-    today_trades = serializers.ReadOnlyField()
-    
+    total_value = serializers.SerializerMethodField()
+    invested_value = serializers.SerializerMethodField()
+    allocated_capital = serializers.SerializerMethodField()
+    realized_pnl = serializers.SerializerMethodField()
+    unrealized_pnl = serializers.SerializerMethodField()
+    today_pnl = serializers.SerializerMethodField()
+    today_trades = serializers.SerializerMethodField()
+
     class Meta:
         model = Portfolio
         fields = [
@@ -26,6 +26,34 @@ class PortfolioSerializer(serializers.ModelSerializer):
             'total_value', 'is_active'
         ]
         read_only_fields = ['user']
+
+    def _metrics(self, obj):
+        cached = getattr(obj, "_cached_summary_metrics", None)
+        if cached is None:
+            cached = obj.summary_metrics()
+            obj._cached_summary_metrics = cached
+        return cached
+
+    def get_total_value(self, obj):
+        return self._metrics(obj)["total_value"]
+
+    def get_invested_value(self, obj):
+        return self._metrics(obj)["invested_value"]
+
+    def get_allocated_capital(self, obj):
+        return self._metrics(obj)["allocated_capital"]
+
+    def get_realized_pnl(self, obj):
+        return self._metrics(obj)["realized_pnl"]
+
+    def get_unrealized_pnl(self, obj):
+        return self._metrics(obj)["unrealized_pnl"]
+
+    def get_today_pnl(self, obj):
+        return self._metrics(obj)["today_pnl"]
+
+    def get_today_trades(self, obj):
+        return self._metrics(obj)["today_trades"]
 
 class FundTransactionSerializer(serializers.ModelSerializer):
     class Meta:
@@ -94,12 +122,16 @@ class PaperAccountSerializer(serializers.ModelSerializer):
                   "margin_used", "margin_available", "reserved_capital", "session_status", "session_id"]
         read_only_fields = fields
 
+    def _first_session(self, obj):
+        sessions = list(obj.sessions.all())
+        return sessions[0] if sessions else None
+
     def get_session_status(self, obj):
-        session = obj.sessions.first()
+        session = self._first_session(obj)
         return session.status if session else "STOPPED"
 
     def get_session_id(self, obj):
-        session = obj.sessions.first()
+        session = self._first_session(obj)
         return session.pk if session else None
 
 

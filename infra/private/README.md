@@ -37,7 +37,7 @@ before intentional Live use.
 
 ```sh
 cp infra/private/backend.env.example infra/private/backend.env
-cp infra/private/research.env.example infra/private/research.env
+cp infra/shared/research.env.example infra/private/research.env
 chmod 600 infra/private/backend.env infra/private/research.env
 ```
 

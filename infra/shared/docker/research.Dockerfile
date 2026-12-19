@@ -7,4 +7,5 @@ RUN pip install --no-cache-dir --require-hashes -r /tmp/requirements.lock
 COPY research_service/ /opt/quantnest/research_service/
 RUN useradd --system --uid 10001 quantnest
 USER quantnest
-CMD ["uvicorn","research_service.main:app","--host","0.0.0.0","--port","8001","--workers","1","--no-access-log"]
+HEALTHCHECK --interval=20s --timeout=5s --start-period=20s --retries=3 CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3).close()"
+CMD ["uvicorn","research_service.main:app","--host","0.0.0.0","--port","8001","--workers","1","--timeout-graceful-shutdown","15","--no-access-log"]

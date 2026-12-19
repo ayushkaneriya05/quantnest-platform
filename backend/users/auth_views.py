@@ -1,6 +1,7 @@
 """Authentication endpoints use the same login, rotation and revocation services."""
 import uuid
 
+from allauth.account.models import EmailConfirmation, EmailConfirmationHMAC
 from django.contrib.auth import get_user_model
 from django.core import signing
 from django.core.cache import cache
@@ -24,9 +25,11 @@ from rest_framework_simplejwt.settings import api_settings as jwt_settings
 
 from .authentication import SafeJWTAuthentication
 from .models import BackupCode, UserSession
-from .serializers import CustomRegisterSerializer
+from .serializers import CustomPasswordResetSerializer, CustomRegisterSerializer
 from .sessions import issue_login_response, refresh_session, refresh_session_connections, revoke_sessions, token_session_id
 from .tokens import CustomRefreshToken
+
+MAX_2FA_CHALLENGE_ATTEMPTS = 5
 
 
 class AuthActionMixin(APIView):
@@ -126,24 +129,39 @@ class TwoFactorVerifyView(AuthActionMixin, APIView):
 
     @transaction.atomic
     def post(self, request):
-        code = request.data.get(self.code_field)
+        raw_code = request.data.get(self.code_field)
+        if isinstance(raw_code, int) and not isinstance(raw_code, bool):
+            code = str(raw_code).strip()
+        elif isinstance(raw_code, str):
+            code = raw_code.strip()
+        else:
+            code = ""
         try:
             challenge = signing.loads(request.data.get("login_token", ""), salt="2fa-login", max_age=300)
         except (signing.BadSignature, TypeError):
             raise ValidationError("Invalid or expired login challenge. Please sign in again.")
         if not isinstance(challenge, dict) or not code:
             raise ValidationError("A login challenge and verification code are required.")
+        nonce = challenge.get("nonce")
+        challenge_key = f"login_challenge_{nonce}"
+        attempts_key = f"login_challenge_attempts_{nonce}"
         user = get_user_model().objects.select_for_update().filter(pk=challenge.get("user_id"), is_active=True).first()
-        challenge_key = f"login_challenge_{challenge.get('nonce')}"
         if user is None or not cache.get(challenge_key) or challenge.get("password_hash") != get_md5_hash_password(user.password):
             raise ValidationError("Invalid or expired login challenge. Please sign in again.")
         device = TOTPDevice.objects.select_for_update().filter(user=user, confirmed=True).first()
         if device is None:
             raise ValidationError("Two-factor settings have changed. Please sign in again.")
-        verified = self.code_field == "otp_token" and device is not None and device.verify_token(code)
-        if not verified and not BackupCode.verify_code(user, str(code)):
+        verified = self.code_field == "otp_token" and device.verify_token(code)
+        if not verified and not BackupCode.verify_code(user, code):
+            attempts = int(cache.get(attempts_key, 0)) + 1
+            if attempts >= MAX_2FA_CHALLENGE_ATTEMPTS:
+                cache.delete(challenge_key)
+                cache.delete(attempts_key)
+                raise ValidationError({self.code_field: "Too many invalid verification attempts. Please sign in again."})
+            cache.set(attempts_key, attempts, timeout=300)
             raise ValidationError({self.code_field: "Invalid verification code."})
         cache.delete(challenge_key)
+        cache.delete(attempts_key)
         return issue_login_response(user, request)
 
 
@@ -165,6 +183,26 @@ class CustomTokenRefreshView(AuthActionMixin, APIView):
             raise AuthenticationFailed("Your session has ended. Please sign in again.")
 
 
+class ConfirmEmailAPIView(AuthActionMixin, APIView):
+    """POST-only email confirmation preventing GET link-scanner verification."""
+
+    authentication_classes = []
+    permission_classes = [AllowAny]
+    throttle_classes = [LoginThrottle]
+
+    def post(self, request):
+        key = request.data.get("key")
+        if not isinstance(key, str) or not key.strip():
+            raise ValidationError({"key": "A verification key is required."})
+        confirmation = EmailConfirmationHMAC.from_key(key.strip())
+        if confirmation is None:
+            confirmation = EmailConfirmation.objects.select_related("email_address").filter(key=key.strip()).first()
+        if confirmation is None:
+            raise ValidationError({"key": "This verification link is invalid or has expired."})
+        confirmation.confirm(request._request)
+        return Response({"message": "Email verified successfully."})
+
+
 class CustomLogoutView(AuthActionMixin, APIView):
     authentication_classes = []
     permission_classes = [AllowAny]
@@ -172,17 +210,31 @@ class CustomLogoutView(AuthActionMixin, APIView):
     @transaction.atomic
     def post(self, request):
         token = request.COOKIES.get(auth_settings.JWT_AUTH_REFRESH_COOKIE)
+        revoked = False
         if token:
             try:
                 refresh = CustomRefreshToken(token)
                 user = get_user_model().objects.select_for_update().filter(pk=refresh.get("user_id")).first()
-                # A valid logout can start just before a concurrent token rotation.
-                # End that owned session even if its refresh JTI changed meanwhile.
                 session = UserSession.objects.filter(user=user, session_id=token_session_id(refresh)).first()
                 if session:
                     revoke_sessions(user, session_pk=session.pk)
+                    revoked = True
             except (TokenError, AuthenticationFailed):
                 pass  # Already expired or revoked: logout remains idempotent.
+        if not revoked:
+            auth_header = request.META.get("HTTP_AUTHORIZATION", "")
+            if auth_header.startswith("Bearer "):
+                raw_access = auth_header[7:].strip()
+                if raw_access:
+                    try:
+                        authenticator = SafeJWTAuthentication()
+                        validated = authenticator.get_validated_token(raw_access.encode("utf-8"))
+                        user = get_user_model().objects.select_for_update().filter(pk=validated.get("user_id")).first()
+                        session = UserSession.objects.filter(user=user, session_id=token_session_id(validated)).first()
+                        if session:
+                            revoke_sessions(user, session_pk=session.pk)
+                    except (TokenError, AuthenticationFailed):
+                        pass
         response = Response({"message": "Signed out successfully."})
         unset_jwt_cookies(response)
         return response
@@ -192,6 +244,7 @@ class CustomPasswordResetView(AuthActionMixin, PasswordResetView):
     authentication_classes = []
     permission_classes = [AllowAny]
     throttle_classes = [LoginThrottle]
+    serializer_class = CustomPasswordResetSerializer
 
 
 class CustomPasswordResetConfirmView(AuthActionMixin, PasswordResetConfirmView):
@@ -221,11 +274,13 @@ class CustomPasswordChangeView(PasswordChangeView):
         user = get_user_model().objects.select_for_update().get(pk=request.user.pk)
         if request.auth.get(jwt_settings.REVOKE_TOKEN_CLAIM) != get_md5_hash_password(user.password):
             raise AuthenticationFailed("Your password has changed. Please sign in again.")
+        request._user = user
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         serializer.save()
-        revoke_sessions(request.user, exclude_session_id=request.auth["session_id"])
-        response = issue_login_response(request.user, request)
+        user.refresh_from_db()
+        revoke_sessions(user, exclude_session_id=request.auth["session_id"])
+        response = issue_login_response(user, request)
         refresh_session_connections(request.auth["session_id"])
         response.data["message"] = "Password changed. Other sessions have been ended."
         return response
@@ -235,14 +290,14 @@ class ActiveSessionsView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        UserSession.objects.filter(user=request.user, expires_at__lte=timezone.now()).delete()
+        now = timezone.now()
         sessions = [{
             "id": session.pk, "created_at": session.created_at,
             "expires_at": session.expires_at, "last_activity": session.last_activity,
             "is_current": str(session.session_id) == str(request.auth["session_id"]),
             "ip_address": session.ip_address, "user_agent": session.user_agent,
             "browser": session.browser, "os": session.os, "device": session.device_type,
-        } for session in UserSession.objects.filter(user=request.user)]
+        } for session in UserSession.objects.filter(user=request.user, expires_at__gt=now)[:100]]
         sessions.sort(key=lambda session: (not session["is_current"], -session["last_activity"].timestamp()))
         return Response({"sessions": sessions})
 

@@ -54,9 +54,10 @@ Examples:
 - “Show Python for a walk-forward evaluation; explain leakage and overfitting.”
 
 The interface opens chats at the latest reply, follows new text while the reader
-stays near the bottom and preserves older reading positions. REST snapshots and
-WebSocket revisions recover progress after refresh. Only the active visible run
-is polled; accumulated evidence is not repeatedly downloaded.
+stays near the bottom and preserves older reading positions. Research and
+Screener progress use the research WebSocket. A completion event loads the saved
+revision once. During a disconnect, the visible active run is checked until the
+connection recovers. Reconnecting reloads any missed saved progress.
 
 ## Architecture and end-to-end flow
 
@@ -159,8 +160,8 @@ Frames and evaluated results are cached by run, instrument, observation time,
 data revision, calendar signature and configuration. Full rows/charts stay in
 Django evidence storage. Model-facing results omit chart arrays and coverage
 detail. Batch/page size is 25 for AI market tools; more pages can be requested,
-without an overall instrument allowance. The Screener stores full matched rows
-and the UI pages them independently.
+without an overall instrument allowance. The Screener stores evaluated rows and
+pages matches and nonmatches independently.
 
 Initial selected-instrument metadata is a preview of 25 entries, with the full
 accepted IDs/count retained for paged analysis. Earlier drafts are referenced by
@@ -238,15 +239,19 @@ than AI tokens; saved-screen inventory remains a separate capacity allowance.
 
 ## Market Screener
 
-The Screener retains its compact flat AND/OR comparison editor. Select catalog
-instruments, an owned watchlist or a strategy, set timeframe/conditions, save a
-named screen and explicitly run it. Inputs use completed candles. Position state
-and live-price observations are not historical screen operands. AI analysis may
-use nested Boolean/numeric trees through the same underlying compiler.
+The Screener uses Studio's Boolean and numeric trees for completed-candle
+conditions. Each operand can have its own timeframe. A crossing uses the two
+most recent observations of its actual inputs. The quick filters cover price,
+trend, momentum, volatility, volume and estimated liquidity.
 
-Results show matches, exclusions, condition values, timestamps and charts. Table
-rows are server-paged in `ResearchEvidenceRow`. Selecting results for Ask AI
-passes their original observation as context. A match does not place an order.
+Exchange-wide scans freeze the current NSE or BSE catalog membership and use
+stored candles. Curated lists, manually selected stocks, watchlists and saved
+strategies can fetch missing history. Stocks with unavailable data are counted
+separately from stocks that failed a filter.
+
+Results are searchable, sortable and server-paged from `ResearchEvidenceRow`.
+Select results to add stocks to a Terminal watchlist or send their evidence to
+AI Research. **Ask AI** preserves the selected rows' original observation time.
 
 ## File map and extension points
 
@@ -266,7 +271,7 @@ passes their original observation as context. A match does not place an order.
 | `research_service/workflow.py` | Provider-independent concurrent model/tool loop |
 | `research_service/providers.py` | SDKs, provider continuation, real streaming, grounding and usage normalization |
 | `research_service/main.py` | Internal authentication, HTTP/event transport, concurrency and cleanup |
-| `useResearchData.js` | REST/WebSocket revisions, visible-run polling and credit refresh |
+| `useResearchData.js` | WebSocket progress, saved result loading, disconnect recovery and credit refresh |
 | `ResearchEvidence.jsx` | Renderer registry, row pagination and evidence details |
 | `ResearchActionPreview.jsx` | Common confirmed-action review forms |
 

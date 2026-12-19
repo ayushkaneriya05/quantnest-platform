@@ -4,7 +4,7 @@ import RefreshButton from "@/shared/components/RefreshButton";
 import WorkspaceState from "@/shared/components/WorkspaceState";
 import { GlobalLoader } from '@/shared/components/ui/global-loader';
 import { getApiErrorMessage } from "@/shared/utils/apiErrors";
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { AlertTriangle, Clock3, Pause, Play, RefreshCw, RotateCw, Settings, Zap, ShieldX } from "lucide-react";
 import { Badge } from "@/shared/components/ui/badge";
@@ -18,6 +18,7 @@ import AllocationCapitalDialog from "@/features/strategies/components/Allocation
 import SessionStatusFilter from "@/features/strategies/components/SessionStatusFilter.jsx";
 import ChangeStrategyVersionDialog from "@/features/strategies/components/ChangeStrategyVersionDialog.jsx";
 import LiveSyncStatus from "@/features/live/components/LiveSyncStatus.jsx";
+import PositionDriftBanner from "@/features/live/components/PositionDriftBanner.jsx";
 import { formatBrokerAccount, formatDateTime, formatCurrency } from "@/shared/utils/formatters";
 import { statusTone } from "@/shared/constants/statusColors";
 import { customConfirm } from "@/shared/components/ui/custom-dialog";
@@ -30,7 +31,7 @@ export default function LiveStrategies() {
   const [busy, setBusy] = useState(false);
   const [allocationSession, setAllocationSession] = useState(null);
   const [versionSession, setVersionSession] = useState(null);
-  const runAction = async (action, success) => {
+  const runAction = useCallback(async (action, success) => {
     try {
       setBusy(true);
       const response = await action();
@@ -41,7 +42,19 @@ export default function LiveStrategies() {
     } finally {
       setBusy(false);
     }
-  };
+  }, [data, notify]);
+
+  const reconcileOrders = (session) => runAction(async () => {
+    const { data: { orders } } = await liveTradingApi.syncSession(session.id);
+    const summary = `Matched ${orders.matched} broker ${orders.matched === 1 ? "order" : "orders"}.`;
+    if (orders.mismatched || orders.errors.length) {
+      const pending = orders.mismatched ? ` Awaiting confirmation for ${orders.mismatched}.` : "";
+      const failed = orders.errors.length ? ` Failed to process ${orders.errors.length}.` : "";
+      notify.warning(`${summary}${pending}${failed} Check the broker order book before retrying.`);
+    } else {
+      notify.info(summary);
+    }
+  });
 
   const stopAndClose = async (session, alreadyStopped = false) => {
     const title = alreadyStopped ? "Close remaining positions?" : "Stop strategy and close positions?";
@@ -51,6 +64,18 @@ export default function LiveStrategies() {
     const action = alreadyStopped ? "Close positions" : "Stop & close";
     if (!(await customConfirm(message, title, action))) return;
     await runAction(() => liveTradingApi.stopSession(session.id, { close_positions: true }));
+  };
+
+  const stopWithoutClose = async (session) => {
+    if (
+      !(await customConfirm(
+        `Stop ${session.strategy_name || "this deployment"} without closing open broker positions? Open positions will remain unmanaged until closed manually or via Stop & close.`,
+        "Stop strategy (keep positions)?",
+        "Stop only",
+      ))
+    )
+      return;
+    await runAction(() => liveTradingApi.stopSession(session.id, { close_positions: false }), () => "Strategy stopped");
   };
 
   const pageActions = useMemo(() => (
@@ -68,6 +93,7 @@ export default function LiveStrategies() {
 
   return (
     <div className="page-content">
+      <PositionDriftBanner />
       <div className="grid gap-3 sm:grid-cols-3">
         <Card className="border-border bg-card/50"><CardContent className="p-3"><p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Running</p><p className="mt-2 text-2xl font-semibold text-success">{activeCount}</p></CardContent></Card>
         <Card className="border-border bg-card/50"><CardContent className="p-3"><p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Paused</p><p className="mt-2 text-2xl font-semibold text-warning">{pausedCount}</p></CardContent></Card>
@@ -100,11 +126,12 @@ export default function LiveStrategies() {
                     {["PAUSED", "ERROR"].includes(session.status) && session.strategy_status === "ACTIVE" && session.live_trading_enabled && <Button size="sm" variant="outline" onClick={() => runAction(() => liveTradingApi.resumeSession(session.id))} disabled={busy}><Play className="mr-2 h-4 w-4" />Resume</Button>}
                     {session.status === "STOPPED" && session.strategy_status === "ACTIVE" && session.live_trading_enabled && <Button size="sm" variant="outline" onClick={() => runAction(() => liveTradingApi.resumeSession(session.id))} disabled={busy}><Play className="mr-2 h-4 w-4" />Start</Button>}
                     {!["RUNNING", "STOPPING"].includes(session.status) && (session.strategy_status !== "ACTIVE" || !session.live_trading_enabled) && <span className="px-2 py-2 text-xs text-warning">Activate the strategy and enable live trading to resume.</span>}
+                    {["RUNNING", "PAUSED"].includes(session.status) && Number(session.open_positions || 0) > 0 && <Button size="sm" variant="outline" onClick={() => stopWithoutClose(session)} disabled={busy}>Stop only</Button>}
                     {canClose && <Button variant="destructive" size="sm"  onClick={() => stopAndClose(session)} disabled={busy}><ShieldX className="mr-2 h-4 w-4" />{session.status === "STOPPING" ? "Retry close" : "Stop & close"}</Button>}
                     {session.status === "STOPPED" && Number(session.open_positions || 0) > 0 && <Button variant="destructive" size="sm"  onClick={() => stopAndClose(session, true)} disabled={busy}><ShieldX className="mr-2 h-4 w-4" />Close remaining</Button>}
                     {allocation && <Button size="sm" variant="outline" disabled={busy} onClick={() => setAllocationSession(session)}><Settings className="mr-2 h-4 w-4" />Capital</Button>}
                     {allocation && <Button size="sm" variant="outline" disabled={busy} onClick={() => setVersionSession(session)}><RotateCw className="mr-2 h-4 w-4" />Version</Button>}
-                    <Button size="sm" variant="outline" onClick={() => runAction(() => liveTradingApi.syncSession(session.id), (response) => `Reconciled ${response.data.synced_orders} orders`)} disabled={busy}><RefreshCw className="mr-2 h-4 w-4" />Reconcile orders</Button>
+                    <Button size="sm" variant="outline" onClick={() => reconcileOrders(session)} disabled={busy}><RefreshCw className="mr-2 h-4 w-4" />Reconcile orders</Button>
                   </div>
                 </div>
               </CardHeader>

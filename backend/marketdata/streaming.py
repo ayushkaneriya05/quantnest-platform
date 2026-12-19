@@ -1,7 +1,6 @@
 import hashlib
 
-from asgiref.sync import async_to_sync
-from channels.layers import get_channel_layer
+from common.channels import publish_channel_message_now
 
 
 class MarketDataStreamer:
@@ -11,12 +10,9 @@ class MarketDataStreamer:
 
     @staticmethod
     def publish(group, message):
-        """Send JSON-native display data to its subscribed Channels group."""
-        layer = get_channel_layer()
-        if layer is not None:
-            async_to_sync(layer.group_send)(group, {'type': 'marketdata.message', 'message': message})
+        """Send JSON-native display data via bounded non-blocking Channels publisher."""
+        publish_channel_message_now(group, {'type': 'marketdata.message', 'message': message})
 
     @classmethod
     def symbol_group(cls, symbol):
         return 'market.' + hashlib.sha256(symbol.encode()).hexdigest()
-

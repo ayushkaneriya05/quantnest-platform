@@ -3,7 +3,7 @@ import json
 
 from backtesting.models import BacktestRun
 from backtesting.services import backtest_configuration
-from common.enums import CandleTimeframe
+from common.enums import CandleTimeframe, Exchange, InstrumentType
 from django.shortcuts import get_object_or_404
 from instruments.models import Instrument
 from rest_framework.exceptions import ValidationError
@@ -13,8 +13,19 @@ from strategies.services import StrategySnapshotService
 from .models import ResearchRun
 
 CONTEXT_FIELDS = ('strategy_id', 'backtest_ids', 'instrument_ids', 'timeframe', 'watchlist_id',
-                  'screen', 'source_run_id', 'execution_review')
+                  'screen', 'stock_universe', 'source_run_id', 'execution_review')
 SAVED_CONTEXT_FIELDS = (*CONTEXT_FIELDS, 'watchlist_name', 'instruments', 'execution_evidence')
+
+STOCK_UNIVERSES = {
+    'nse_stocks': ('NSE stocks', {'exchange': Exchange.NSE}),
+    'bse_stocks': ('BSE stocks', {'exchange': Exchange.BSE}),
+    'nse_fno': ('NSE futures-eligible stocks', {'exchange': Exchange.NSE, 'has_futures': True}),
+}
+
+
+def stock_universe_members(key):
+    return Instrument.objects.filter(instrument_type=InstrumentType.STOCK, is_active=True, is_tradeable=True,
+                                     **STOCK_UNIVERSES[key][1]).order_by('symbol', 'pk')
 
 
 def selected_instruments(ids):
@@ -29,7 +40,7 @@ def selected_instruments(ids):
     return [by_id[identity] for identity in ids]
 
 
-def resolve_context(user, data, saved=None):
+def resolve_context(user, data, saved=None, *, freeze_universe=False):
     context = {**(saved or {}), **{key: data[key] for key in CONTEXT_FIELDS if key in data}}
     review = context.get('execution_review')
     if review:
@@ -52,6 +63,8 @@ def resolve_context(user, data, saved=None):
     context['strategy_snapshot'] = snapshot
     instruments = context.get('instrument_ids', [])
     context.pop('watchlist_name', None)
+    if context.get('stock_universe') and (context.get('strategy_id') or context.get('watchlist_id') or instruments):
+        raise ValidationError('Choose one stock universe or an attached list of instruments.')
     if context.get('watchlist_id'):
         from trading.models import Watchlist
         watchlist = get_object_or_404(Watchlist, pk=context['watchlist_id'], user=user)
@@ -60,8 +73,12 @@ def resolve_context(user, data, saved=None):
     elif not instruments and snapshot:
         instruments = list(dict.fromkeys(identity for watch in snapshot.get('watchlist_instruments', [])
             for identity in (watch.get('instrument_id'), watch.get('signal_instrument_id'), watch.get('target_underlying_id')) if identity))
-    context['instruments'] = selected_instruments(instruments)
-    context['instrument_ids'] = [item['id'] for item in context['instruments']]
+    if key := context.get('stock_universe'):
+        context['instruments'] = []
+        context['instrument_ids'] = list(stock_universe_members(key).values_list('pk', flat=True)) if freeze_universe else []
+    else:
+        context['instruments'] = selected_instruments(instruments)
+        context['instrument_ids'] = [item['id'] for item in context['instruments']]
     timeframe = context.get('timeframe') or (snapshot or {}).get('time_rule', {}).get('candle_timeframe') or CandleTimeframe.D1
     if timeframe not in CandleTimeframe.values:
         raise ValidationError('Select a supported research timeframe.')

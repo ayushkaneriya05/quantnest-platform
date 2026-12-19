@@ -1,7 +1,6 @@
 import logging
-from typing import cast
+from typing import Any, cast
 from django.db import transaction
-from django.utils import timezone
 from rest_framework import viewsets
 from rest_framework.decorators import action
 from rest_framework.permissions import AllowAny, IsAuthenticated
@@ -36,15 +35,19 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
     throttle_classes = [UserRateThrottle]
     pagination_class = StandardPagination
 
-    def get_serializer_class(self):
+    def get_serializer_class(self) -> Any:
         if self.action == 'list':
             from .serializers import TicketListSerializer
             return TicketListSerializer
         return TicketSerializer
 
-    def get_queryset(self):
+    def get_queryset(self) -> Any:
         qs = Ticket.objects.filter(user=self.request.user).order_by('-updated_at', '-pk')
-        return qs.defer('body') if self.action == 'list' else qs.prefetch_related('replies')
+        if self.action == 'list':
+            return qs.defer('body')
+        if self.action == 'retrieve':
+            return qs.prefetch_related('replies')
+        return qs
     def create(self, request):
         serializer = self.get_serializer(data={**request.data, "email": request.user.email})
         serializer.is_valid(raise_exception=True)
@@ -61,7 +64,6 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
         Reply.objects.create(ticket=ticket, author=request.user, body=serializer.validated_data["body"])
         ticket.status = "awaiting_support"
         ticket.save(update_fields=["status", "updated_at"])
-        ticket._prefetched_objects_cache = {}
         return Response(self.get_serializer(ticket).data)
 
 
@@ -71,6 +73,7 @@ class ClientErrorThrottle(AnonRateThrottle):
 
 
 class ClientErrorView(APIView):
+    authentication_classes = []
     permission_classes = [AllowAny]
     throttle_classes = [ClientErrorThrottle]
 

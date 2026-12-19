@@ -214,7 +214,10 @@ class GeminiProvider:
                 if event.event_type == 'step.start':
                     steps[event.index] = event.step.model_dump(mode='json', exclude_none=True)
                 elif event.event_type == 'step.delta':
-                    delta, step = event.delta, steps[event.index]
+                    step = steps.get(event.index)
+                    if step is None:
+                        continue
+                    delta = event.delta
                     if delta.type == 'text':
                         content = step.setdefault('content', [{'type': 'text', 'text': ''}])
                         content[0]['text'] += delta.text
@@ -230,7 +233,12 @@ class GeminiProvider:
                         step.setdefault('content', [{'type': 'text', 'text': ''}])[0].setdefault('annotations', []).extend(
                             value.model_dump(mode='json', exclude_none=True) for value in delta.annotations or [])
                 elif event.event_type == 'step.stop' and event.index in argument_fragments:
-                    steps[event.index]['arguments'] = json.loads(argument_fragments[event.index])
+                    step = steps.get(event.index)
+                    if step is not None:
+                        try:
+                            step['arguments'] = json.loads(argument_fragments[event.index])
+                        except json.JSONDecodeError as exc:
+                            raise ResearchError('The AI provider emitted malformed tool arguments.') from exc
                 elif event.event_type == 'interaction.completed':
                     completed = event.interaction
                 elif event.event_type == 'error':
@@ -341,6 +349,7 @@ class GeminiConversation:
         if self.tools and not final_only:
             arguments["tools"] = self.tools
         retried = False
+        interaction = None
         started = time.monotonic()
         try:
             # A wall-clock limit includes connection, generation, backoff and retry.
@@ -392,6 +401,8 @@ class GeminiConversation:
             raise ResearchError(
                 f"The AI provider did not respond within {self.provider.timeout:g} seconds. Please retry."
             ) from exc
+        if interaction is None:
+            raise ResearchError("The AI provider did not return a response. Please retry.")
         steps = interaction.steps
         self.history.extend(steps)
         usage = interaction.usage

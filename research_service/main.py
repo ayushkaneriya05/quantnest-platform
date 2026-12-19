@@ -7,7 +7,7 @@ import time
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from .providers import ResearchError, create_provider
 from .schemas import ResearchRequest, WebResearchRequest
@@ -16,14 +16,60 @@ from .workflow import research_events
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logger = logging.getLogger(__name__)
 
+MAX_BODY_BYTES = 1_000_000
+
+
+class MaxBodySizeMiddleware:
+    """Reject oversized payloads before FastAPI/Pydantic buffers and parses JSON."""
+
+    def __init__(self, app, max_bytes: int = MAX_BODY_BYTES):
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        for key, value in scope.get("headers", []):
+            if key.lower() == b"content-length":
+                try:
+                    if int(value) > self.max_bytes:
+                        response = JSONResponse({"detail": "Request payload is too large."}, status_code=413)
+                        await response(scope, receive, send)
+                        return
+                except ValueError:
+                    pass
+        received = 0
+        exceeded = False
+
+        async def guarded_receive():
+            nonlocal received, exceeded
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > self.max_bytes:
+                    exceeded = True
+                    raise HTTPException(413, "Request payload is too large.")
+            return message
+
+        try:
+            await self.app(scope, guarded_receive, send)
+        except HTTPException as exc:
+            if exceeded or exc.status_code == 413:
+                response = JSONResponse({"detail": "Request payload is too large."}, status_code=413)
+                await response(scope, receive, send)
+                return
+            raise
+
 
 @asynccontextmanager
 async def lifespan(app):
     if not os.environ.get("RESEARCH_SERVICE_TOKEN"):
         raise RuntimeError("RESEARCH_SERVICE_TOKEN is required.")
-    app.state.slots = asyncio.Semaphore(2)
+    max_concurrent = max(1, int(os.environ.get("RESEARCH_MAX_CONCURRENT", "8")))
+    app.state.slots = asyncio.Semaphore(max_concurrent)
     # Separate slots avoid deadlock when active conversations request web evidence.
-    app.state.web_slots = asyncio.Semaphore(2)
+    app.state.web_slots = asyncio.Semaphore(max_concurrent)
     app.state.provider = create_provider()
     try:
         yield
@@ -32,6 +78,7 @@ async def lifespan(app):
 
 
 app = FastAPI(title="QuantNest Research Service", lifespan=lifespan, docs_url=None, redoc_url=None)
+app.add_middleware(MaxBodySizeMiddleware, max_bytes=MAX_BODY_BYTES)
 
 
 @app.get("/health")
@@ -80,7 +127,7 @@ async def research(
             except ResearchError as exc:
                 await queue.put({"type": "error", "message": str(exc)})
             except Exception as exc:
-                logger.error("Research service failed category=%s", type(exc).__name__)
+                logger.exception("Research service failed category=%s", type(exc).__name__)
                 await queue.put(
                     {
                         "type": "error",
@@ -122,6 +169,6 @@ async def web_research(payload: WebResearchRequest, request: Request, x_research
         async with asyncio.timeout(120), request.app.state.web_slots:
             return await request.app.state.provider.web_research(payload.query, payload.urls)
     except Exception as exc:
-        logger.warning('Web research failed category=%s', type(exc).__name__)
+        logger.exception('Web research failed category=%s', type(exc).__name__)
         detail = str(exc) if isinstance(exc, ResearchError) else 'The configured provider could not retrieve grounded web evidence.'
         raise HTTPException(502, detail) from exc

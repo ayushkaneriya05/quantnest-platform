@@ -1,11 +1,11 @@
 """Prepare shared features once, then advance them with local market observations."""
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-
-from django.db import close_old_connections
+from typing import cast
 
 from common.enums import CandleTimeframe
-from marketdata.candles import aggregate_candles, candle_frame, candle_rows
+from marketdata.calendar import day_start
+from marketdata.candles import aggregate_live_candles, candle_frame, observed_bucket_start, observed_candles
 from marketdata.contracts import OHLCV, source_timeframe
 from marketdata.shared_memory import SharedMemoryManager
 
@@ -25,6 +25,8 @@ class PreparedSymbol:
 
 def prepare_symbol(symbol: str, programs: list[Program]) -> PreparedSymbol:
     """Keep ORM connections local to the controller's preparation thread."""
+    from django.db import close_old_connections
+
     close_old_connections()
     try:
         return _prepare_symbol(symbol, programs)
@@ -67,41 +69,55 @@ def _prepare_symbol(symbol: str, programs: list[Program]) -> PreparedSymbol:
         sources = {source: candle_frame([dict(zip((*OHLCV, 'time'), row)) for row in snapshot.rows
                                         if row[0] > 0 and row[5] > 0])
                    for source, snapshot in snapshots.items()}
+        dates = [cast(datetime, frame.index[0]).date() for frame in sources.values() if not frame.empty]
+        if not dates:
+            raise ValueError('Waiting for market history to populate the observation buffer.')
+        calendar.load_holidays(min(dates), now.astimezone(calendar.zone).date() + timedelta(days=31))
         # The daily buffer can contain today's forming row. Today's minute
         # history below is its only source, so volume is not counted twice.
         if CandleTimeframe.D1 in sources:
             frame = sources[CandleTimeframe.D1]
             sources[CandleTimeframe.D1] = frame.loc[[calendar.candle_close(at, CandleTimeframe.D1) <= now for at in frame.index]]
-        earliest = min(frame.index[0].date() for frame in sources.values() if not frame.empty)
-        calendar.load_holidays(earliest, now.astimezone(calendar.zone).date() + timedelta(days=31))
         graph = FeatureGraph(calendar, capacity=max(max(program.counts.values()) for program in programs) + 256)
         for program in programs:
             graph.register(program)
         forming = {}
+        today = calendar.session_bounds(now)[0]
+        local_day = day_start(today, calendar.zone)
         for tf in timeframes:
             source = source_timeframe(tf)
-            frame = aggregate_candles(sources[source], tf, calendar, now, source=source, include_open=True)
-            for row in candle_rows(frame.iloc[1:]):
-                candle = Candle(row.Index.to_pydatetime(), calendar.candle_close(row.Index, tf),
-                    row.open, row.high, row.low, row.close, row.volume)
-                if candle.closed_at <= now:
-                    graph.append(tf, candle)
+            data = sources[source]
+            history = observed_candles(data.loc[data.index < local_day], tf, calendar.zone, now,
+                                       source=source, include_open=True)
+            live_bucket = observed_bucket_start(today, tf, calendar.zone)
+            prefix = None
+            for row in history.itertuples():
+                opened = row.Index.to_pydatetime()
+                closed = datetime.fromtimestamp(row.available_at, timezone.utc)
+                item = Candle(opened, closed, row.open, row.high, row.low, row.close, row.volume)
+                if source == CandleTimeframe.D1 and opened == live_bucket:
+                    prefix = item
+                elif closed <= now:
+                    graph.append(tf, item)
+            minute_frame = sources[CandleTimeframe.M1]
+            active = aggregate_live_candles(minute_frame.loc[minute_frame.index >= today], tf, calendar, now)
+            for row in active.itertuples():
+                opened = row.Index.to_pydatetime()
+                item = Candle(opened, datetime.fromtimestamp(row.available_at, timezone.utc),
+                              row.open, row.high, row.low, row.close, row.volume)
+                if prefix is not None:
+                    item = replace(combine(prefix, item), opened_at=opened, closed_at=item.closed_at)
+                    prefix = None
+                if item.closed_at <= now:
+                    graph.append(tf, item)
                 else:
-                    forming[tf] = candle
-            if source == CandleTimeframe.D1:
-                # Daily provider rows end before today's active session. Aggregate
-                # the observed minutes into the open day/week, without double volume.
-                minute_frame = sources[CandleTimeframe.M1]
-                today = calendar.session_bounds(now)[0]
-                partial = aggregate_candles(minute_frame.loc[minute_frame.index >= today], tf, calendar, now,
-                                            source=CandleTimeframe.M1, include_open=True)
-                for row in candle_rows(partial):
-                    end = calendar.candle_close(row.Index, tf)
-                    if end <= now:
-                        continue
-                    item = Candle(row.Index.to_pydatetime(), end, row.open, row.high, row.low, row.close, row.volume)
-                    old = forming.get(tf)
-                    forming[tf] = combine(old, item) if old and old.opened_at == item.opened_at else item
+                    forming[tf] = item
+            if prefix is not None:
+                item = replace(prefix, closed_at=calendar.candle_close(prefix.opened_at, tf))
+                if item.closed_at <= now:
+                    graph.append(tf, item)
+                else:
+                    forming[tf] = item
         minute = snapshots[CandleTimeframe.M1]
         return PreparedSymbol(symbol, graph, forming, minute.sequence, minute.generation,
                               {tf: snapshot.history_revision for tf, snapshot in snapshots.items()})

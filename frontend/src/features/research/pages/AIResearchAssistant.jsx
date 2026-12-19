@@ -59,12 +59,26 @@ export default function AIResearchAssistant() {
   const session = params.get("session");
   const [schema, setSchema] = useState(null);
   const [backtests, setBacktests] = useState([]);
-  const [universe, setUniverse] = useState({ strategy_id: null, instruments: [], watchlist_id: null });
+  const [universe, setUniverse] = useState({
+    strategy_id: params.get("strategy") ? Number(params.get("strategy")) : null,
+    instruments: [],
+    watchlist_id: null,
+  });
   const [attached, setAttached] = useState(params.get("backtest") ? [Number(params.get("backtest"))] : []);
   const [source, setSource] = useState(params.get("source") ? Number(params.get("source")) : null);
   const [timeframe, setTimeframe] = useState("");
   const [executionReview, setExecutionReview] = useState(null);
-  const [prompt, setPrompt] = useState(params.get("review") ? "Review the attached execution results. Explain the recorded P&L, costs, strongest and weakest closes, and useful next steps. Distinguish observations from hypotheses." : params.get("backtest") ? "Review this backtest using actual trades, costs, drawdown and diagnostics." : params.get("source") ? "Analyze these screening results and suggest useful next investigations." : "");
+  const [prompt, setPrompt] = useState(
+    params.get("review")
+      ? "Review the attached execution results. Explain the recorded P&L, costs, strongest and weakest closes, and useful next steps. Distinguish observations from hypotheses."
+      : params.get("backtest")
+        ? "Review this backtest using actual trades, costs, drawdown and diagnostics."
+        : params.get("strategy")
+          ? "Review this strategy's entry, exit, stop-loss, and risk structure. Identify potential weaknesses, regime sensitivities, or concrete rule improvements."
+          : params.get("source")
+            ? "Analyze these screening results and suggest useful next investigations."
+            : "",
+  );
   const [sidebar, setSidebar] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [attachmentsOpen, setAttachmentsOpen] = useState(false);

@@ -22,51 +22,63 @@ class QuoteSnapshot(TypedDict):
     change_percent: float | None
 
 
-def publish_quote(symbol: str, quote: dict) -> QuoteSnapshot:
-    """Only the feed publishes observations; HTTP quotes have a separate cache."""
-    payload = cast(QuoteSnapshot, {**quote, "symbol": symbol, "source": "observed", "available": True})
-    cache.set(f"marketdata:quote:{settings.MARKET_DATA_PROVIDER}:{symbol}", payload, 86400)
-    return payload
+OBSERVED_QUOTE_CACHE_TTL_SECONDS = 300
+
+
+def publish_quotes_batch(quotes: dict[str, dict]) -> dict[str, QuoteSnapshot]:
+    """Pipeline all quote cache updates in one Redis round-trip via cache.set_many()."""
+    if not quotes:
+        return {}
+    prefix = f"marketdata:quote:{settings.MARKET_DATA_PROVIDER}:"
+    payloads: dict[str, QuoteSnapshot] = {}
+    cache_entries: dict[str, QuoteSnapshot] = {}
+    for symbol, quote in quotes.items():
+        payload = cast(QuoteSnapshot, {**quote, "symbol": symbol, "source": "observed", "available": True})
+        payloads[symbol] = payload
+        cache_entries[f"{prefix}{symbol}"] = payload
+    cache.set_many(cache_entries, OBSERVED_QUOTE_CACHE_TTL_SECONDS)
+    return payloads
 
 
 def _stored_quote(symbol: str) -> dict:
-    from .calendar import MarketSessionCalendar
+    from instruments.models import Instrument
+    from .calendar import MarketSessionCalendar, day_start
     from .models import Candle
     now = datetime.now(timezone.utc)
+    try:
+        calendar = MarketSessionCalendar.for_symbol(symbol)
+    except (ValueError, Instrument.DoesNotExist):
+        return {}
+    day = day_start(now, calendar.zone)
     candles = Candle.objects.filter(symbol=symbol, provider=settings.MARKET_DATA_PROVIDER,
                                     provider_confirmed=True, time__lte=now)
     candidates = []
     for source in SOURCE_TIMEFRAMES:
-        series = candles.filter(timeframe=source)
+        series = candles.filter(timeframe=source, time__lt=day if source == "1D" else now.replace(second=0, microsecond=0))
         row = series.filter(time__gte=now - timedelta(days=7)).order_by("-time").first()
         if row is not None:
             candidates.append(row)
     if not candidates:
-        from .models import HistoryCoverage
-        # No acquired series means there is no older confirmed price to find.
-        if not HistoryCoverage.objects.filter(
-            instrument__sym_ticker=symbol, provider=settings.MARKET_DATA_PROVIDER,
-        ).exists():
-            return {}
         # One older-price fallback, instead of an unbounded scan for each
         # missing source family (e.g. no daily series for a minute-only symbol).
-        row = candles.filter(timeframe__in=SOURCE_TIMEFRAMES).order_by("-time").first()
+        row = candles.filter(timeframe__in=SOURCE_TIMEFRAMES, time__lt=day).order_by("-time").first()
         if row is None:
             return {}
         candidates.append(row)
-    calendar = MarketSessionCalendar.for_symbol(symbol)
-    first = min(row.time for row in candidates).astimezone(calendar.zone).date()
-    calendar.load_holidays(first - timedelta(days=7), now.astimezone(calendar.zone).date() + timedelta(days=1))
     newest = max(candidates, key=lambda row: row.time)
-    opening, closing = calendar.session_bounds(newest.time)
-    if not any(row.timeframe == "1D" and row.time >= opening for row in candidates):
+    opening = day_start(newest.time, calendar.zone)
+    closing = opening + timedelta(days=1)
+    if closing <= now and not any(row.timeframe == "1D" and row.time >= opening for row in candidates):
         daily = candles.filter(timeframe="1D", time__gte=opening, time__lt=closing).order_by("-time").first()
         if daily is not None:
             candidates.append(daily)
     # A confirmed daily close is newer than the opening of the last minute.
     # Compare when values became available, preferring the daily close on ties.
-    latest = max(candidates, key=lambda row: (calendar.candle_close(row.time, row.timeframe), row.timeframe == "1D"))
-    opening = calendar.session_bounds(latest.time)[0]
+    def available_at(row):
+        return day_start(row.time, calendar.zone) + timedelta(days=1) if row.timeframe == "1D" else row.time + timedelta(minutes=1)
+
+    latest = max(candidates, key=lambda row: (available_at(row), row.timeframe == "1D"))
+    opening = day_start(latest.time, calendar.zone)
     # A missing recent daily series must not scan years of compressed history
     # merely to display a change percentage. Leave it unknown when absent.
     previous = candles.filter(timeframe="1D", time__gte=opening - timedelta(days=31),
@@ -74,7 +86,7 @@ def _stored_quote(symbol: str) -> dict:
     price = float(latest.close)
     return {
         "symbol": symbol, "price": price, "source": "history", "available": True,
-        "timestamp": calendar.candle_close(latest.time, latest.timeframe).isoformat(),
+        "timestamp": available_at(latest).isoformat(),
         "updated_at": latest.updated_at.isoformat(),
         "change_percent": (price / float(previous.close) - 1) * 100 if previous else None,
     }

@@ -129,7 +129,7 @@ engine. See [commercial operations](commercial-operations.md).
 flowchart LR
     Estimate[Compile and freeze workload] --> Acquire[Acquire missing source windows]
     Acquire --> Store[Confirmed candles and coverage]
-    Store --> Frames[Calendar aggregation and warmup]
+    Store --> Frames[Observed local-date aggregation and warmup]
     Frames --> Replay[In-memory replay]
     Replay --> Save[Trades, equity and metrics]
 ```
@@ -144,18 +144,24 @@ The common data path is:
    and requests only missing completed source ranges.
 4. Provider rows are validated for identity, timestamp, range, OHLC and volume.
    Confirmed candles and successful coverage commit together. Invalid rows are
-   excluded and recorded; a failed request is not marked successfully covered.
+   excluded. Failed requests leave the range eligible for retry.
 5. `marketdata/candles.prepare_frames()` reads the confirmed source rows and
-   builds requested timeframes with the shared segment calendar.
+   builds timeframes using historical observations and the calendar's timezone.
 6. `execution/preparation.compile_markets()` supplies the feature graph and
    prepared markets; replay then runs without ORM/provider calls in its clock.
 
 ### What HistoryCoverage means
 
 Coverage records **which provider/source window was successfully acquired**,
-including a successful empty response. It does not assert that an illiquid
-instrument traded in every minute. It prevents repeated downloads of a known
-empty window while leaving failed requests eligible for retry.
+including a successful empty response. Successful sparse ranges are reused
+without a theoretical candle count. Empty ranges are cached temporarily and
+failed requests remain eligible for retry. The results show actual stored
+candles, observed days and unchecked ranges.
+
+Existing stored ranges remain reusable. If older ingestion discarded candles
+in a known period, an operator can recheck only that symbol, timeframe and date
+range with `python manage.py refresh_history NSE:SBIN-EQ 1m 2026-12-04 2026-12-07`.
+Both dates are inclusive in the exchange timezone.
 
 `Candle` is the price record; coverage is acquisition evidence. Display quote
 caches and live tick buffers have separate responsibilities and cannot substitute
@@ -165,8 +171,13 @@ for confirmed historical candles.
 
 - Source rows are indexed by opening time. A bar becomes available to a rule only
   at its calculated completion time.
-- Intraday buckets are anchored to the exchange/segment session, including breaks,
-  holidays and special sessions. Daily/weekly/monthly buckets use those calendars.
+- Historical observations are grouped by exchange-local date. Intraday buckets
+  align to fixed intervals from local midnight. Current exchange hours and
+  holiday rules never decide whether to include a historical candle.
+- Daily, weekly and monthly rule inputs become available after the local period
+  ends. Daily-only price replay uses opening-price observations with date-label
+  timestamps. Intraday replay uses stored one-minute prices even when the
+  strategy evaluates longer intervals, so a gap in minute data supplies no fill.
 - Higher timeframe values cannot use the current unfinished candle's eventual
   high/low/close.
 - The compiler derives the needed history from indicator periods, shifts,
@@ -322,13 +333,14 @@ values and position-dependent state for one `(mode, session_id, route_id, leg_id
 | Fixed units | Exact positive units and, for derivatives, a whole multiple of lot size |
 | Fixed lots | Number of lots × selected contract lot size |
 | Capital based | Percentage of available budget, rounded down to whole tradable lots |
-| Entry schedule | Exchange/segment session, configured timezone, weekdays, windows and entry count constraints |
+| Entry schedule | Observed trading dates, configured timezone, weekdays, windows and entry count constraints |
 | Entry end | Stops new entries when the entry window ends |
 | Daily square-off | Blocks new entries and closes the full position at the first eligible replay observation at or after the effective cutoff |
 
-Daily square-off uses the saved strategy timezone and the traded contract's
-exchange calendar. It can move earlier on shortened sessions. It uses the
-contract's observed replay price, including the run's slippage and charges.
+Historical square-off uses the saved strategy time and timezone. It uses the
+first eligible observed contract price at or after the cutoff, including the
+run's slippage and charges. A shortened historical day can leave no eligible
+price before the next session.
 These runs require one-minute price history even when the strategy evaluates
 rules on longer candles. The workload preview includes these extra observations.
 The results report positions that carry into a later exchange session or lack

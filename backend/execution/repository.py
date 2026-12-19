@@ -3,14 +3,14 @@
 The worker never calls this module. A background writer commits the checkpoint
 and the application's existing order, position and trade records together.
 """
-from copy import deepcopy
+from datetime import date, datetime, time
 from decimal import Decimal
-import json
+import logging
+from uuid import UUID
 from collections.abc import Callable
 from django.db.models import Model
 
 from django.db import transaction
-from django.core.serializers.json import DjangoJSONEncoder
 from django.utils import timezone
 
 from common.enums import ExecutionMode, InstrumentType, OrderStatus, Side, TerminalOrderStatus, TerminalOrderType
@@ -18,6 +18,40 @@ from common.enums import ExecutionMode, InstrumentType, OrderStatus, Side, Termi
 from .models import AccountCheckpoint, Command, OrderCheckpoint
 from .snapshots import active_account, decode, encode
 from .types import Account, Transition, ZERO
+
+logger = logging.getLogger(__name__)
+CMD_WAKEUP_STREAM = 'quantnest:cmd:wakeup'
+
+
+def _to_json_primitives(value):
+    """Fast single-pass JSON normalization avoiding json.loads(json.dumps(...)) triple-serialization."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, UUID):
+        return str(value)
+    if isinstance(value, (datetime, date, time)):
+        return value.isoformat()
+    if isinstance(value, dict):
+        return {str(k): _to_json_primitives(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_to_json_primitives(item) for item in value]
+    return str(value)
+
+
+def _signal_command_wakeup(command_id: int, mode: str, account_id: int) -> None:
+    try:
+        from common.redis import runtime_redis
+        runtime_redis().xadd(
+            CMD_WAKEUP_STREAM,
+            {'cmd': str(command_id), 'mode': str(mode), 'acct': str(account_id)},
+            maxlen=1024,
+            approximate=True,
+        )
+    except Exception:
+        # Fallback periodic sweep in Controller guarantees eventual delivery even if Redis blips.
+        logger.debug('Could not publish command wakeup signal cmd=%s', command_id, exc_info=True)
 
 TERMINAL_STATUS: dict[str, str] = {OrderStatus.PENDING: TerminalOrderStatus.OPEN, OrderStatus.PLACED: TerminalOrderStatus.OPEN,
     OrderStatus.PARTIAL_FILL: TerminalOrderStatus.OPEN, OrderStatus.FILLED: TerminalOrderStatus.COMPLETE,
@@ -48,8 +82,15 @@ def terminal_account_values(state: Account) -> dict:
 def enqueue(mode: str, account_id: int, kind: str, payload: dict, *, request_id=None) -> Command:
     """Call inside the CRUD transaction, after permissions and allowance admission."""
     values = {'request_id': request_id} if request_id is not None else {}
-    return Command.objects.create(mode=mode, account_id=account_id, kind=kind,
-        payload=json.loads(json.dumps(payload, cls=DjangoJSONEncoder)), **values)
+    cmd = Command.objects.create(
+        mode=mode,
+        account_id=account_id,
+        kind=kind,
+        payload=_to_json_primitives(payload),
+        **values,
+    )
+    transaction.on_commit(lambda: _signal_command_wakeup(cmd.pk, str(mode), int(account_id)), robust=True)
+    return cmd
 
 
 @transaction.atomic
@@ -105,7 +146,8 @@ def initialize_account(account: Account) -> Account:
         defaults={'revision': account.revision, 'state': encode(active_account(account))})
     if not created:
         restored = restore_account(account.key)
-        assert restored is not None, 'An existing checkpoint must be recoverable.'
+        if restored is None:
+            raise RuntimeError(f'An existing checkpoint for {account.key} could not be recovered.')
         return restored
     OrderCheckpoint.objects.bulk_create([OrderCheckpoint(account=row, identity=order.identity, state=encode(order))
         for order in account.orders.values() if order.identity not in account.working], batch_size=500)
@@ -144,7 +186,7 @@ def _paper(result: Transition, state: Account):
         'route_id': order.unit[2], 'leg_id': order.unit[3],
         'account_id': state.key[1], 'strategy_id': session.strategy_id,
         'instrument_id': order.contract.instrument_id, 'reason': order.reason[:255],
-        'order_type': order.order_type, 'product_type': order.contract.product, 'side': order.side,
+        'order_type': order.order_type, 'product_type': order.product_type or order.contract.product, 'side': order.side,
         'quantity': order.quantity, 'price': order.price or order.reference_price, 'trigger_price': order.trigger,
         'filled_quantity': order.filled, 'avg_fill_price': order.filled_value/order.filled if order.filled else None,
         'slippage_pct_applied': order.slippage_pct, 'status': order.status, 'rejection_reason': order.error,
@@ -168,11 +210,16 @@ def _paper(result: Transition, state: Account):
         fees = Decimal(str(trade.charges.get('total_charges', 0)))
         brokerage = sum((Decimal(str(trade.charges.get(leg, {}).get('brokerage', 0)))
                          for leg in ('entry_charges', 'exit_charges')), ZERO)
+        entry_order_rec = (
+            PaperOrder.objects.filter(account_id=state.key[1], request_id=trade.entry_order).first()
+            if trade.entry_order
+            else None
+        )
         PaperTrade.objects.create(account_id=state.key[1], strategy_id=session.strategy_id,
             route_id=trade.unit[2], leg_id=trade.unit[3],
             instrument_id=trade.contract.instrument_id, side=trade.side, quantity=trade.quantity,
-            entry_price=trade.entry_price, entry_time=trade.entry_time, exit_price=trade.exit_price,
-            exit_time=trade.exit_time, exit_order=record, exit_reason=trade.reason,
+            entry_price=trade.entry_price, entry_time=trade.entry_time, entry_order=entry_order_rec,
+            exit_price=trade.exit_price, exit_time=trade.exit_time, exit_order=record, exit_reason=trade.reason,
             gross_pnl=trade.gross, net_pnl=trade.net, settled_pnl=trade.settled_pnl, charges_json=trade.charges,
             brokerage=brokerage, taxes=fees-brokerage,
             pnl_pct=100*trade.net/trade.contract.value(trade.entry_price, trade.quantity),
@@ -191,7 +238,7 @@ def _live(result: Transition, state: Account):
         'route_id': order.unit[2], 'leg_id': order.unit[3],
         'broker_order_id': order.broker_id, 'exchange_order_id': order.exchange_order_id,
         'broker_ordered_at': order.broker_ordered_at, 'broker_updated_at': order.broker_updated_at,
-        'reason': order.reason[:255], 'order_type': order.order_type, 'product_type': order.contract.product,
+        'reason': order.reason[:255], 'order_type': order.order_type, 'product_type': order.product_type or order.contract.product,
         'side': order.side, 'quantity': order.quantity, 'price': order.price or order.reference_price,
         'filled_quantity': order.filled, 'pending_quantity': order.remaining if order.status in
             (OrderStatus.PENDING, OrderStatus.PLACED, OrderStatus.PARTIAL_FILL, 'UNKNOWN') else 0,
@@ -206,8 +253,16 @@ def _live(result: Transition, state: Account):
     previous = LiveOrder.objects.filter(request_id=order.identity).values('status', 'filled_quantity').first()
     record, created = LiveOrder.objects.update_or_create(request_id=order.identity, defaults=defaults)
     if created or previous is None or previous['status'] != order.status or previous['filled_quantity'] != order.filled:
-        ExecutionLog.objects.create(order=record, event_type='CREATED' if created else order.status,
-            message=order.error or f'{order.reason}: {order.filled}/{order.quantity} filled')
+        latency_ms = 0
+        if getattr(order, 'eligible_at', None) is not None:
+            elapsed_ms = int((timezone.now() - order.eligible_at).total_seconds() * 1000)
+            latency_ms = max(0, min(elapsed_ms, 3_600_000))
+        ExecutionLog.objects.create(
+            order=record,
+            event_type='CREATED' if created else order.status,
+            message=order.error or f'{order.reason}: {order.filled}/{order.quantity} filled',
+            latency_ms=latency_ms,
+        )
     if result.fill is not None and order.reference_price > ZERO:
         average = order.filled_value / order.filled
         adverse = (average - order.reference_price) * (1 if order.side == Side.BUY else -1)
@@ -222,7 +277,8 @@ def _live(result: Transition, state: Account):
             owned.delete()
         else:
             LivePosition.objects.update_or_create(allocation_id=session.allocation_id, route_id=order.unit[2], leg_id=order.unit[3],
-                defaults={**ownership, 'instrument_id': order.contract.instrument_id, 'product_type': order.contract.product,
+                defaults={**ownership, 'instrument_id': order.contract.instrument_id,
+                'product_type': position.product_type or order.product_type or order.contract.product,
                 'side': Side.BUY if position.quantity > 0 else Side.SELL, 'quantity': abs(position.quantity),
                 'avg_price': position.average, 'current_price': result.fill.price,
                 'margin_blocked': position.margin, 'settled_pnl': position.settled_pnl,
@@ -232,9 +288,11 @@ def _live(result: Transition, state: Account):
             route_id=trade.unit[2], leg_id=trade.unit[3],
             side=trade.side, quantity=trade.quantity, entry_price=trade.entry_price, entry_time=trade.entry_time,
             exit_price=trade.exit_price, exit_time=trade.exit_time, exit_reason=trade.reason,
-            gross_pnl=trade.gross, realized_pnl=trade.net,
+            gross_pnl=trade.gross, realized_pnl=trade.net, settled_pnl=trade.settled_pnl,
             holding_duration_seconds=max(int((trade.exit_time-trade.entry_time).total_seconds()), 0))
-    return record
+    # The insert is the sole authority to dispatch. Subsequent updates (including
+    # cancellation of an UNKNOWN order) must never resubmit it after recovery.
+    return record, created
 
 
 def _terminal(result: Transition, state: Account):
@@ -271,6 +329,7 @@ def _terminal(result: Transition, state: Account):
             side='LONG' if trade.side == Side.BUY else 'SHORT', quantity=trade.quantity,
             entry_price=trade.entry_price, exit_price=trade.exit_price, realized_pnl=trade.net,
             gross_pnl=trade.gross, recorded_charges=Decimal(str(trade.charges.get('total_charges', 0))),
+            charges_breakdown=trade.charges,
             exit_reason=trade.reason[:100], entry_time=trade.entry_time, exit_time=trade.exit_time)
     AccountRecord.objects.filter(pk=state.key[1]).update(**terminal_account_values(state))
     from trading.signals import order_status_changed, position_changed
@@ -297,7 +356,8 @@ def persist_control(result):
     if not result.error:
         if result.account.revision != row.revision + 1:
             raise ValueError('Control command overtook an uncommitted financial transition.')
-        state = deepcopy(result.account)
+        # result.account was already deserialized cleanly across the multiprocessing queue.
+        state = result.account
         state.committed_revision = state.revision
         state.pending_funds.clear()
         state.uncommitted_funds = ZERO
@@ -372,17 +432,20 @@ def persist_transition(result: Transition, *, command_id: int | None = None):
     state = decode(checkpoint.state)
     state.revision = state.committed_revision = result.revision
     state.balance, state.realized, state.charges_paid = result.balance, result.realized, result.charges_paid
-    state.orders[result.order.identity] = deepcopy(result.order)
-    state.index_order(state.orders[result.order.identity])
+    # result.order and result.position are already fresh copies received over IPC.
+    state.orders[result.order.identity] = result.order
+    state.index_order(result.order)
     state.position_revisions[result.order.unit] = result.position_revision
     if result.position is None:
         state.positions.pop(result.order.unit, None)
     else:
-        state.positions[result.order.unit] = deepcopy(result.position)
+        state.positions[result.order.unit] = result.position
     if result.allocation is not None:
         state.allocations[result.order.unit[1]] = result.allocation
     if result.broker_debit:
         state.broker_spending[result.revision] = result.broker_debit
+    if result.broker_realized is not None:
+        state.broker_realized_delta[result.revision] = result.broker_realized
     record = WRITERS[result.account[0]](result, state)
     if result.order.identity not in state.working:
         # A cancelled order can still receive a late broker fill. Upsert its

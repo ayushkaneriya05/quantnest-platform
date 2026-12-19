@@ -21,7 +21,8 @@ export default function useRealtimeCandles(symbol, interval, onCandle, onTick, {
 
   const readWindow = useCallback(async (before, controller) => {
     let data;
-    for (let page = 0; page < 2; page++) {
+    // The current and previous sessions can have multiple unchecked ranges.
+    for (let page = 0; page < 4; page++) {
       if (controller.signal.aborted) return null;
       const { data: pageData } = await terminalApi.getCandles({ symbol, interval, limit: before ? pageSize : limit, before,
         fetchMissing: page > 0, signal: controller.signal });
@@ -30,7 +31,7 @@ export default function useRealtimeCandles(symbol, interval, onCandle, onTick, {
       setError(pageData.history_error);
       setHistory((current) => ({ key, rows: mergeCandles(current.key === key ? current.rows : [], pageData.candles) }));
       if (!before) { setSession(data.session); setStatus(data.candles.length ? 'ready' : 'loading'); }
-      if (!data.backfill_requested || data.history_error) break;
+      if (!data.backfill_requested || data.history_error || (page > 0 && !data.session_backfill_pending)) break;
       setFetchingHistory(true);
     }
     return data;
@@ -79,7 +80,8 @@ export default function useRealtimeCandles(symbol, interval, onCandle, onTick, {
   }, [isConnected, reload]);
   useEffect(() => {
     if (!session?.next_transition) return undefined;
-    const timer = setTimeout(reload, Math.max(1000, session.next_transition * 1000 - Date.now() + 500));
+    const delayMs = Math.min(2147483647, Math.max(1000, session.next_transition * 1000 - Date.now() + 500));
+    const timer = setTimeout(reload, delayMs);
     return () => clearTimeout(timer);
   }, [session, reload]);
 

@@ -15,12 +15,47 @@ from .models import (
 
 class BacktestRunListSerializer(serializers.ModelSerializer):
     strategy_name = serializers.CharField(source='strategy.name', read_only=True)
+    total_return_pct = serializers.SerializerMethodField()
+    net_pnl = serializers.SerializerMethodField()
+    max_drawdown_pct = serializers.SerializerMethodField()
+    win_rate = serializers.SerializerMethodField()
+    total_trades = serializers.SerializerMethodField()
+
+    @staticmethod
+    def _metrics(obj):
+        try:
+            return obj.metrics
+        except BacktestMetrics.DoesNotExist:
+            return None
+
+    def get_total_return_pct(self, obj):
+        metrics = self._metrics(obj)
+        return metrics.total_return_pct if metrics is not None else None
+
+    def get_net_pnl(self, obj):
+        metrics = self._metrics(obj)
+        if metrics is None or metrics.final_capital is None or obj.initial_capital is None:
+            return None
+        return metrics.final_capital - obj.initial_capital
+
+    def get_max_drawdown_pct(self, obj):
+        metrics = self._metrics(obj)
+        return metrics.max_drawdown_pct if metrics is not None else None
+
+    def get_win_rate(self, obj):
+        metrics = self._metrics(obj)
+        return metrics.win_rate if metrics is not None else None
+
+    def get_total_trades(self, obj):
+        metrics = self._metrics(obj)
+        return metrics.total_trades if metrics is not None else None
 
     class Meta:
         model = BacktestRun
         fields = [
             'id', 'name', 'strategy', 'strategy_name', 'strategy_version', 'start_date', 'end_date',
-            'initial_capital', 'status', 'progress_pct', 'progress_message', 'created_at'
+            'initial_capital', 'status', 'progress_pct', 'progress_message', 'created_at',
+            'total_return_pct', 'net_pnl', 'max_drawdown_pct', 'win_rate', 'total_trades',
         ]
 
 
@@ -45,7 +80,7 @@ class BacktestRunSerializer(BacktestCostSerializer):
     def validate_parameters(self, value):
         if not isinstance(value, dict):
             raise serializers.ValidationError('Strategy overrides must be an object.')
-        return value
+        return {key: setting for key, setting in value.items() if key != 'fill_model'}
 
     class Meta:
         model = BacktestRun
@@ -86,11 +121,16 @@ class BacktestRunSerializer(BacktestCostSerializer):
         request = self.context["request"]
         key = request.headers.get("Idempotency-Key") or f"backtest:{uuid.uuid4()}"
         token = validated_data.pop("estimate_token", "")
-        config = backtest_configuration(BacktestRun(**validated_data))
-        profile = validated_data.get("charge_profile")
-        payload = {**validated_data, "user": user.pk, "strategy": validated_data["strategy"].pk,
-                   "charge_profile": profile.pk if profile else None, "config": config}
         run = super().create(validated_data)
+        payload = {
+            **validated_data,
+            "user": run.user_id,
+            "strategy": run.strategy_id,
+            "charge_profile": run.charge_profile_id,
+            "config": backtest_configuration(run),
+        }
+        if run.strategy_version_id is not None:
+            payload["strategy_version"] = run.strategy_version_id
         reserve_usage(user, "backtest_credits", key, payload, resource=run, estimate_token=token)
         return run
 
@@ -131,7 +171,9 @@ class BacktestMetricsSerializer(serializers.ModelSerializer):
         ]
 
     def get_charges_breakdown(self, obj):
-        return get_charges_breakdown(trade.charges_json for trade in obj.run.trades.all())
+        if obj.charges_breakdown_json:
+            return obj.charges_breakdown_json
+        return get_charges_breakdown(obj.run.trades.values_list('charges_json', flat=True))
 
 
 class EquityCurvePointSerializer(serializers.ModelSerializer):
@@ -155,7 +197,7 @@ class BacktestRunDetailSerializer(BacktestCostSerializer):
     class Meta:
         model = BacktestRun
         fields = [
-            'id', 'name', 'strategy', 'strategy_name', 'start_date', 'end_date',
+            'id', 'name', 'strategy', 'strategy_name', 'strategy_version', 'start_date', 'end_date',
             'initial_capital', 'slippage_pct',
             'charge_profile', 'charge_profile_detail', 'include_charges',
             'config_snapshot', 'daily_square_off', 'data_quality', 'diagnostics', 'status', 'progress_pct', 'progress_message',
@@ -165,7 +207,7 @@ class BacktestRunDetailSerializer(BacktestCostSerializer):
 
 
 class MonteCarloRunSerializer(serializers.ModelSerializer):
-    num_simulations = serializers.IntegerField(min_value=100)
+    num_simulations = serializers.IntegerField(min_value=100, max_value=10000)
     confidence_level = serializers.DecimalField(
         max_digits=4, decimal_places=2, min_value=Decimal("0.90"), max_value=Decimal("0.99"),
     )

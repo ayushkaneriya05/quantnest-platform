@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useBlocker, useParams } from "react-router-dom";
 import { Check, ChevronLeft, ChevronRight, Save } from "lucide-react";
 import { Button } from "@/shared/components/ui/button";
@@ -35,6 +35,28 @@ const scheduleFieldSelectors = {
   trading_days: "[data-schedule-days]",
 };
 
+function structuralEqual(a, b) {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a)) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!structuralEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(b, key) || !structuralEqual(a[key], b[key])) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export default function StrategyStudio() {
   const { id } = useParams();
   const { notify } = useNotifications();
@@ -65,8 +87,10 @@ export default function StrategyStudio() {
   const incompleteDays = Boolean(
     customDays && document && !document.time_rule.trading_days.length,
   );
-  const dirty =
-    JSON.stringify(document) !== JSON.stringify(saved) || incompleteDays;
+  const dirty = useMemo(
+    () => !structuralEqual(document, saved) || incompleteDays,
+    [document, saved, incompleteDays],
+  );
   const navigation = useBlocker(
     ({ currentLocation, nextLocation }) =>
       dirty && currentLocation.pathname !== nextLocation.pathname,

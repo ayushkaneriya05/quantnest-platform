@@ -11,6 +11,7 @@ export const INDICATORS = [
 export const INDICATOR_BY_TYPE = Object.fromEntries(INDICATORS.map((spec) => [spec.type, spec]));
 export const INDICATOR_SOURCES = { close: 'Close', open: 'Open', high: 'High', low: 'Low', hl2: 'HL2', hlc3: 'HLC3' };
 export const MAX_INDICATOR_PERIOD = 500;
+export const MAX_CHART_CANDLES = 10_000;
 
 const studyColors = ['#397bdb', '#d97706', '#9d72ed', '#0891b2', '#d64b8f', '#16a085', '#e2654f'];
 
@@ -78,12 +79,25 @@ export function indexToTime(rows, index) {
 }
 
 export function mergeCandles(current, incoming) {
-  const merged = new Map(current.map((row) => [row.time, row]));
-  for (const row of incoming) {
-    const prior = merged.get(row.time);
-    if (!prior || (row.revision ?? 0) >= (prior.revision ?? 0)) merged.set(row.time, row);
+  if (!incoming.length) return current;
+  let result;
+  if (!current.length) {
+    result = [...incoming].sort((a, b) => a.time - b.time);
+  } else if (incoming[incoming.length - 1].time < current[0].time) {
+    // O(N) fast-path for scroll-back pagination prepends without overlap.
+    result = [...incoming, ...current];
+  } else if (incoming[0].time > current[current.length - 1].time) {
+    // O(N) fast-path for forward appends without overlap.
+    result = [...current, ...incoming];
+  } else {
+    const merged = new Map(current.map((row) => [row.time, row]));
+    for (const row of incoming) {
+      const prior = merged.get(row.time);
+      if (!prior || (row.revision ?? 0) >= (prior.revision ?? 0)) merged.set(row.time, row);
+    }
+    result = [...merged.values()].sort((a, b) => a.time - b.time);
   }
-  return [...merged.values()].sort((a, b) => a.time - b.time);
+  return result.length > MAX_CHART_CANDLES ? result.slice(result.length - MAX_CHART_CANDLES) : result;
 }
 
 export const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
@@ -106,23 +120,28 @@ export function calculateIndicators(rows, indicators, previous, start = 0) {
       const row = rows[i], before = values[i - 1], input = sourceValue(row, source);
       let point;
       if (type === 'sma' || type === 'bands') {
-        const removed = sourceValue(rows[i - period], source);
+        const removed = i >= period ? sourceValue(rows[i - period], source) : 0;
         const sum = (before?.sum ?? 0) + input - removed;
-        const squares = (before?.squares ?? 0) + input ** 2 - removed ** 2;
         const mean = sum / period;
         const lines = i + 1 < period ? [] : [mean];
         if (lines.length && type === 'bands') {
-          const width = 2 * Math.sqrt(Math.max(0, squares / period - mean ** 2));
+          // Numerically stable windowed variance (avoids catastrophic cancellation on large prices).
+          let m2 = 0;
+          for (let j = i - period + 1; j <= i; j += 1) {
+            const diff = sourceValue(rows[j], source) - mean;
+            m2 += diff * diff;
+          }
+          const width = 2 * Math.sqrt(Math.max(0, m2 / period));
           lines.push(mean + width, mean - width);
         }
-        point = { sum, squares, lines };
+        point = { sum, lines };
       } else if (type === 'ema') {
         const sum = (before?.sum ?? 0) + input;
         const ema = i < period - 1 ? null : i === period - 1 ? sum / period : before.ema + (input - before.ema) * 2 / (period + 1);
         point = { sum, ema, lines: ema === null ? [] : [ema] };
       } else if (type === 'vwap') {
         const reset = row.session_open !== rows[i - 1]?.session_open;
-        const complete = row.session_open != null && (reset ? row.time === row.session_open : before?.complete);
+        const complete = row.session_open != null && (reset ? row.session_start || row.time === row.session_open : before?.complete);
         const volume = (reset ? 0 : before?.volume ?? 0) + (row.volume || 0);
         const turnover = (reset ? 0 : before?.turnover ?? 0) + sourceValue(row, 'hlc3') * (row.volume || 0);
         point = { complete, volume, turnover, lines: complete && volume > 0 ? [turnover / volume] : [] };

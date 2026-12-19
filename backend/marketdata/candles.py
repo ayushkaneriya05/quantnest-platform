@@ -11,24 +11,16 @@ import pandas as pd
 from .contracts import CandleRequest, HistoryRequest, OHLCV, interval_minutes, source_timeframe
 
 
-class CandleRow(Protocol):
-    """Columns guaranteed by the shared OHLCV loaders."""
+class ChartRow(Protocol):
     Index: pd.Timestamp
     open: float
     high: float
     low: float
     close: float
     volume: float
-
-
-class ChartRow(CandleRow, Protocol):
     source_end: int
     available_at: int
     is_final: bool
-
-
-def candle_rows(frame: pd.DataFrame) -> Iterator[CandleRow]:
-    return cast(Iterator[CandleRow], frame.itertuples())
 
 
 def candle_frame(rows: list[dict]) -> pd.DataFrame:
@@ -38,38 +30,85 @@ def candle_frame(rows: list[dict]) -> pd.DataFrame:
     return frame.loc[~frame.index.duplicated(keep="last")].sort_index()
 
 
-def available_frame(frame: pd.DataFrame, timeframe: str, calendar) -> pd.DataFrame:
+def available_frame(frame: pd.DataFrame) -> pd.DataFrame:
     result = frame.loc[:, list(OHLCV)].copy()
-    result.index = pd.DatetimeIndex([calendar.candle_close(stamp.to_pydatetime(), timeframe)
-                                    for stamp in cast(pd.DatetimeIndex, frame.index)], tz="UTC", name="timestamp")
+    result.index = pd.DatetimeIndex(pd.to_datetime(frame["available_at"], unit="s", utc=True), name="timestamp")
     return result
 
 
-def aggregate_candles(data: pd.DataFrame, timeframe: str, calendar, as_of: datetime, *,
-                      source: str = "1m", include_open: bool = False) -> pd.DataFrame:
-    """One OHLCV definition for charts, research, historical and live calculation.
+def observed_bucket_start(instant: datetime, timeframe: str, zone) -> datetime:
+    local = instant.astimezone(zone)
+    midnight = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    minutes = interval_minutes(timeframe)
+    if minutes:
+        slot = (local.hour * 60 + local.minute) // minutes
+        return midnight + timedelta(minutes=slot * minutes)
+    if timeframe == "1W":
+        return midnight - timedelta(days=midnight.weekday())
+    return midnight.replace(day=1) if timeframe == "1M" else midnight
 
-    Sparse source observations stay sparse. Acquisition completeness is checked
-    separately; absence of a trade does not create a synthetic price.
-    """
+
+def observed_candles(data: pd.DataFrame, timeframe: str, zone, as_of: datetime, *,
+                     source: str = "1m", include_open: bool = False) -> pd.DataFrame:
+    """Group stored observations by local date and fixed interval boundaries."""
+    columns = [*OHLCV, "source_start", "source_end", "available_at", "is_final"]
+    if data.empty:
+        return pd.DataFrame(columns=columns, index=pd.DatetimeIndex([], tz="UTC"))
+    index = cast(pd.DatetimeIndex, data.index)
+    local = index.tz_convert(zone).tz_localize(None)
+    day = local.normalize()
+    minutes = interval_minutes(timeframe)
+    if minutes:
+        step = pd.Timedelta(minutes=minutes)
+        midnight = day.tz_localize(zone, ambiguous=True, nonexistent="shift_forward").tz_convert("UTC")
+        next_midnight = (day + pd.Timedelta(days=1)).tz_localize(zone, ambiguous=True, nonexistent="shift_forward").tz_convert("UTC")
+        dated_bucket = midnight + ((index - midnight) // step) * step
+        dated_close = (dated_bucket + step).where(dated_bucket + step <= next_midnight, next_midnight)
+    elif timeframe == "1W":
+        bucket = day - pd.to_timedelta(day.dayofweek, unit="D")
+        close = bucket + pd.Timedelta(days=7)
+    elif timeframe == "1M":
+        bucket = day - pd.to_timedelta(day.day - 1, unit="D")
+        close = bucket + pd.offsets.MonthBegin()
+    else:
+        bucket, close = day, day + pd.Timedelta(days=1)
+    if not minutes:
+        dated_bucket = bucket.tz_localize(zone, ambiguous=True, nonexistent="shift_forward").tz_convert("UTC")
+        dated_close = close.tz_localize(zone, ambiguous=True, nonexistent="shift_forward").tz_convert("UTC")
+    source_end = index + pd.Timedelta(minutes=1) if source == "1m" else (
+        (day + pd.Timedelta(days=1)).tz_localize(zone).tz_convert("UTC"))
+    visible = index <= as_of if include_open and source == "1D" else source_end <= as_of
+    frame = data.loc[visible, list(OHLCV)].assign(
+        source_start=index.as_unit("s").asi8[visible],
+        source_end=index.as_unit("s").asi8[visible],
+        available_at=dated_close.as_unit("s").asi8[visible],
+    )
+    grouped = frame.groupby(dated_bucket[visible])
+    result = grouped.agg(open=("open", "first"), high=("high", "max"), low=("low", "min"),
+                         close=("close", "last"), volume=("volume", "sum"), source_start=("source_start", "min"),
+                         source_end=("source_end", "max"), available_at=("available_at", "max"))
+    result.index.name = "time"
+    result["is_final"] = result["available_at"] <= as_of.timestamp()
+    return result if include_open else result.loc[result["is_final"]]
+
+
+def aggregate_live_candles(data: pd.DataFrame, timeframe: str, calendar, as_of: datetime) -> pd.DataFrame:
+    """Build the forming live session from its minute observations."""
     columns = [*OHLCV, "source_end", "available_at", "is_final"]
     if data.empty:
         return pd.DataFrame(columns=columns, index=pd.DatetimeIndex([], tz="UTC"))
     minutes = interval_minutes(timeframe)
     index = cast(pd.DatetimeIndex, data.index)
-    seconds = index.as_unit("s").view('i8')
+    seconds = np.asarray(index.as_unit("s"), dtype=np.int64)
     buckets, visible = np.zeros(len(data), dtype=np.int64), np.zeros(len(data), dtype=bool)
     first = calendar.session_bounds(index[0])[0].date()
-    last = index[-1].astimezone(calendar.zone).date()
+    last = cast(datetime, index[-1]).astimezone(calendar.zone).date()
     # Assign integer buckets in place. Build one DataFrame, rather than slicing
     # and copying a DataFrame for every trading day and session break.
     for day in calendar._date_range(first, last):
         if not calendar.is_trading_day(day):
             continue
-        periods = ((calendar.session_open(day), calendar.session_close(day)),) if source == "1D" else calendar.trading_periods(day)
-        for opening, closing in periods:
-            if source == "1D" and closing > as_of and not include_open:
-                continue
+        for opening, closing in calendar.trading_periods(day):
             left, right = np.searchsorted(seconds, [int(opening.timestamp()), int(closing.timestamp())])
             if left == right:
                 continue
@@ -79,8 +118,7 @@ def aggregate_candles(data: pd.DataFrame, timeframe: str, calendar, as_of: datet
                 buckets[left:right] = anchor + ((values - anchor) // step) * step
             else:
                 buckets[left:right] = int(calendar.bucket_start(opening, timeframe).timestamp())
-            visible[left:right] = (True if source == "1D" else
-                                   values <= as_of.timestamp() if include_open else values + 60 <= as_of.timestamp())
+            visible[left:right] = values <= as_of.timestamp()
     if not visible.any():
         return pd.DataFrame(columns=columns, index=pd.DatetimeIndex([], tz="UTC"))
     # Group by the bucket array itself: a previously aggregated source may have
@@ -93,14 +131,14 @@ def aggregate_candles(data: pd.DataFrame, timeframe: str, calendar, as_of: datet
     frame["available_at"] = [int(calendar.candle_close(stamp.to_pydatetime(), timeframe).timestamp())
                              for stamp in cast(pd.DatetimeIndex, frame.index)]
     frame["is_final"] = frame["available_at"] <= as_of.timestamp()
-    return frame if include_open else frame.loc[frame["is_final"]]
+    return frame
 
 
 def build_frames(sources: dict[str, pd.DataFrame], timeframes: frozenset[str], calendar,
                  as_of: datetime) -> dict[str, pd.DataFrame]:
     """Pure calculation entry point; no database, provider or cache access."""
-    return {tf: aggregate_candles(sources[source_timeframe(tf)], tf, calendar, as_of,
-                                 source=source_timeframe(tf)).loc[:, list(OHLCV)]
+    return {tf: observed_candles(sources[source_timeframe(tf)], tf, calendar.zone, as_of,
+                                source=source_timeframe(tf))
             for tf in sorted(timeframes) if source_timeframe(tf) in sources}
 
 
@@ -134,9 +172,13 @@ def read_source_data(request: HistoryRequest) -> tuple[pd.DataFrame, float]:
         time__gte=request.start, time__lt=request.end,
     ).order_by("time").values_list("time", *OHLCV, "updated_at")
     frame = pd.DataFrame.from_records(queryset.iterator(chunk_size=10000), columns=["time", *OHLCV, "updated_at"])
-    updates = frame.pop("updated_at")
-    updated_at = updates.max().timestamp() if not frame.empty else 0
+    updated_at = frame["updated_at"].max().timestamp() if not frame.empty else 0
     frame.index = pd.DatetimeIndex(pd.to_datetime(frame.pop("time"), utc=True), name="time")
+    if request.timeframe == "1D":
+        local_dates = frame.index.tz_convert(request.calendar.zone).normalize()
+        frame = (frame.assign(local_date=local_dates).sort_values("updated_at", kind="stable")
+                 .drop_duplicates("local_date", keep="last").drop(columns="local_date").sort_index())
+    frame = frame.drop(columns="updated_at")
     frame = frame.astype({key: "float64" for key in OHLCV[:4]} | {"volume": "int64"})
     return frame, updated_at
 
@@ -144,24 +186,19 @@ def read_source_data(request: HistoryRequest) -> tuple[pd.DataFrame, float]:
 def read_source(request: HistoryRequest) -> CandleBatch:
     """Read source rows with acquisition coverage for historical/analytical callers."""
     from .history import completed_request, missing_history, data_revision
-    from .models import HistoryCoverage
-    from django.conf import settings
 
     request = completed_request(request)
     frame, updated_at = read_source_data(request)
     gaps = missing_history(request)
-    expected = request.calendar.source_count(request.timeframe, request.start, request.end)
-    rejected = {stamp for notes in HistoryCoverage.objects.filter(instrument=request.instrument,
-        provider=settings.MARKET_DATA_PROVIDER, timeframe=request.timeframe,
-        start__lt=request.end, end__gt=request.start).exclude(rejected_times=[]).values_list('rejected_times', flat=True)
-        for stamp in notes if request.start.timestamp() <= stamp < request.end.timestamp()}
+    index = cast(pd.DatetimeIndex, frame.index)
     quality = {
         "source_timeframe": request.timeframe, "complete": not gaps,
-        "available_count": len(frame), "expected_count": expected,
-        "missing_count": max(0, expected - len(frame)), "sparse": len(frame) < expected,
+        "available_count": len(frame),
+        "observed_days": index.tz_convert(request.calendar.zone).normalize().nunique(),
+        "first_candle": index[0].isoformat() if len(index) else None,
+        "last_candle": index[-1].isoformat() if len(index) else None,
         "pending_ranges": [[left.isoformat(), right.isoformat()] for left, right in gaps],
         "revision": data_revision(request.instrument.sym_ticker), "updated_at": updated_at, "empty": frame.empty,
-        'rejected_count': len(rejected), 'rejected_times': sorted(rejected),
     }
     return CandleBatch(frame, quality)
 
@@ -174,23 +211,21 @@ def read_candles(request: CandleRequest) -> CandleBatch:
     from .history import data_revision
 
     calendar = request.calendar
-    calendar.load_holidays(request.start.astimezone(calendar.zone).date() - timedelta(days=7),
-                           request.end.astimezone(calendar.zone).date() + timedelta(days=31))
     revision = data_revision(request.instrument.sym_ticker)
     # Historical reads only see completed source minutes. Active observations are
     # published separately, so repeated chart opens share a stable read window.
     source = source_timeframe(request.timeframe)
     as_of = min(request.end, django_timezone.now())
-    end = max(request.start, datetime.fromtimestamp(calendar.completed_horizon(source, as_of), as_of.tzinfo))
+    end = max(request.start, as_of)
     identity = (settings.MARKET_DATA_PROVIDER, request.instrument.sym_ticker, request.timeframe, request.start.isoformat(),
-                end.isoformat(), request.limit, request.include_open, revision, calendar.signature)
-    key = "marketdata:candles:" + hashlib.sha256(repr(identity).encode()).hexdigest()
+                end.replace(second=0, microsecond=0).isoformat(), request.limit, request.include_open, revision, calendar.timezone_name)
+    key = "marketdata:candles:observed:" + hashlib.sha256(repr(identity).encode()).hexdigest()
     stored = cache.get(key)
     if stored is not None:
         return stored
     batch = read_source(HistoryRequest(request.instrument, source, request.start, max(request.start, end), calendar))
-    batch.frame = aggregate_candles(batch.frame, request.timeframe, calendar, end, source=source,
-                                    include_open=request.include_open)
+    batch.frame = observed_candles(batch.frame, request.timeframe, calendar.zone, end, source=source,
+                                   include_open=request.include_open)
     if request.limit:
         batch.frame = batch.frame.tail(request.limit)
     # Provider writes change the revision. Briefly cache pending/empty reads too.
@@ -198,9 +233,12 @@ def read_candles(request: CandleRequest) -> CandleBatch:
     return batch
 
 
-def prepare_frames(instrument, timeframes: frozenset[str], windows: dict, calendar, *, on_progress: Callable[[float, str], None] | None = None):
+def prepare_frames(instrument, timeframes: frozenset[str], windows: dict, calendar, *,
+                   on_progress: Callable[[float, str], None] | None = None,
+                   skip_acquire: bool = False):
     """Prepare each source once; callers supply requirements rather than rule JSON."""
     from .history import ensure_history
+    from django.utils import timezone as django_timezone
 
     sources, quality = {}, {}
     for index, (source, (start, end)) in enumerate(sorted(windows.items())):
@@ -209,13 +247,17 @@ def prepare_frames(instrument, timeframes: frozenset[str], windows: dict, calend
                 on_progress((index + 0.8 * fraction) / len(windows), message)
 
         request = HistoryRequest(instrument, source, start, end, calendar)
-        result = ensure_history(request, on_progress=report if on_progress else None)
+        if skip_acquire:
+            fetched, err, retryable, complete_flag = 0, "", False, True
+        else:
+            result = ensure_history(request, on_progress=report if on_progress else None)
+            fetched, err, retryable, complete_flag = result.fetched, result.error, result.retryable, result.complete
         report(1, f'Reading confirmed {source} candles for {instrument.sym_ticker}...')
         batch = read_source(request)
         sources[source] = batch.frame
-        quality[source] = {**batch.quality, "fetched": result.fetched, "error": result.error, "retryable": result.retryable,
-                           "complete": result.complete and batch.quality["complete"]}
-    as_of = max(end for _, end in windows.values())
+        quality[source] = {**batch.quality, "fetched": fetched, "error": err, "retryable": retryable,
+                           "complete": complete_flag and batch.quality["complete"]}
+    as_of = min(max(end for _, end in windows.values()), django_timezone.now())
     if on_progress:
         on_progress(1, f'Building strategy candle timeframes for {instrument.sym_ticker}...')
     frames = build_frames(sources, timeframes, calendar, as_of)

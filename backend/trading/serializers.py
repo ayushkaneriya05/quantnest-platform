@@ -66,15 +66,15 @@ class AccountSerializer(serializers.ModelSerializer):
             self.fields['charge_profile'].queryset = BrokerChargeProfile.objects.filter(user=request.user)
 
     @transaction.atomic
-    def update(self, instance, data):
+    def update(self, instance, validated_data):
         from common.enums import ExecutionMode, ExecutionCommandType
         from execution.repository import enqueue
         account = Account.objects.select_for_update().get(pk=instance.pk)
-        if any(key in data and data[key] != getattr(account, key)
+        if any(key in validated_data and validated_data[key] != getattr(account, key)
                for key in ('futures_margin_pct', 'short_option_margin_pct')):
             if Order.objects.filter(account=account, status=TerminalOrderStatus.OPEN).exists():
                 raise serializers.ValidationError('Finish working orders before changing margin settings.')
-        changes = {key: value.pk if key == 'charge_profile' and value else value for key, value in data.items()}
+        changes = {key: value.pk if key == 'charge_profile' and value else value for key, value in validated_data.items()}
         enqueue(ExecutionMode.TERMINAL, account.pk, ExecutionCommandType.REFRESH, {'terminal_changes': changes})
         return account
 
@@ -88,15 +88,16 @@ class PositionSerializer(serializers.ModelSerializer):
         read_only_fields = ['quantity', 'average_price', 'settled_pnl']
 
     @transaction.atomic
-    def update(self, instance, data):
+    def update(self, instance, validated_data):
         from common.enums import ExecutionMode, ExecutionCommandType
         from execution.repository import enqueue
         position = Position.objects.select_for_update().get(pk=instance.pk)
-        enqueue(ExecutionMode.TERMINAL, position.account_id, ExecutionCommandType.PROTECT, {
-            'instrument_id': position.instrument_id,
-            'stop': data.get('stop_loss', position.stop_loss),
-            'target': data.get('take_profit', position.take_profit),
-        })
+        payload = {'instrument_id': position.instrument_id}
+        if 'stop_loss' in validated_data:
+            payload['stop'] = validated_data['stop_loss']
+        if 'take_profit' in validated_data:
+            payload['target'] = validated_data['take_profit']
+        enqueue(ExecutionMode.TERMINAL, position.account_id, ExecutionCommandType.PROTECT, payload)
         return position
 
 
@@ -136,20 +137,20 @@ class OrderSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError('Instrument and side are required.')
         return attrs
 
-    def create(self, data):
+    def create(self, validated_data):
         try:
-            return TradingOrderService.create_order(self.context['request'].user, data)
+            return TradingOrderService.create_order(self.context['request'].user, validated_data)
         except ValueError as exc:
             raise serializers.ValidationError(str(exc)) from None
 
     @transaction.atomic
-    def update(self, instance, data):
+    def update(self, instance, validated_data):
         from common.enums import ExecutionMode, ExecutionCommandType
         from execution.repository import enqueue
         order = Order.objects.select_for_update().get(pk=instance.pk)
         if order.status != TerminalOrderStatus.OPEN:
             raise serializers.ValidationError('Only working orders can be modified.')
-        changes = {('trigger' if key == 'trigger_price' else key): value for key, value in data.items()}
+        changes = {('trigger' if key == 'trigger_price' else key): value for key, value in validated_data.items()}
         enqueue(ExecutionMode.TERMINAL, order.account_id, ExecutionCommandType.AMEND,
             {'identity': str(order.request_id), 'instrument_id': order.instrument_id, 'changes': changes})
         return order
@@ -173,5 +174,6 @@ class ClosedPositionLogSerializer(serializers.ModelSerializer):
     class Meta:
         model = ClosedPositionLog
         fields = ['id', 'account', 'instrument', 'side', 'quantity', 'entry_price', 'exit_price',
-                  'realized_pnl', 'gross_pnl', 'recorded_charges', 'entry_time', 'exit_time', 'exit_reason']
+                  'realized_pnl', 'gross_pnl', 'recorded_charges', 'charges_breakdown',
+                  'entry_time', 'exit_time', 'exit_reason']
         read_only_fields = fields

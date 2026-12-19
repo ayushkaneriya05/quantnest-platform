@@ -4,7 +4,7 @@ import { chartTooltipProps } from "@/shared/lib/chartTheme";
 import { useCallback, useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { Download, Sparkles, BookOpen } from "lucide-react";
-import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, Cell } from "recharts";
+import { AreaChart, Area, BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, Cell } from "recharts";
 import { Button } from "@/shared/components/ui/button";
 import { Checkbox } from "@/shared/components/ui/checkbox";
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/shared/components/ui/dialog";
@@ -66,7 +66,16 @@ export default function PerformanceReports() {
   </>, [filters, update, busy, loading, error, summary?.closes, exportCsv, reload]);
   useSetPageActions(actions);
 
-  const chart = (report?.daily || []).map((row) => ({ ...row, realized_pnl: Number(row.realized_pnl) }));
+  const chart = useMemo(() => {
+    let peak = 0;
+    return (report?.daily || []).map((row) => {
+      const realized = Number(row.realized_pnl || 0);
+      const cumulative = Number(row.cumulative_pnl || 0);
+      if (cumulative > peak) peak = cumulative;
+      const drawdown = cumulative - peak;
+      return { ...row, realized_pnl: realized, cumulative_pnl: cumulative, realized_drawdown: drawdown };
+    });
+  }, [report?.daily]);
   return <div className="page-content">
     <div className="xl:hidden"><SourceTabs source={filters.source} onChange={(source) => update({ source })} /></div>
     <ReviewFilters filters={filters} onChange={update} />
@@ -81,24 +90,43 @@ export default function PerformanceReports() {
     </div>
     <section aria-label="Additional report metrics" className="grid gap-3 rounded-xl border border-border bg-background/60 p-3 sm:grid-cols-3">
       <div><p className="text-xs text-muted-foreground">Average P&L per close</p><p className="mt-1 font-semibold tabular-nums">{loading ? "—" : displayMoney(summary?.average_pnl)}</p></div>
-      <div><p className="text-xs text-muted-foreground">Recorded charges</p><p className="mt-1 font-semibold tabular-nums">{loading ? "—" : displayMoney(summary?.recorded_charges)}</p><p className="mt-1 text-[11px] text-muted-foreground">{filters.source === "PAPER" ? "Simulated brokerage and taxes" : "Unavailable for this execution source"}</p></div>
+      <div><p className="text-xs text-muted-foreground">Recorded charges</p><p className="mt-1 font-semibold tabular-nums">{loading ? "—" : displayMoney(summary?.recorded_charges)}</p><p className="mt-1 text-[11px] text-muted-foreground">{["PAPER", "TERMINAL"].includes(filters.source) ? "Simulated brokerage and taxes" : "Unavailable for this execution source"}</p></div>
       <div><p className="text-xs text-muted-foreground">Current unrealized P&L</p><p className={`mt-1 font-semibold tabular-nums ${pnlTone(unrealized)}`}>{loading ? "—" : displayMoney(unrealized)}</p>
         {positions.count != null && <p className="mt-1 text-[11px] leading-4 text-muted-foreground">{positions.count} open positions · before exit costs · {positions.unpriced_positions ? `${positions.unpriced_positions} awaiting price data` : positions.oldest_quote_at ? `oldest quote ${formatDateTime(positions.oldest_quote_at)}` : "no open exposure"}. Separate from the selected close-date period.</p>}
       </div>
     </section>
-    <section className="rounded-xl border border-border bg-background/60 p-3">
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div><h2 className="font-semibold">Daily realized P&L</h2><p className="mt-1 text-xs text-muted-foreground">Grouped by close date · excludes open positions and cash transfers</p></div>
-        <Link to={journalUrl} className="flex items-center gap-1.5 text-xs text-foreground hover:text-foreground"><BookOpen size={14} />Review closes in journal</Link>
-      </div>
-      <div className="mt-3 h-64">{chart.length ? <ResponsiveContainer width="100%" height="100%"><BarChart data={chart}>
-        <CartesianGrid vertical={false} stroke="hsl(var(--chart-grid))" strokeDasharray="3 3" />
-        <XAxis dataKey="date" stroke="hsl(var(--muted-foreground))" fontSize={11} minTickGap={40} />
-        <YAxis stroke="hsl(var(--muted-foreground))" fontSize={11} tickFormatter={displayNumber} />
-        <Tooltip formatter={(value) => [displayMoney(value), "Realized P&L"]} {...chartTooltipProps} />
-        <Bar dataKey="realized_pnl" radius={[3, 3, 0, 0]}>{chart.map((row) => <Cell key={row.date} fill={row.realized_pnl < 0 ? "hsl(var(--loss))" : "hsl(var(--success))"} />)}</Bar>
-      </BarChart></ResponsiveContainer> : <div className="flex h-full items-center justify-center text-sm text-muted-foreground">{loading ? "Calculating report…" : "No closes in this period."}</div>}</div>
-    </section>
+    <div className="grid gap-3 xl:grid-cols-2">
+      <section className="rounded-xl border border-border bg-background/60 p-3">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div><h2 className="font-semibold">Daily realized P&amp;L</h2><p className="mt-1 text-xs text-muted-foreground">Grouped by close date · excludes open positions and cash transfers</p></div>
+          <Link to={journalUrl} className="flex items-center gap-1.5 text-xs text-foreground hover:text-foreground"><BookOpen size={14} />Review closes in journal</Link>
+        </div>
+        <div className="mt-3 h-64">{chart.length ? <ResponsiveContainer width="100%" height="100%"><BarChart data={chart}>
+          <CartesianGrid vertical={false} stroke="hsl(var(--chart-grid))" strokeDasharray="3 3" />
+          <XAxis dataKey="date" stroke="hsl(var(--muted-foreground))" fontSize={11} minTickGap={40} />
+          <YAxis stroke="hsl(var(--muted-foreground))" fontSize={11} tickFormatter={displayNumber} />
+          <Tooltip formatter={(value) => [displayMoney(value), "Realized P&L"]} {...chartTooltipProps} />
+          <Bar dataKey="realized_pnl" radius={[3, 3, 0, 0]}>{chart.map((row) => <Cell key={row.date} fill={row.realized_pnl < 0 ? "hsl(var(--loss))" : "hsl(var(--success))"} />)}</Bar>
+        </BarChart></ResponsiveContainer> : <div className="flex h-full items-center justify-center text-sm text-muted-foreground">{loading ? "Calculating report…" : "No closes in this period."}</div>}</div>
+      </section>
+      <section className="rounded-xl border border-border bg-background/60 p-3">
+        <div>
+          <h2 className="font-semibold">Cumulative realized P&amp;L &amp; drawdown</h2>
+          <p className="mt-1 text-xs text-muted-foreground">Closed-trade cumulative curve and realized peak-to-trough drawdown</p>
+        </div>
+        <div className="mt-3 h-64">{chart.length ? <ResponsiveContainer width="100%" height="100%"><AreaChart data={chart}>
+          <CartesianGrid vertical={false} stroke="hsl(var(--chart-grid))" strokeDasharray="3 3" />
+          <XAxis dataKey="date" stroke="hsl(var(--muted-foreground))" fontSize={11} minTickGap={40} />
+          <YAxis stroke="hsl(var(--muted-foreground))" fontSize={11} tickFormatter={displayNumber} />
+          <Tooltip
+            formatter={(value, name) => [displayMoney(value), name === "cumulative_pnl" ? "Cumulative P&L" : "Realized Drawdown"]}
+            {...chartTooltipProps}
+          />
+          <Area type="monotone" dataKey="cumulative_pnl" stroke="hsl(var(--brand))" fill="hsl(var(--brand) / 0.14)" strokeWidth={2} />
+          <Area type="monotone" dataKey="realized_drawdown" stroke="hsl(var(--loss))" fill="hsl(var(--loss) / 0.12)" strokeWidth={1.5} />
+        </AreaChart></ResponsiveContainer> : <div className="flex h-full items-center justify-center text-sm text-muted-foreground">{loading ? "Calculating report…" : "No closes in this period."}</div>}</div>
+      </section>
+    </div>
     <div className={`grid gap-3 ${filters.source !== "TERMINAL" ? "lg:grid-cols-2" : ""}`}>
       {[
         ["Instrument breakdown", report?.instruments, "symbol"],

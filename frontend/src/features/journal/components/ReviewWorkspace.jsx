@@ -52,7 +52,7 @@ export function MetricCard({ label, value, hint, tone = "text-foreground" }) {
 }
 MetricCard.propTypes = { label: PropTypes.string.isRequired, value: PropTypes.node, hint: PropTypes.string, tone: PropTypes.string };
 
-export function TradeTable({ trades, page, onPage, onPageSize, onReview, loading }) {
+export function TradeTable({ trades, page, pageSize = 20, onPage, onPageSize, onReview, loading }) {
   return <section className="overflow-hidden rounded-2xl border border-border bg-background/60">
     <div className="flex items-center justify-between border-b border-border px-5 py-3"><h2 className="font-semibold">Recorded closes</h2><span className="text-xs text-muted-foreground">{trades?.count || 0} records</span></div>
     <Table><TableHeader><TableRow><TableHead>Instrument / account</TableHead><TableHead>Entry → exit</TableHead><TableHead>Qty / side</TableHead><TableHead>Prices</TableHead><TableHead>Realized P&L</TableHead><TableHead>Charges</TableHead><TableHead>Review</TableHead></TableRow></TableHeader>
@@ -66,7 +66,7 @@ export function TradeTable({ trades, page, onPage, onPageSize, onReview, loading
         <TableCell><Button size="sm" variant={trade.review ? "outline" : "secondary"} onClick={() => onReview(trade)}>{trade.review ? "View review" : "Review"}</Button></TableCell>
       </TableRow>)}</TableBody>
     </Table>
-    <Pagination {...trades} page={page} loading={loading} onPageChange={onPage} onPageSizeChange={onPageSize} label="Journal close pages" />
+    <Pagination {...trades} page={page} pageSize={pageSize} loading={loading} onPageChange={onPage} onPageSizeChange={onPageSize} label="Journal close pages" />
   </section>;
 }
-TradeTable.propTypes = { trades: PropTypes.object, page: PropTypes.number.isRequired, onPage: PropTypes.func.isRequired, onPageSize: PropTypes.func, onReview: PropTypes.func.isRequired, loading: PropTypes.bool };
+TradeTable.propTypes = { trades: PropTypes.object, page: PropTypes.number.isRequired, pageSize: PropTypes.number, onPage: PropTypes.func.isRequired, onPageSize: PropTypes.func, onReview: PropTypes.func.isRequired, loading: PropTypes.bool };

@@ -88,6 +88,7 @@ class MarketObservationClient:
         self.socket = None
         self._connected = threading.Event()
         self._connected_at = 0.0
+        self._last_tick_at = 0.0
         self._generation = uuid.uuid4().hex
         self._subscribed_symbols, self._invalid_symbols = set(), set()
         self._pending = None
@@ -97,15 +98,20 @@ class MarketObservationClient:
         self._targets, self._rejected, self._prepared, self._markers = {}, {}, {}, {}
         self._browser_symbols = set()
         self._retry_history, self._calendars = {}, {}
+        self._history_padding: dict[str, dict[str, int]] = {}
         self._state_lock = threading.RLock()
         self._publication_lock, self._publications = threading.Lock(), {}
+        self._chart_lock, self._pending_charts = threading.Lock(), set()
+        self._chart_wakeup = threading.Event()
         self.shm_managers, self.daily_managers, self._shm_locks = {}, {}, {}
         self._sync_thread = self._history_thread = None
         self._sync_stop, self._sync_wakeup, self._history_wakeup = threading.Event(), threading.Event(), threading.Event()
         from .charts import LiveChartPublisher
         self._chart_publisher = LiveChartPublisher()
         self._publisher = threading.Thread(target=self._publish_quotes, name="quote-publisher", daemon=True)
+        self._chart_thread = threading.Thread(target=self._publish_charts_loop, name="chart-publisher", daemon=True)
         self._publisher.start()
+        self._chart_thread.start()
 
     def connect(self):
         raise NotImplementedError
@@ -133,6 +139,7 @@ class MarketObservationClient:
             self._markers.clear()
             self._next_demand = 0
             self._connected_at = time.time()
+            self._last_tick_at = time.monotonic()
             self._connected.set()
         self._sync_wakeup.set()
 
@@ -243,7 +250,7 @@ class MarketObservationClient:
         if daily is not None:
             daily.close()
         with self._state_lock:
-            for values in (self._prepared, self._markers, self._retry_history, self._calendars):
+            for values in (self._prepared, self._markers, self._retry_history, self._calendars, self._history_padding):
                 values.pop(symbol, None)
 
     def sync_subscriptions(self):
@@ -252,10 +259,25 @@ class MarketObservationClient:
             return
         revision = runtime_redis().get(LiveMarketDataRegistry.key("demand_revision"))
         if time.monotonic() >= self._next_demand or revision != self._demand_revision:
-            self._targets, self._rejected, self._browser_symbols = LiveMarketDataRegistry.resolve_demand(
+            new_targets, new_rejected, new_browser = LiveMarketDataRegistry.resolve_demand(
                 self._subscribed_symbols, self._invalid_symbols)
+            with self._state_lock:
+                self._targets, self._rejected, self._browser_symbols = new_targets, new_rejected, new_browser
             self._demand_revision, self._next_demand = revision, time.monotonic() + 15
-        targets = {symbol: depths for symbol, depths in self._targets.items() if symbol not in self._invalid_symbols}
+        # Silent-stall watchdog: if connected with active subscriptions and no ticks arrive for 120s
+        # during an active session, force a clean reconnect instead of hanging silently.
+        if self._subscribed_symbols and self._last_tick_at > 0 and (time.monotonic() - self._last_tick_at) > 120.0:
+            now_utc = datetime.now(timezone.utc)
+            any_open = any(cal.is_open(now_utc) for _, _, cal in tuple(self._calendars.values()))
+            if any_open:
+                logger.warning("Market feed silent for >120s while market is open; forcing reconnect")
+                self._last_tick_at = time.monotonic()
+                self.mark_disconnected()
+                self.disconnect()
+                self.connect()
+                return
+        with self._state_lock:
+            targets = {symbol: depths for symbol, depths in self._targets.items() if symbol not in self._invalid_symbols}
         for symbol, depths in targets.items():
             with self._symbol_lock(symbol):
                 if not depths:
@@ -270,8 +292,10 @@ class MarketObservationClient:
             self._targets = targets
         for symbol in set(self.shm_managers) - targets.keys():
             with self._symbol_lock(symbol):
-                self.shm_managers.pop(symbol).close()
+                self.shm_managers.pop(symbol).unlink()
                 self._discard_history(symbol)
+            with self._state_lock:
+                self._shm_locks.pop(symbol, None)
         with self._state_lock:
             pending = self._pending
         if pending and time.monotonic() >= pending[2]:
@@ -357,7 +381,12 @@ class MarketObservationClient:
                     with self._state_lock:
                         if not self._connected.is_set() or self._generation != generation:
                             return
-                    start = calendar.warmup_start(now, depth, source=source)
+                    # Coverage can include intervals with no trades. Extend the
+                    # acquisition only when the covered window has too few bars.
+                    step = 1 if source == "1D" else max(1, calendar.session_minutes)
+                    padding_limit = max(depth, 2 * step)
+                    padding = min(padding_limit, self._history_padding.get(symbol, {}).get(source, 0))
+                    start = calendar.warmup_start(now, depth + padding, source=source)
                     request = HistoryRequest(instrument, source, start, now, calendar)
                     if acquire:
                         result = ensure_history(request, max_requests=1)
@@ -371,14 +400,24 @@ class MarketObservationClient:
                     # Acquisition above proves coverage. Buffer publication only
                     # needs confirmed rows, not analytical coverage/rejection stats.
                     frame, _ = read_source_data(completed_request(request))
-                    if frame.empty:
-                        raise ValueError(f"No completed {source} observations are available.")
                     if len(frame) < depth:
+                        if padding < padding_limit:
+                            with self._state_lock:
+                                if self._generation != generation or self._targets.get(symbol) != required:
+                                    break
+                                self._history_padding.setdefault(symbol, {})[source] = min(
+                                    padding_limit, padding + max(step, depth - len(frame)),
+                                )
+                                self._markers.pop(symbol, None)
+                            retry_delay = 5
                         raise ValueError(f"Insufficient completed {source} history: {len(frame)} available; {depth} required.")
                     frame = frame.tail(depth)
-                    through[source] = frame.index[-1].timestamp()
+                    seconds = np.asarray(cast(pd.DatetimeIndex, frame.index).as_unit("s"), dtype=np.int64)
+                    through[source] = float(seconds[-1])
                     prepared[source] = np.column_stack((
-                        frame.loc[:, list(OHLCV)].to_numpy(dtype=float), cast(pd.DatetimeIndex, frame.index).as_unit("s").view('i8')))
+                        frame.loc[:, list(OHLCV)].to_numpy(dtype=float), seconds))
+                if len(prepared) != len(required):
+                    continue
                 with self._symbol_lock(symbol):
                     with self._state_lock:
                         if self._sync_stop.is_set() or self._generation != generation or self._targets.get(symbol) != required:
@@ -390,7 +429,7 @@ class MarketObservationClient:
                             buffer = SharedMemoryManager(symbol, source, max_size=max(500, required[source] + 500), create=True)
                             managers[symbol] = buffer
                         if buffer.max_size < required[source]:
-                            raise ValueError(f"Increase {symbol} {source} buffer capacity to {required[source]}.")
+                            buffer.resize(required[source] + 500)
                         buffer.replace_history(rows)
                     if "1D" not in required:
                         old_daily = self.daily_managers.pop(symbol, None)
@@ -427,13 +466,14 @@ class MarketObservationClient:
         self._sync_stop.set()
         self._sync_wakeup.set()
         self._history_wakeup.set()
+        self._chart_wakeup.set()
         self.mark_disconnected()
         self._publish_state()
         try:
             self.disconnect()
         except Exception:
             logger.exception("Could not close the market-data socket")
-        for thread in (self._sync_thread, self._history_thread, self._publisher):
+        for thread in (self._sync_thread, self._history_thread, self._publisher, self._chart_thread):
             if thread and thread.is_alive():
                 thread.join(timeout=5)
         for symbol in tuple(self.shm_managers):
@@ -455,6 +495,7 @@ class MarketObservationClient:
                 received_time=received_time)
             if not sequence:
                 return
+        self._last_tick_at = time.monotonic()
         with self._publication_lock:
             self._publications[symbol] = quote
 
@@ -465,18 +506,47 @@ class MarketObservationClient:
             return market.get_latest_data(lookback or None) if market else np.empty((0, 6))
 
     def _publish_quotes(self):
-        from .quotes import publish_quote
+        from .quotes import publish_quotes_batch
         while not self._sync_stop.is_set():
             with self._publication_lock:
                 quotes, self._publications = self._publications, {}
-            for symbol, quote in quotes.items():
+            if quotes:
                 try:
-                    payload = publish_quote(symbol, quote)
-                    # Valuations retain the latest quote even with no browser open.
-                    # Execution-only symbols need no Channels fanout or chart work.
-                    if symbol in self._browser_symbols:
-                        MarketDataStreamer.publish(MarketDataStreamer.symbol_group(symbol), {"type": "tick", "data": payload})
-                        self._chart_publisher.publish(symbol, self.read_observations)
+                    payloads = publish_quotes_batch(quotes)
                 except Exception:
-                    logger.exception("Quote publication failed symbol=%s", symbol)
+                    logger.exception("Batch quote publication failed count=%d", len(quotes))
+                    payloads = {}
+                browser = self._browser_symbols
+                chart_symbols = []
+                for symbol, payload in payloads.items():
+                    if symbol in browser:
+                        MarketDataStreamer.publish(MarketDataStreamer.symbol_group(symbol), {"type": "tick", "data": payload})
+                        chart_symbols.append(symbol)
+                if chart_symbols:
+                    with self._chart_lock:
+                        self._pending_charts.update(chart_symbols)
+                    self._chart_wakeup.set()
             self._sync_stop.wait(0.05)
+
+    def _publish_charts_loop(self):
+        """Decouple chart aggregation/DB rollovers from the 50ms quote-publisher loop."""
+        from django.db import close_old_connections
+        while not self._sync_stop.is_set():
+            self._chart_wakeup.wait(0.25)
+            self._chart_wakeup.clear()
+            with self._chart_lock:
+                symbols = tuple(self._pending_charts)
+                self._pending_charts.clear()
+            if not symbols:
+                continue
+            close_old_connections()
+            try:
+                for symbol in symbols:
+                    if self._sync_stop.is_set():
+                        return
+                    try:
+                        self._chart_publisher.publish(symbol, self.read_observations)
+                    except Exception:
+                        logger.exception("Chart publication failed symbol=%s", symbol)
+            finally:
+                close_old_connections()

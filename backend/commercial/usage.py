@@ -172,7 +172,7 @@ def estimate_backtest_workload(user, config, start_date, end_date, *, policy=Non
     if policy["record_usage"]:
         unit = policy["catalog"].specification["credit_candles"]
         preview.update(credits=max(1, ceil(preview["instrument_candles"] / unit)), credit_candles=unit,
-                       definition=f"One credit per {unit:,} source candles including warmup. The reviewed cost is charged once on success.")
+                       definition=f"One credit per {unit:,} estimated source candles including warmup. The reviewed cost is charged once on success.")
     else:
         preview.update(credits=None, credit_candles=None,
                        definition="Private has no public-plan quotas. Server capacity and execution controls still apply.")
@@ -198,6 +198,15 @@ def reserve_usage(user, feature, key, payload, *, resource, amount=1, estimate_t
         reject_request("idempotency_required", "Provide an Idempotency-Key of up to 160 characters.")
     postpaid = definition.get("pricing") == "reported_tokens"
     if postpaid:
+        # Prevent parallel sessions from bypassing postpaid token quotas when 1 token remains:
+        # enforce at most one active in-flight postpaid reservation per user at a time.
+        if UsageReservation.objects.filter(
+            user=user, resource_type=definition["resource_type"], state="reserved"
+        ).exists():
+            reject_request(
+                "concurrent_research_limit",
+                "Wait for your active AI research run to finish before starting another.",
+            )
         amount = 0  # Admission anchors the period; the answer's actual usage settles later.
     if definition.get("pricing") == "source_candles":
         config = payload["config"]
@@ -329,7 +338,8 @@ def queue_compute_work(task_name, pk):
 
     def submit():
         try:
-            app.send_task(task_name, args=[pk], queue="compute")
+            target_queue = "research" if task_name == "research.start_research" else "compute"
+            app.send_task(task_name, args=[pk], queue=target_queue)
         except Exception as exc:
             logger.exception("Could not submit %s for resource %s", task_name, pk)
             with transaction.atomic():

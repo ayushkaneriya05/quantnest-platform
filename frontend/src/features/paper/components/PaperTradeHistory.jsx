@@ -1,4 +1,5 @@
 import Pagination from "@/shared/components/Pagination";
+import ChargeDetails from "@/shared/components/ChargeDetails";
 import WorkspaceState from "@/shared/components/WorkspaceState";
 import { usePagination, useQueryState } from "@/shared/hooks/usePagination";
 import PageTabs from "@/shared/components/PageTabs";
@@ -22,7 +23,8 @@ import { useNotifications } from "@/shared/hooks/useNotifications";
 import { usePaperTradingUpdate } from "@/shared/hooks/usePaperTradingWebSocket";
 import { formatCurrency, formatDateTime, formatNumber } from "@/shared/utils/formatters";
 
-const totalCharges = (trade) => Number(trade.charges_breakdown?.total ?? trade.charges_json?.total_charges ?? 0);
+const totalCharges = (trade) => Number(trade.charges_json?.total_charges
+  ?? (Number(trade.brokerage ?? 0) + Number(trade.taxes ?? 0)));
 
 export default function PaperTradeHistory({ selectedAccountId, refreshKey = 0 }) {
   const fetchData = useStableCallback(async () => {
@@ -61,7 +63,11 @@ export default function PaperTradeHistory({ selectedAccountId, refreshKey = 0 })
     pnlMode === "net" ? Number(trade.net_pnl || 0) : Number(trade.net_pnl || 0) + totalCharges(trade), [pnlMode]);
 
   const displayPnlPercent = (trade) => {
-    const entryValue = Number(trade.entry_price || 0) * Number(trade.quantity || 0);
+    if (pnlMode === "net" && trade.pnl_pct != null && Number.isFinite(Number(trade.pnl_pct))) {
+      return Number(trade.pnl_pct);
+    }
+    const mult = Number(trade.qty_multiplier || 1);
+    const entryValue = Number(trade.entry_price || 0) * Number(trade.quantity || 0) * mult;
     return entryValue ? (displayPnl(trade) / entryValue) * 100 : 0;
   };
 
@@ -227,9 +233,7 @@ export default function PaperTradeHistory({ selectedAccountId, refreshKey = 0 })
                     </div>
                     <div className="text-right">
                       <p className="text-[10px] text-muted-foreground uppercase tracking-wider">Charges</p>
-                      <p className="text-foreground text-sm">
-                        {formatCurrency(totalCharges(trade))}
-                      </p>
+                      <ChargeDetails total={totalCharges(trade)} breakdown={trade.charges_json} />
                     </div>
                     <div className="text-right min-w-24">
                       <p

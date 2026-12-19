@@ -20,7 +20,7 @@ def broadcast_notification(notification):
 def broadcast_after_commit(sender, instance, created, **kwargs):
     if created:
         from django.db import transaction
-        transaction.on_commit(lambda: broadcast_notification(instance))
+        transaction.on_commit(lambda: broadcast_notification(instance), robust=True)
 
 
 def _capture_previous_status(sender, instance, **kwargs):
@@ -30,7 +30,7 @@ def _capture_previous_status(sender, instance, **kwargs):
     instance._notification_previous_status = sender.objects.filter(pk=instance.pk).values_list("status", "filled_quantity").first()
 
 
-def _order_status_notification(instance, *, user, module, account_name=None, broker_name=None):
+def _order_status_notification(instance, *, user_id, module, account_name=None, broker_name=None):
     status = instance.status
     if status not in {
         OrderStatus.PLACED,
@@ -71,15 +71,16 @@ def _order_status_notification(instance, *, user, module, account_name=None, bro
         details.append(f"account {account_name}")
     if broker_name:
         details.append(f"broker {broker_name}")
-    strategy = getattr(instance, "strategy", None)
+    strategy_id = getattr(instance, "strategy_id", None)
+    strategy = instance.strategy if strategy_id else None
     if strategy:
         details.append(f"strategy {strategy.name}")
     reason = getattr(instance, "rejection_reason", "") or getattr(instance, "reason", "")
     if status in {OrderStatus.REJECTED, OrderStatus.EXPIRED} and reason:
         details.append(f"reason: {reason}")
 
-    allocation = getattr(instance, "allocation", None)
-    broker_credential = getattr(instance, "broker_credential", None)
+    allocation_id = getattr(instance, "allocation_id", None)
+    broker_credential_id = getattr(instance, "broker_credential_id", None)
     data = {
         "module": module,
         "order_id": str(instance.pk),
@@ -89,15 +90,15 @@ def _order_status_notification(instance, *, user, module, account_name=None, bro
         "quantity": quantity,
         "filled_quantity": filled,
         "average_fill_price": str(price) if price is not None else None,
-        "strategy_id": str(strategy.pk) if strategy else None,
+        "strategy_id": str(strategy_id) if strategy_id else None,
         "strategy_name": strategy.name if strategy else None,
-        "allocation_id": str(allocation.pk) if allocation else None,
-        "broker_credential_id": str(broker_credential.pk) if broker_credential else None,
+        "allocation_id": str(allocation_id) if allocation_id else None,
+        "broker_credential_id": str(broker_credential_id) if broker_credential_id else None,
         "account_id": str(instance.account_id) if module == "paper" else None,
         "session_id": str(instance.session_id) if getattr(instance, "session_id", None) else None,
     }
     NotificationService.notify(
-        user=user,
+        user_id=user_id,
         type=type_by_status[status],
         title=title,
         message=" · ".join(details),
@@ -116,14 +117,19 @@ def notify_live_order_status(sender, instance, created, **kwargs):
     previous = getattr(instance, "_notification_previous_status", None)
     if not created and previous == (instance.status, instance.filled_quantity):
         return
-    credential = getattr(instance, "broker_credential", None)
-    _order_status_notification(
-        instance,
-        user=instance.user,
-        module="live",
-        account_name=getattr(credential, "label", None),
-        broker_name=getattr(credential, "broker_name", None),
-    )
+    from django.db import transaction
+
+    def _dispatch():
+        credential = getattr(instance, "broker_credential", None)
+        _order_status_notification(
+            instance,
+            user_id=instance.user_id,
+            module="live",
+            account_name=getattr(credential, "label", None),
+            broker_name=getattr(credential, "broker_name", None),
+        )
+
+    transaction.on_commit(_dispatch, robust=True)
 
 
 @receiver(pre_save, sender="paper_trading.PaperOrder")
@@ -136,13 +142,18 @@ def notify_paper_order_status(sender, instance, created, **kwargs):
     previous = getattr(instance, "_notification_previous_status", None)
     if not created and previous == (instance.status, instance.filled_quantity):
         return
-    account = instance.account
-    _order_status_notification(
-        instance,
-        user=account.user,
-        module="paper",
-        account_name=getattr(account, "name", None),
-    )
+    from django.db import transaction
+
+    def _dispatch():
+        account = instance.account
+        _order_status_notification(
+            instance,
+            user_id=account.user_id,
+            module="paper",
+            account_name=getattr(account, "name", None),
+        )
+
+    transaction.on_commit(_dispatch, robust=True)
 
 
 @receiver(post_save, sender="live_trading.TradingSession")
@@ -193,16 +204,24 @@ def capture_paper_session_status(sender, instance, **kwargs):
 
 @receiver(post_save, sender="paper_trading.PaperAccount")
 def notify_paper_low_margin(sender, instance, created, **kwargs):
-    if instance.initial_balance <= 0 or instance.margin_available >= instance.initial_balance * Decimal("0.10"):
+    if instance.initial_balance <= 0:
         return
-    NotificationService.notify(
-        user=instance.user,
-        type=NotificationType.CRITICAL,
-        title=f"Low available margin: {instance.name}",
-        message=f"Paper account margin is below 10% of its initial balance ({instance.margin_available} remaining).",
-        data={"account_id": str(instance.pk), "module": "paper"},
-        dedupe_key=f"paper-account-low-margin:{instance.pk}:{instance.updated_at.date().isoformat()}",
-    )
+    from django.db import transaction
+
+    def _check_and_notify():
+        available = instance.margin_available
+        if available >= instance.initial_balance * Decimal("0.10"):
+            return
+        NotificationService.notify(
+            user_id=instance.user_id,
+            type=NotificationType.CRITICAL,
+            title=f"Low available margin: {instance.name}",
+            message=f"Paper account margin is below 10% of its initial balance ({available} remaining).",
+            data={"account_id": str(instance.pk), "module": "paper"},
+            dedupe_key=f"paper-account-low-margin:{instance.pk}:{instance.updated_at.date().isoformat()}",
+        )
+
+    transaction.on_commit(_check_and_notify, robust=True)
 
 
 @receiver(pre_save, sender="strategies.Strategy")

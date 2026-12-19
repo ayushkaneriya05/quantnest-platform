@@ -3,6 +3,7 @@ import api from "./api";
 const BASE_URL = "/brokers";
 
 export const brokersApi = {
+  getCredentials: (params = {}) => api.get(`${BASE_URL}/credentials/`, { params }),
   getCatalog: () => api.get(`${BASE_URL}/credentials/catalog/`),
   configureBroker: (payload) => api.post(`${BASE_URL}/credentials/configure/`, payload),
   connectBroker: (id) => api.post(`${BASE_URL}/credentials/${id}/connect/`),

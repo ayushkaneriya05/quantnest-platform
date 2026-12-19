@@ -202,6 +202,13 @@ installed NSE calendar library. See [initial data setup](../shared/INTEGRATIONS.
 7. In the website, search/add a stock and load its chart. Request older history.
    During its exchange session, check that live prices/candles update.
 
+Run `python infra/development/dev.py status` from the repository root.
+`runtime_writable` checks that execution can access its lock on the shared
+runtime volume. With the feed enabled, check `market_data_connected` separately.
+A value of `0` means disconnected and `null` means the probe was unavailable.
+If the feed logs say it is waiting for authorization, repeat steps 5–6.
+Check pending history and rejected symbols again after connection.
+
 History is acquired on demand. An empty database cannot display an instrument's
 history until an authorized provider fetch succeeds. If the market is closed,
 do not expect new live ticks simply because the feed is connected.

@@ -1,4 +1,7 @@
-from typing import cast
+from datetime import date
+from itertools import chain
+from typing import Any, cast
+from zoneinfo import ZoneInfo
 from rest_framework.request import Request
 from common.validation import validate_value, validate_data
 from common.enums import (
@@ -11,6 +14,8 @@ from rest_framework import generics, status, views
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from common.pagination import StandardPagination
+from common.list_filters import date_range_filter
+from common.costs import get_charges_breakdown
 
 from .models import Account, Position, Order, TradeHistory, ClosedPositionLog, Watchlist
 from .serializers import (
@@ -32,8 +37,6 @@ from .services import (
 
 
 def filter_history_dates(queryset, request, field):
-    from datetime import date, datetime, time, timedelta
-    from zoneinfo import ZoneInfo
     from rest_framework.exceptions import ValidationError
     try:
         start = date.fromisoformat(request.query_params['start_date']) if request.query_params.get('start_date') else None
@@ -42,11 +45,9 @@ def filter_history_dates(queryset, request, field):
         raise ValidationError('Use YYYY-MM-DD for history dates.') from None
     if start and end and end < start:
         raise ValidationError('End date must not precede start date.')
-    if start:
-        queryset = queryset.filter(**{field + '__gte': datetime.combine(start, time.min, ZoneInfo(Timezone.ASIA_KOLKATA))})
-    if end:
-        queryset = queryset.filter(**{field + '__lt': datetime.combine(end + timedelta(days=1), time.min, ZoneInfo(Timezone.ASIA_KOLKATA))})
-    return queryset
+    return queryset.filter(**date_range_filter(
+        field, start_date=start, end_date=end, tz=ZoneInfo(Timezone.ASIA_KOLKATA),
+    ))
 
 # --- Instrument and Watchlist Views ---
 
@@ -54,8 +55,9 @@ class InstrumentSearchView(generics.ListAPIView):
     request: Request
     serializer_class = InstrumentSerializer
     permission_classes = [IsAuthenticated]
+    pagination_class = None
 
-    def get_queryset(self):
+    def get_queryset(self) -> Any:
         from rest_framework import serializers
         class SearchInput(serializers.Serializer):
             q = serializers.CharField(default='', allow_blank=True, max_length=100)
@@ -96,7 +98,7 @@ class WatchlistCollectionView(generics.ListCreateAPIView):
     permission_classes = [IsAuthenticated]
     pagination_class = None
 
-    def get_queryset(self):
+    def get_queryset(self) -> Any:
         return Watchlist.objects.filter(user=self.request.user).prefetch_related('instruments').order_by('id')
 
     def perform_create(self, serializer):
@@ -108,7 +110,7 @@ class WatchlistDetailView(generics.RetrieveUpdateDestroyAPIView):
     serializer_class = WatchlistSerializer
     permission_classes = [IsAuthenticated]
 
-    def get_queryset(self):
+    def get_queryset(self) -> Any:
         return self.Watchlist.objects.filter(user=self.request.user)
 
     def perform_destroy(self, instance):
@@ -123,15 +125,31 @@ class AccountView(generics.RetrieveUpdateAPIView):
     serializer_class = AccountSerializer
     permission_classes = [IsAuthenticated]
 
-    def get_object(self):
+    def get_object(self) -> Any:
         return TradingAccountService.get_or_create_account(self.request.user)
+
+
+class AccountChargesView(views.APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        # Read the lifetime total and its saved breakdowns in one DB snapshot.
+        # The history scan runs only when the account charge details are opened.
+        records = Account.objects.filter(user=request.user).values_list(
+            'charges_paid', 'closed_positions__charges_breakdown',
+        ).iterator(chunk_size=1000)
+        total, first_breakdown = next(records, (0, {}))
+        breakdown = get_charges_breakdown(chain(
+            (first_breakdown,), (details for _, details in records),
+        ))
+        return Response({'total': str(total), 'breakdown': breakdown})
 
 
 class PositionView(generics.ListAPIView):
     serializer_class = PositionSerializer
     permission_classes = [IsAuthenticated]
 
-    def get_queryset(self):
+    def get_queryset(self) -> Any:
         account = TradingAccountService.get_or_create_account(self.request.user)
         return Position.objects.filter(account=account).select_related('instrument').order_by('id')
 
@@ -140,7 +158,7 @@ class PositionDetailView(generics.RetrieveUpdateAPIView):
     permission_classes = [IsAuthenticated]
     lookup_field = 'id'
 
-    def get_queryset(self):
+    def get_queryset(self) -> Any:
         account = TradingAccountService.get_or_create_account(self.request.user)
         return Position.objects.filter(account=account).select_related('instrument')
 
@@ -183,19 +201,30 @@ class CancelOrdersView(views.APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
+        from django.db import transaction
         from rest_framework import serializers
+        from common.enums import ExecutionCommandType, ExecutionMode
+        from execution.repository import enqueue
 
         class CancelInput(serializers.Serializer):
             ids = serializers.ListField(child=serializers.IntegerField(min_value=1), max_length=1000)
 
         data = CancelInput(data=request.data)
         values = validate_data(data)
-        orders = Order.objects.filter(account__user=request.user, pk__in=values['ids'], status=TerminalOrderStatus.OPEN)
-        count = 0
-        for order in orders:
-            TradingOrderService.cancel_order(order)
-            count += 1
-        return Response({'cancelled': count})
+        with transaction.atomic():
+            orders = list(
+                Order.objects.select_for_update()
+                .filter(account__user=request.user, pk__in=values['ids'], status=TerminalOrderStatus.OPEN)
+                .only("id", "account_id", "request_id", "status")
+            )
+            for order in orders:
+                enqueue(
+                    ExecutionMode.TERMINAL,
+                    order.account_id,
+                    ExecutionCommandType.CANCEL,
+                    {'identity': str(order.request_id)},
+                )
+        return Response({'cancelled': len(orders)})
 
 
 class OrderPreviewView(views.APIView):
@@ -234,7 +263,7 @@ class OrderView(generics.ListCreateAPIView):
     permission_classes = [IsAuthenticated]
     pagination_class = StandardPagination
 
-    def get_queryset(self):
+    def get_queryset(self) -> Any:
         account = TradingAccountService.get_or_create_account(self.request.user)
         queryset = Order.objects.filter(account=account).select_related('instrument').order_by('-created_at', '-pk')
         
@@ -256,7 +285,7 @@ class OrderDetailView(generics.RetrieveUpdateDestroyAPIView):
     permission_classes = [IsAuthenticated]
     lookup_field = 'id'
 
-    def get_queryset(self):
+    def get_queryset(self) -> Any:
         account = TradingAccountService.get_or_create_account(self.request.user)
         return Order.objects.filter(account=account, status=TerminalOrderStatus.OPEN).select_related('instrument')
 
@@ -269,7 +298,7 @@ class TradeHistoryView(generics.ListAPIView):
     permission_classes = [IsAuthenticated]
     pagination_class = StandardPagination
 
-    def get_queryset(self):
+    def get_queryset(self) -> Any:
         account = TradingAccountService.get_or_create_account(self.request.user)
         queryset = TradeHistory.objects.filter(order__account=account).select_related('order', 'order__instrument').order_by('-timestamp', '-pk')
         
@@ -290,7 +319,7 @@ class ClosedPositionLogView(generics.ListAPIView):
     permission_classes = [IsAuthenticated]
     pagination_class = StandardPagination
 
-    def get_queryset(self):
+    def get_queryset(self) -> Any:
         account = TradingAccountService.get_or_create_account(self.request.user)
         queryset = ClosedPositionLog.objects.filter(account=account).select_related('instrument').order_by('-exit_time', '-pk')
         
@@ -315,6 +344,12 @@ class TerminalStatusView(views.APIView):
     def get(self, request):
         from django.conf import settings
         from common.redis import runtime_redis
-        redis = runtime_redis()
-        return Response({'execution_running': int(cast(str | None, redis.get('quantnest:execution:workers')) or 0) == settings.EXECUTION_WORKERS,
-            'market_data': bool(redis.exists('quantnest:lease:market-data'))})
+        from marketdata.live_feed import LiveMarketDataRegistry
+
+        workers, feed_lease = cast(list[str | None], runtime_redis().mget([
+            'quantnest:execution:workers', 'quantnest:lease:market-data',
+        ]))
+        return Response({
+            'execution_running': int(workers or 0) == settings.EXECUTION_WORKERS,
+            'market_data': bool(feed_lease and LiveMarketDataRegistry.get_state().get('connected')),
+        })

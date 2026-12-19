@@ -1,7 +1,7 @@
 from copy import deepcopy
 from functools import partial
 from decimal import Decimal
-from typing import cast
+from typing import Any, cast
 from celery.app.task import Task
 from django import forms
 from django.contrib import admin, messages
@@ -61,7 +61,7 @@ class CatalogForm(forms.ModelForm):
 
     def clean(self):
         values = super().clean()
-        if self.errors or self.instance.published_at:
+        if values is None or self.errors or self.instance.published_at:
             return values
         data = deepcopy(self.instance.specification or get_catalog_specification())
         data["revision"] = values["revision"]
@@ -84,14 +84,15 @@ class CatalogAdmin(admin.ModelAdmin):
     readonly_fields = ["is_active", "published_at", "specification"]
     actions = ["clone_revision", "activate_revision"]
 
-    def get_form(self, request, obj=None, **kwargs):
-        # Declare the generated fields before Django builds its ModelForm;
-        # __init__ then fills their values from this revision's snapshot.
-        fields = CatalogForm(instance=obj).fields
-        kwargs["form"] = type("CatalogEditor", (CatalogForm,), dict(fields))
-        return super().get_form(request, obj, **kwargs)
+    def get_form(self, request, obj=None, change=False, **kwargs):
+        # Build form class once per process instead of leaking a fresh type() subclass per request.
+        if not hasattr(CatalogAdmin, "_cached_editor_form"):
+            template_fields = CatalogForm().fields
+            CatalogAdmin._cached_editor_form = type("CatalogEditor", (CatalogForm,), dict(template_fields))
+        kwargs["form"] = CatalogAdmin._cached_editor_form
+        return super().get_form(request, obj, change=change, **kwargs)
 
-    def get_fieldsets(self, request, obj=None):
+    def get_fieldsets(self, request, obj=None) -> Any:
         if obj and obj.published_at:
             return [("Published snapshot", {"fields": ["revision", "is_active", "published_at", "specification"],
                 "description": "Clone this revision, edit the draft, then publish it. Existing paid periods keep their purchased snapshot."})]
@@ -173,6 +174,20 @@ for model in [models.Payment, models.Invoice, models.UsageReservation,
 @admin.register(models.Subscription)
 class SubscriptionAdmin(admin.ModelAdmin):
     list_display = ["user", "plan", "status", "paid_through", "cancel_at_end"]
+    raw_id_fields = ["user", "catalog"]
+    readonly_fields = ["user", "provider_id"]
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def save_model(self, request, obj, form, change):
+        super().save_model(request, obj, form, change)
+        from audit.services import AuditService
+        AuditService.log_action(
+            obj.user, "UPDATE", obj.user, request=request,
+            actor_name=request.user.get_username(),
+            reason=f"Admin updated subscription (plan={obj.plan}, status={obj.status})",
+        )
 
 
 class PriceMappingForm(forms.ModelForm):
@@ -182,13 +197,17 @@ class PriceMappingForm(forms.ModelForm):
 
     def clean(self):
         values = super().clean()
-        if self.errors:
+        if values is None or self.errors:
             return values
+        from .billing import validate_provider_id
         from .provider import request_razorpay, ProviderUnavailable
         try:
-            plan = request_razorpay("GET", "plans/" + values["provider_plan_id"])
-        except ProviderUnavailable:
-            raise forms.ValidationError("The provider plan could not be verified. Check Razorpay configuration before saving.") from None
+            plan_id = validate_provider_id(values["provider_plan_id"], "plan")
+            plan = request_razorpay("GET", "plans/" + plan_id)
+        except Exception as exc:
+            if isinstance(exc, ProviderUnavailable):
+                raise forms.ValidationError("The provider plan could not be verified. Check Razorpay configuration before saving.") from None
+            raise forms.ValidationError("Provide a valid Razorpay plan identifier (plan_...).") from None
         if (plan.get("item", {}).get("amount") != values["total_minor"] or plan.get("item", {}).get("currency") != "INR"
                 or plan.get("period") != "monthly" or plan.get("interval") != 1):
             raise forms.ValidationError("The provider plan must match this INR total and renew once per month.")

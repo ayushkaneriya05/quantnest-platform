@@ -126,6 +126,8 @@ class StrategyDeploymentService:
             active = [group for group in snapshot['rule_groups'] if group.get('is_active', True)]
             if not any(group['rule_type'] == RuleType.ENTRY for group in active):
                 raise ValueError('The selected version needs an active entry condition.')
+            if snapshot['strategy_type'] == StrategyType.INTRADAY and mode in ('paper', 'live') and not snapshot.get('time_rule', {}).get('square_off_time'):
+                raise ValueError('Intraday strategies require a daily square-off time before Paper or Live deployment.')
             if mode == 'live' and not any(group['rule_type'] == RuleType.STOP_LOSS for group in active):
                 raise ValueError('The selected live version needs an active stop-loss condition.')
             if mode != 'backtest':
@@ -181,10 +183,12 @@ class StrategyDeploymentService:
             raise ValueError('Choose a version belonging to this strategy.')
         if allocation.deployed_version_id == version.pk:
             return allocation
-        if scope == "paper" and CapitalAllocation.objects.filter(
-            strategy_id=allocation.strategy_id, deployed_version=version
-        ).exclude(pk=allocation.pk).exists():
-            raise ValueError("This strategy version already has a Paper deployment. Choose another version.")
+        if scope == "paper":
+            from paper_trading.models import CapitalAllocation as PaperCapitalAllocation
+            if PaperCapitalAllocation.objects.filter(
+                strategy_id=allocation.strategy_id, deployed_version=version
+            ).exclude(pk=allocation.pk).exists():
+                raise ValueError("This strategy version already has a Paper deployment. Choose another version.")
         StrategyDeploymentService.validate_snapshot(version.config_snapshot, scope)
         from instruments.services import InstrumentResolver
         previous_version: StrategyVersion | None = allocation.deployed_version

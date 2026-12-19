@@ -32,6 +32,7 @@ const PerformanceReports = lazy(() => import("@/features/journal/pages/Performan
 const ActivityHistory = lazy(() => import("@/features/settings/pages/ActivityHistory"));
 const PasswordResetRequestPage = lazy(() => import("@/features/auth/pages/PasswordResetRequestPage"));
 const PasswordResetConfirmPage = lazy(() => import("@/features/auth/pages/PasswordResetConfirmPage"));
+const VerifyEmailPage = lazy(() => import("@/features/auth/pages/VerifyEmailPage"));
 const AIResearchAssistant = lazy(() => import("@/features/research/pages/AIResearchAssistant"));
 const MarketScreener = lazy(() => import("@/features/research/pages/MarketScreener"));
 const ProfileSettings = lazy(() => import("@/features/settings/pages/ProfileSettings"));
@@ -57,6 +58,7 @@ export default function AppRoutes() {
           <Route path="/register" element={<RegisterPage />} />
           <Route path="/password-reset" element={<PasswordResetRequestPage />} />
           <Route path="/password-reset/confirm/:uid/:token" element={<PasswordResetConfirmPage />} />
+          <Route path="/verify-email/:key" element={<VerifyEmailPage />} />
       <Route element={<SiteLayout />}>
         <Route path="/product" element={<CustomerPages />} />
         <Route path="/features" element={<CustomerPages />} />

@@ -148,3 +148,118 @@ def fyers_token_status(request):
     token = MarketDataToken.objects.filter(pk=1).first()
     return _response(JsonResponse({"has_token": bool(token and token.access_token), "is_valid": bool(token and token.is_valid()),
         "expires_at": token.expires_at if token else None, "updated_at": token.updated_at if token else None}))
+
+
+@api_view(["GET"])
+@authentication_classes([SessionAuthentication, SafeJWTAuthentication])
+@permission_classes([IsAdminUser])
+def provider_login(request, provider_name: str):
+    """Dynamic multi-provider OAuth entry point routed through MarketDataRegistry."""
+    canonical = provider_name.strip().lower()
+    if canonical == "fyers":
+        return fyers_login(request._request)
+    from .registry import get_market_data_provider, list_market_data_providers
+    try:
+        if canonical not in list_market_data_providers():
+            raise ValueError("Unknown market-data provider.")
+        adapter = get_market_data_provider(canonical)
+        state = signing.dumps(
+            {"user_id": request.user.pk, "provider": canonical, "nonce": secrets.token_urlsafe(24)},
+            salt=f"md-oauth-{canonical}",
+        )
+        url = adapter.generate_auth_url(state)
+    except (ValueError, NotImplementedError) as exc:
+        return _response(api_json_error(str(exc), status_code=400, code="provider_oauth_unsupported"))
+    resp = redirect(url)
+    resp.set_cookie(
+        f"{STATE_COOKIE}-{canonical}",
+        state,
+        max_age=FLOW_SECONDS,
+        secure=not settings.DEBUG,
+        httponly=True,
+        samesite="Lax",
+    )
+    return _response(resp)
+
+
+@require_GET
+def provider_callback(request, provider_name: str):
+    """Dynamic multi-provider OAuth callback with signed state verification."""
+    canonical = provider_name.strip().lower()
+    if canonical == "fyers":
+        return fyers_callback(request)
+    from .models import MarketDataCredential
+    from .registry import get_market_data_provider, list_market_data_providers
+
+    if canonical not in list_market_data_providers():
+        return _response(api_json_error("Unknown market-data provider.", status_code=400, code="provider_oauth_unsupported"))
+
+    state = request.GET.get("state", "")
+    cookie_name = f"{STATE_COOKIE}-{canonical}"
+    cookie = request.COOKIES.get(cookie_name, "")
+    if not state or not cookie or not hmac.compare_digest(state.encode(), cookie.encode()):
+        return _response(api_json_error("Invalid or missing OAuth verification state.", status_code=403, code="oauth_state_invalid"))
+    try:
+        payload = signing.loads(state, salt=f"md-oauth-{canonical}", max_age=FLOW_SECONDS)
+        if not isinstance(payload, dict) or payload.get("provider") != canonical or not payload.get("nonce"):
+            raise signing.BadSignature()
+        if not get_user_model().objects.filter(pk=payload.get("user_id"), is_active=True, is_staff=True).exists():
+            raise signing.BadSignature()
+    except (signing.SignatureExpired, signing.BadSignature, ValueError, TypeError):
+        return _response(api_json_error("OAuth state expired or invalid.", status_code=403, code="oauth_state_invalid"))
+    try:
+        unused = cache.add(f"md-oauth-used:{canonical}:{payload['nonce']}", True, timeout=FLOW_SECONDS)
+    except (RedisError, OSError):
+        return _response(api_json_error("OAuth verification storage unavailable.", status_code=503, code="oauth_unavailable"))
+    if not unused:
+        return _response(api_json_error("This OAuth state has already been consumed.", status_code=403, code="oauth_state_used"))
+
+    try:
+        adapter = get_market_data_provider(canonical)
+        token_data = adapter.exchange_auth_callback(request.GET)
+    except (ValueError, NotImplementedError) as exc:
+        return _response(api_json_error(str(exc), status_code=400, code="provider_oauth_failed"))
+    if not isinstance(token_data, dict) or not str(token_data.get("access_token") or "").strip():
+        return _response(api_json_error("Provider did not return an access token.", status_code=400, code="provider_oauth_failed"))
+    extra_config = {
+        k: v for k, v in token_data.items()
+        if k not in {"access_token", "refresh_token", "expires_at", "account_key"}
+    }
+    MarketDataCredential.objects.update_or_create(
+        provider=canonical,
+        account_key=token_data.get("account_key", "default"),
+        defaults={
+            "access_token": str(token_data.get("access_token") or ""),
+            "refresh_token": str(token_data.get("refresh_token") or ""),
+            "config": extra_config,
+            "expires_at": token_data.get("expires_at"),
+            "is_active": True,
+        },
+    )
+    resp = JsonResponse({"status": "ok", "provider": canonical, "token_saved": True})
+    resp.set_cookie(
+        cookie_name,
+        "",
+        max_age=0,
+        expires="Thu, 01 Jan 1970 00:00:00 GMT",
+        samesite="Lax",
+    )
+    return _response(resp)
+
+
+@api_view(["GET"])
+@authentication_classes([SessionAuthentication, SafeJWTAuthentication])
+@permission_classes([IsAdminUser])
+def provider_token_status(request, provider_name: str):
+    canonical = provider_name.strip().lower()
+    if canonical == "fyers":
+        return fyers_token_status(request._request)
+    from .models import MarketDataCredential
+    cred = MarketDataCredential.objects.filter(provider=canonical, is_active=True).order_by("priority", "-updated_at").first()
+    return _response(JsonResponse({
+        "provider": canonical,
+        "has_token": bool(cred and cred.access_token),
+        "is_valid": bool(cred and cred.is_valid()),
+        "expires_at": cred.expires_at if cred else None,
+        "updated_at": cred.updated_at if cred else None,
+    }))

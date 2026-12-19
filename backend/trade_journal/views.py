@@ -1,3 +1,5 @@
+from typing import Any
+
 from django.db import IntegrityError, transaction
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
@@ -18,7 +20,7 @@ class JournalEntryViewSet(viewsets.ModelViewSet):
     pagination_class = StandardPagination
     http_method_names = ["get", "post", "patch", "delete", "head", "options"]
 
-    def get_queryset(self):
+    def get_queryset(self) -> Any:
         qs = JournalEntry.objects.filter(user=self.request.user)
         if self.action == "list":
             filters = request_filters(self.request)

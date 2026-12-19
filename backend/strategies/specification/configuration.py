@@ -58,6 +58,7 @@ SIZING_FIELDS = {
     'quantity_unit': choice('Measured in', 'QuantityUnit', QuantityUnit.UNITS),
     'fixed_quantity': number('Fixed quantity', 1, 1),
     'capital_percentage': number('Available capital (%)', '10.00', 0.01, 100, 0.01),
+    'risk_percentage': number('Equity risk per trade (%)', '1.00', 0.01, 100, 0.01),
 }
 SCHEDULE_FIELDS = {
     'candle_timeframe': choice('Default candle timeframe', 'CandleTimeframe', CandleTimeframe.M5),
@@ -150,8 +151,6 @@ def input_template(kind=OperandType.CLOSE, params=None):
 
 COMPARISON_TEMPLATE = {'op': 'compare', 'comparison': ComparisonOperator.GREATER, 'left': input_template(),
                        'right': input_template(OperandType.EMA, {'period': 20})}
-SCREEN_COMPARISON_TEMPLATE = {'op': 'compare', 'comparison': ComparisonOperator.GREATER,
-                             'left': input_template(OperandType.RSI), 'right': input_template(OperandType.CONSTANT)}
 SETUP_TEMPLATE = {
     'arm': None, 'captures': {'signal_high': input_template(OperandType.HIGH), 'signal_low': input_template(OperandType.LOW)},
     'steps': [], 'invalidate': {'op': 'compare', 'comparison': ComparisonOperator.LESS, 'left': input_template(OperandType.LTP),
@@ -174,7 +173,6 @@ def configuration():
         'defaults': {'document': new_document(), 'templates': {
             'input': input_template(), 'comparison': COMPARISON_TEMPLATE,
             'numeric_argument': input_template(OperandType.CONSTANT, {'value': 1}),
-            'screen_comparison': SCREEN_COMPARISON_TEMPLATE,
             'initial_risk': {**input_template(OperandType.ATR), 'source': 'trade'},
             'group': {'name': 'Condition group', 'priority': 1, 'is_active': True,
                       'condition': {'op': 'all', 'args': [COMPARISON_TEMPLATE]}},

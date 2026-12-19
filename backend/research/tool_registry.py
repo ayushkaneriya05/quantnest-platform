@@ -2,6 +2,7 @@
 import hashlib
 import json
 import logging
+import re
 import time
 from functools import lru_cache
 
@@ -15,6 +16,28 @@ from .models import ACTIVE_RUN_STATUSES, ResearchRun
 from .validation import json_data
 
 logger = logging.getLogger(__name__)
+
+MAX_TOOL_CALLS_PER_RUN = 16
+MAX_WEB_CALLS_PER_RUN = 4
+_PRIVATE_WORKSPACE_TOOLS = frozenset({
+    "get_strategy_snapshot",
+    "get_backtest_reports",
+    "get_execution_review",
+    "get_conversation_evidence",
+})
+_URL_RE = re.compile(r"https?://[^\s<>\"'()\[\]{}]+", re.IGNORECASE)
+
+
+def _extract_user_supplied_urls(run) -> set[str]:
+    """Extract only URLs explicitly provided by the user in this turn's prompt/request."""
+    urls: set[str] = set()
+    for match in _URL_RE.findall(run.prompt or ""):
+        urls.add(match.rstrip(".,;:!?"))
+    req = run.request if isinstance(run.request, dict) else {}
+    for candidate in req.get("urls", ()) if isinstance(req.get("urls"), list) else ():
+        if isinstance(candidate, str) and candidate.startswith(("http://", "https://")):
+            urls.add(candidate.strip())
+    return urls
 
 
 @lru_cache(maxsize=1)
@@ -114,6 +137,27 @@ def execute_tool(run, name, arguments):
         cached = next((item for item in current.evidence if item.get('cache_key') == key), None)
         if cached:
             return {**cached, 'reused': True}
+        if current.tool_attempts >= MAX_TOOL_CALLS_PER_RUN:
+            raise ValidationError('Maximum tool call budget reached for this run; answer using collected evidence.')
+        if name == 'research_web':
+            web_calls = sum(1 for item in current.evidence if item.get('tool') == 'research_web')
+            if web_calls >= MAX_WEB_CALLS_PER_RUN:
+                raise ValidationError('Maximum web retrieval budget reached for this run.')
+            requested_urls = arguments.get('urls') or []
+            if requested_urls:
+                # Defend against indirect prompt-injection data exfiltration:
+                # never fetch model-invented URLs (or any external URL after private tools ran).
+                private_accessed = any(item.get('tool') in _PRIVATE_WORKSPACE_TOOLS for item in current.evidence)
+                if private_accessed:
+                    raise ValidationError(
+                        'External URL retrieval is disabled after private workspace records have been read in this turn.'
+                    )
+                allowed_urls = _extract_user_supplied_urls(current)
+                unapproved = [url for url in requested_urls if url.strip().rstrip(".,;:!?") not in allowed_urls]
+                if unapproved:
+                    raise ValidationError(
+                        'Only public URLs explicitly provided in the user request may be fetched directly.'
+                    )
         current.tool_attempts += 1
         current.save(update_fields=['tool_attempts'])
         run = current

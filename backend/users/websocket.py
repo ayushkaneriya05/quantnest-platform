@@ -2,13 +2,29 @@
 import asyncio
 import json
 import time
-from typing import TypedDict, cast
+from typing import Any, TypedDict, cast
 from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncWebsocketConsumer
+from django.core.cache import cache
 from rest_framework.exceptions import AuthenticationFailed
 from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.tokens import Token
+from common.observability import METRICS
 from .authentication import SafeJWTAuthentication
+
+
+WS_SESSION_CACHE_PREFIX = "ws:session:valid:"
+WS_SESSION_CACHE_TTL_SECONDS = 30
+
+
+def invalidate_ws_session_cache(session_ids) -> None:
+    keys = [f"{WS_SESSION_CACHE_PREFIX}{sid}" for sid in session_ids if sid]
+    if not keys:
+        return
+    try:
+        cache.delete_many(keys)
+    except Exception:
+        pass
 
 
 class SessionScope(TypedDict):
@@ -21,37 +37,68 @@ class AuthSessionConsumerMixin(AsyncWebsocketConsumer):
     async def __call__(self, *args, **kwargs):
         self.auth_group = None
         self.auth_expiry_task = None
+        self._auth_accepted = False
         try:
             return await super().__call__(*args, **kwargs)
         finally:
+            if self._auth_accepted:
+                METRICS.gauge_inc("quantnest_ws_active_connections", -1.0)
             if self.auth_expiry_task:
                 self.auth_expiry_task.cancel()
             if self.auth_group:
                 await self.channel_layer.group_discard(self.auth_group, self.channel_name)
 
-    async def accept(self, *args, **kwargs):
+    async def accept(self, subprotocol=None, headers=None) -> Any:
         session_id = self.scope.get("auth_session_id")
         if not session_id:
             await self.close(code=4401)
-            return
+            return False
         self.session_scope = cast(SessionScope, self.scope)
         self.auth_group = f"auth_session_{session_id}"
         await self.channel_layer.group_add(self.auth_group, self.channel_name)
         # Cover a revocation between middleware validation and joining the group.
         if not await self._session_is_valid():
             await self.close(code=4401)
-            return
-        await super().accept(*args, **kwargs)
-        self.auth_expiry_task = asyncio.create_task(self._close_on_expiry())
-
-    @database_sync_to_async
-    def _session_is_valid(self):
-        try:
-            self.session_scope["auth_token"].check_exp()
-            SafeJWTAuthentication().get_user(self.session_scope["auth_token"])
-            return True
-        except (AuthenticationFailed, TokenError):
             return False
+        await super().accept(subprotocol=subprotocol, headers=headers)
+        self._auth_accepted = True
+        METRICS.gauge_inc("quantnest_ws_active_connections", 1.0)
+        self.auth_expiry_task = asyncio.create_task(self._close_on_expiry())
+        return True
+
+    async def _session_is_valid(self) -> bool:
+        return await database_sync_to_async(self._session_is_valid_sync, thread_sensitive=False)()
+
+    def _session_is_valid_sync(self) -> bool:
+        session_id = self.session_scope["auth_session_id"]
+        token = self.session_scope["auth_token"]
+        try:
+            token.check_exp()
+        except TokenError:
+            return False
+        cache_key = f"{WS_SESSION_CACHE_PREFIX}{session_id}"
+        try:
+            cached = cache.get(cache_key)
+        except Exception:
+            cached = None
+        if cached is True:
+            return True
+        if cached is False:
+            return False
+        try:
+            SafeJWTAuthentication().get_user(token)
+        except (AuthenticationFailed, TokenError):
+            try:
+                cache.set(cache_key, False, timeout=WS_SESSION_CACHE_TTL_SECONDS)
+            except Exception:
+                pass
+            return False
+        try:
+            remaining = max(1, int(self.session_scope["auth_expires_at"] - time.time()))
+            cache.set(cache_key, True, timeout=min(WS_SESSION_CACHE_TTL_SECONDS, remaining))
+        except Exception:
+            pass
+        return True
 
     async def _close_on_expiry(self):
         await asyncio.sleep(max(0, self.session_scope["auth_expires_at"] - time.time()))

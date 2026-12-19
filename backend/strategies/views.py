@@ -1,16 +1,18 @@
-from common.validation import validate_value
-from typing import cast
-from rest_framework.request import Request
-from common.pagination import StandardPagination
-from django.db.models import Count, Q
-"""
-Views for the strategies app.
-"""
-from rest_framework import mixins, viewsets, status, permissions
+"""Views for the strategies app."""
+import logging
+from typing import Any, cast
+
 from django.db import transaction
+from django.db.models import Count, Q
 from django.shortcuts import get_object_or_404
+from rest_framework import mixins, permissions, status, viewsets
 from rest_framework.decorators import action
+from rest_framework.request import Request
 from rest_framework.response import Response
+
+from common.enums import StrategyStatus
+from common.pagination import StandardPagination
+from common.validation import validate_value
 from brokers.models import BrokerCredential
 from live_trading.services import LiveExecutionService
 from .models import Strategy, StrategyTag, StrategyVersion
@@ -19,6 +21,8 @@ from .serializers import (
     StrategyVersionSerializer, StrategyVersionListSerializer, StrategyTagSerializer,
 )
 from .services import StrategySnapshotService, StrategyDeploymentService
+
+logger = logging.getLogger(__name__)
 
 
 class StrategyTagViewSet(mixins.CreateModelMixin, viewsets.ReadOnlyModelViewSet):
@@ -29,9 +33,9 @@ class StrategyTagViewSet(mixins.CreateModelMixin, viewsets.ReadOnlyModelViewSet)
 
 
 class StrategyViewSet(viewsets.ModelViewSet):
+    """ViewSet for CRUD operations on strategies."""
     request: Request
     pagination_class = StandardPagination
-    """ViewSet for CRUD operations on strategies."""
     permission_classes = [permissions.IsAuthenticated]
 
     @action(detail=True, methods=['get', 'put'])
@@ -77,7 +81,7 @@ class StrategyViewSet(viewsets.ModelViewSet):
         except (ValueError, TypeError, KeyError) as exc:
             raise ValidationError(str(exc)) from None
 
-    def get_queryset(self):
+    def get_queryset(self) -> Any:
         """Filter strategies by current user."""
         qs = Strategy.objects.filter(user=self.request.user).select_related('user').prefetch_related('tags')
         if self.action == 'list':
@@ -88,7 +92,7 @@ class StrategyViewSet(viewsets.ModelViewSet):
                 qs = qs.filter(Q(name__icontains=search) | Q(description__icontains=search))
             if self.action == 'list' and self.request.query_params.get('status'):
                 from rest_framework.fields import ChoiceField
-                value = cast(str, validate_value(ChoiceField(choices=Strategy._meta.get_field('status').choices), self.request.query_params['status']))
+                value = cast(str, validate_value(ChoiceField(choices=StrategyStatus.choices), self.request.query_params['status']))
                 qs = qs.filter(status=value)
         return qs.order_by('-created_at', '-id')
 
@@ -97,7 +101,7 @@ class StrategyViewSet(viewsets.ModelViewSet):
         counts = {row['status']: row['count'] for row in self.get_queryset().values('status').annotate(count=Count('id')).order_by()}
         return Response({'total': sum(counts.values()), 'statuses': counts})
 
-    def get_serializer_class(self):
+    def get_serializer_class(self) -> Any:
         if self.action == 'list':
             return StrategyListSerializer
         elif self.action == 'create':
@@ -285,10 +289,16 @@ class StrategyViewSet(viewsets.ModelViewSet):
             strategy = StrategySnapshotService.restore_version(strategy, version_id)
             serializer = StrategyDetailSerializer(strategy, context={'request': request})
             return Response(serializer.data)
+        except StrategyVersion.DoesNotExist:
+            return Response({'error': 'Requested strategy version was not found.'}, status=status.HTTP_404_NOT_FOUND)
         except ValueError as e:
-            return Response({'error': str(e)}, status=status.HTTP_404_NOT_FOUND)
-        except Exception as e:
-            return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+            return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        except Exception:
+            logger.exception('Failed to rollback strategy=%s to version=%s', strategy.pk, version_id)
+            return Response(
+                {'error': 'Unable to restore this strategy version right now.'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
 
     @action(detail=True, methods=['get'])
     def versions(self, request, pk=None):
@@ -366,3 +376,31 @@ class StrategyViewSet(viewsets.ModelViewSet):
                 {'error': str(e)},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
+
+    @action(detail=False, methods=['get'], url_path='templates')
+    def templates(self, request):
+        from .templates import list_starter_templates
+        return Response({'templates': list_starter_templates()})
+
+    @action(detail=False, methods=['post'], url_path='from-template')
+    @transaction.atomic
+    def from_template(self, request):
+        from commercial.usage import require_inventory_capacity
+        from .templates import build_template_payload
+
+        template_key = str(request.data.get('template_key') or '').strip()
+        custom_name = str(request.data.get('name') or '').strip() or None
+        try:
+            details, definition = build_template_payload(template_key, custom_name=custom_name)
+        except ValueError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        require_inventory_capacity(request.user, strategies=1)
+        strategy = Strategy.objects.create(
+            user=request.user,
+            status='DRAFT',
+            visibility='PRIVATE',
+            definition=definition,
+            **details,
+        )
+        return Response(StrategyDetailSerializer(strategy, context={'request': request}).data, status=status.HTTP_201_CREATED)

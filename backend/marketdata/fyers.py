@@ -13,15 +13,25 @@ from fyers_apiv3.FyersWebsocket import data_ws
 from websocket import WebSocketException
 
 from common.enums import ChartTimeframe, InstrumentType
+from .interfaces import BaseMarketDataProvider, ProviderCapabilities
 from .live_feed import MarketObservationClient
 from .contracts import HistoryRequest, normalize_symbol, ProviderError
 from .models import MarketDataToken
+from .registry import register_market_data_provider
 
 logger = logging.getLogger(__name__)
 
 
-class FyersProvider:
+@register_market_data_provider("fyers")
+class FyersProvider(BaseMarketDataProvider):
     name = "fyers"
+    display_name = "FYERS Market Data"
+    capabilities = ProviderCapabilities(
+        max_ws_subscriptions=5000,
+        request_interval_ms=120,
+        daily_request_limit=500_000,
+        quota_timezone="Asia/Kolkata",
+    )
     DATA_URL = "https://api-t1.fyers.in/data"
     EXPIRED_HISTORY_ENDPOINT = "history/fno/expired/historical-data"
     EXPIRY_DATES_ENDPOINT = "history/fno/expired/expiry-dates"
@@ -29,12 +39,7 @@ class FyersProvider:
     RESOLUTIONS = {"1m": "1", "1D": "D"}
     MONTH_NAMES = ('JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC')
     history_window_days = {"1m": 30, "1D": 360}
-    quota_timezone = "Asia/Kolkata"
-    # Enhanced source-account entitlement. Keep vendor limits in this adapter.
-    subscription_limit = 5000
     quote_batch_size = 50  # FYERS' GET quotes endpoint limit.
-    request_interval_ms = 120  # Within 10/second and 500/minute.
-    daily_request_limit = 500000
 
     def __init__(self):
         self._transport = threading.local()
@@ -71,7 +76,17 @@ class FyersProvider:
             raise ProviderError(f"FYERS data returned an unreadable response (HTTP {response.status_code}); retry shortly.") from exc
         if not isinstance(payload, dict):
             raise ProviderError("FYERS data returned an invalid response; retry shortly.")
+        if response.status_code == 429:
+            retry_after_raw = response.headers.get("Retry-After", "")
+            try:
+                retry_s = min(max(float(retry_after_raw), 1.0), 10.0)
+            except ValueError:
+                retry_s = 2.0
+            logger.warning("FYERS data rate-limited (HTTP 429) endpoint=%s retry_after=%.1fs", endpoint, retry_s)
+            time.sleep(retry_s)
+            raise ProviderError("FYERS data rate limit reached; retry shortly.", retryable=True)
         if response.status_code in (401, 403) or payload.get("code") in (-8, -15, -16, -17):
+            MarketDataToken.objects.filter(pk=1, is_active=True).update(is_active=False)
             raise ProviderError("FYERS data authorization failed. Check the source account's access and reauthorize market data.")
         if not response.ok:
             raise ProviderError(f"FYERS data request failed (HTTP {response.status_code}): {payload.get('message') or 'Provider unavailable.'}",
@@ -263,8 +278,20 @@ class FyersProvider:
 
     @staticmethod
     def instrument_master():
-        from instruments.fyers import FyersInstrumentMaster
-        return FyersInstrumentMaster
+        from instruments.providers.fyers import FyersInstrumentMasterProvider
+        return FyersInstrumentMasterProvider
+
+
+class FyersTransport(data_ws.FyersDataSocket):
+    """Give each connection its own SDK state and callback lifetime."""
+
+    def __new__(cls, *args, **kwargs):
+        # The SDK normally reinitializes a process-wide singleton on reconnect.
+        return object.__new__(cls)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.background_flag = True
 
 
 class FyersLiveFeedClient(MarketObservationClient):
@@ -280,6 +307,7 @@ class FyersLiveFeedClient(MarketObservationClient):
         self._last_cumulative_volume = {}
         self._access_token = None
         self._next_authorization_check = 0.0
+        self._reconnect_at = 0.0
 
     def connect(self):
         return self._connect_authorized(MarketDataToken.active_access_token())
@@ -292,18 +320,23 @@ class FyersLiveFeedClient(MarketObservationClient):
         epoch = self._transport_epoch = object()
         self._access_token = access_token
         self._next_authorization_check = time.monotonic() + 5
+        self._reconnect_at = time.monotonic() + 20
+        if self._sync_stop.is_set():
+            return None
         if not settings.FYERS_CLIENT_ID or not access_token:
             self._subscription_error = "Authorize the FYERS market-data connection."
             logger.info("FYERS feed is waiting for market-data authorization")
             return None
 
         self._subscription_error = ""
-        self.socket = data_ws.FyersDataSocket(
+        log_dir = settings.BASE_DIR / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        self.socket = FyersTransport(
             access_token=f"{settings.FYERS_CLIENT_ID}:{access_token}",
-            log_path=str(settings.BASE_DIR / "logs"),
+            log_path=str(log_dir),
             litemode=False,
             write_to_file=False,
-            reconnect=True,
+            reconnect=False,
             on_close=lambda message: self._on_close(message) if self._transport_epoch is epoch else None,
             on_error=lambda message: self._on_error(message) if self._transport_epoch is epoch else None,
             on_message=lambda message: self._on_message(message) if self._transport_epoch is epoch else None,
@@ -319,28 +352,34 @@ class FyersLiveFeedClient(MarketObservationClient):
         # This runs on the control thread, never on the tick/evaluation path.
         # One local lookup every five seconds covers initial consent, expiry
         # and a newly saved daily token without polling any provider endpoint.
-        if time.monotonic() >= self._next_authorization_check:
-            self._next_authorization_check = time.monotonic() + 5
+        now = time.monotonic()
+        if now >= self._next_authorization_check:
+            self._next_authorization_check = now + 5
             token = MarketDataToken.active_access_token()
-            if token != self._access_token or token and self.socket is None:
+            if token != self._access_token or (
+                token and not self._connected.is_set() and now >= self._reconnect_at
+            ):
                 self._connect_authorized(token)
         super().sync_subscriptions()
 
     def subscribe_symbols(self, symbols: list[str]) -> None:
-        from .providers import acquire_data_request
-        acquire_data_request(FyersProvider())
+        # WebSocket subscribe frames use their own lightweight spacing and must not
+        # consume the REST historical/quotes request quota.
         socket = self.socket
         if socket is None:
             raise ConnectionError('The FYERS market socket is disconnected.')
+        time.sleep(0.05)
         socket.subscribe(symbols=symbols, data_type="SymbolUpdate", channel=self.subscription_channel)
 
     def unsubscribe_symbols(self, symbols: list[str]) -> None:
-        from .providers import acquire_data_request
-        acquire_data_request(FyersProvider())
         socket = self.socket
         if socket is None:
             raise ConnectionError('The FYERS market socket is disconnected.')
+        time.sleep(0.05)
         socket.unsubscribe(symbols=symbols, data_type="SymbolUpdate", channel=self.subscription_channel)
+        with self._volume_lock:
+            for symbol in symbols:
+                self._last_cumulative_volume.pop(symbol, None)
 
     def disconnect(self) -> None:
         self._transport_epoch = object()
@@ -350,13 +389,15 @@ class FyersLiveFeedClient(MarketObservationClient):
             socket.close_connection()
 
     def _on_close(self, message: dict):
-        logger.warning("FYERS market socket closed code=%s", message["code"])
+        logger.warning("FYERS market socket closed code=%s", message.get("code"))
+        self._reconnect_at = time.monotonic() + 5
         self.mark_disconnected()
 
     def _on_error(self, message: dict):
         # The SDK's transport failures are exceptions; protocol errors are dicts.
         if isinstance(message, (WebSocketException, ConnectionError, ssl.SSLError, socket.gaierror)):
-            logger.warning("FYERS market connection interrupted; SDK reconnecting: %s", message)
+            logger.warning("FYERS market connection interrupted: %s", message)
+            self._reconnect_at = time.monotonic() + 5
             self.mark_disconnected()
         else:
             logger.error("FYERS market socket error: %s", message)
@@ -383,7 +424,7 @@ class FyersLiveFeedClient(MarketObservationClient):
     def _on_message(self, tick: dict):
         kind = tick.get("type")
         if kind == "cn":
-            if tick["s"] == "ok":
+            if tick.get("s") == "ok":
                 # The SDK's on_connect can run before its transport opens.
                 # Subscribe only after the server acknowledges authentication.
                 self.mark_connected()
@@ -399,7 +440,7 @@ class FyersLiveFeedClient(MarketObservationClient):
             return
         if kind not in {"sf", "if"}:
             return
-        if tick["ltp"] <= 0:
+        if not tick.get("ltp") or tick["ltp"] <= 0 or not tick.get("exch_feed_time") or not tick.get("symbol"):
             return
         received_at = time.time()
         # This is a quote stream, not a trade tape. A price update can carry an
@@ -408,19 +449,29 @@ class FyersLiveFeedClient(MarketObservationClient):
         event_at = tick["exch_feed_time"]
         timestamp = datetime.fromtimestamp(event_at, timezone.utc).isoformat()
         quote = {
-            "price": tick["ltp"], "change_percent": tick["chp"], "timestamp": timestamp,
+            "price": tick["ltp"], "change_percent": tick.get("chp"), "timestamp": timestamp,
             "updated_at": datetime.fromtimestamp(received_at, timezone.utc).isoformat(),
         }
         volume_delta = 0
-        if kind == "sf":
-            cumulative_volume = tick["vol_traded_today"]
+        cumulative_volume = tick.get("vol_traded_today")
+        if kind == "sf" and cumulative_volume is not None:
+            # Track UTC/exchange day so overnight cumulative volume resets cleanly on the opening bar.
+            event_day = int(event_at // 86400)
             with self._volume_lock:
                 previous = self._last_cumulative_volume.get(tick["symbol"])
                 if previous is not None:
-                    previous_time, previous_volume = previous
+                    previous_day, previous_time, previous_volume = previous
                     if event_at < previous_time:
                         return  # Do not rewind the cumulative-volume baseline either.
-                    if cumulative_volume >= previous_volume:
+                    if event_day != previous_day:
+                        volume_delta = max(0, cumulative_volume)
+                    elif cumulative_volume < previous_volume:
+                        volume_delta = 0
+                    else:
                         volume_delta = cumulative_volume - previous_volume
-                self._last_cumulative_volume[tick["symbol"]] = event_at, cumulative_volume
+                self._last_cumulative_volume[tick["symbol"]] = (
+                    event_day,
+                    event_at,
+                    max(cumulative_volume, previous[2]) if (previous is not None and event_day == previous[0]) else cumulative_volume,
+                )
         self.ingest_observation(tick["symbol"], quote, volume_delta, event_at, received_at)

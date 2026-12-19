@@ -65,17 +65,21 @@ class PositionSizingRuleSerializer(serializers.Serializer):
     sizing_method = serializers.ChoiceField(choices=QuantityType.choices, default=SIZING_FIELDS['sizing_method']['default'])
     fixed_quantity = serializers.IntegerField(min_value=SIZING_FIELDS['fixed_quantity']['min'], allow_null=True, default=SIZING_FIELDS['fixed_quantity']['default'])
     capital_percentage = serializers.DecimalField(max_digits=5, decimal_places=2, allow_null=True, default=Decimal(SIZING_FIELDS['capital_percentage']['default']))
+    risk_percentage = serializers.DecimalField(max_digits=5, decimal_places=2, allow_null=True, required=False, default=Decimal(SIZING_FIELDS['risk_percentage']['default']))
     quantity_unit = serializers.ChoiceField(choices=QuantityUnit.choices, default=SIZING_FIELDS['quantity_unit']['default'])
 
     def validate(self, attrs):
         method = attrs['sizing_method']
         fixed_quantity = attrs['fixed_quantity']
         capital_percentage = attrs['capital_percentage']
+        risk_percentage = attrs.get('risk_percentage')
 
         if method == QuantityType.FIXED and (fixed_quantity is None or fixed_quantity < 1):
             raise serializers.ValidationError({'fixed_quantity': 'Fixed quantity must be at least 1.'})
         if method == QuantityType.CAPITAL_BASED and (capital_percentage is None or capital_percentage < SIZING_FIELDS['capital_percentage']['min'] or capital_percentage > SIZING_FIELDS['capital_percentage']['max']):
             raise serializers.ValidationError({'capital_percentage': 'Capital percentage must be between 0 and 100.'})
+        if method == QuantityType.RISK_PERCENT and (risk_percentage is None or risk_percentage < SIZING_FIELDS['risk_percentage']['min'] or risk_percentage > SIZING_FIELDS['risk_percentage']['max']):
+            raise serializers.ValidationError({'risk_percentage': 'Risk percentage must be between 0.01 and 100.'})
 
         return attrs
 
@@ -87,19 +91,23 @@ class SizingOverrideSerializer(serializers.Serializer):
     quantity_unit = serializers.ChoiceField(choices=QuantityUnit.choices, default=SIZING_FIELDS['quantity_unit']['default'])
     fixed_quantity = serializers.IntegerField(min_value=SIZING_FIELDS['fixed_quantity']['min'], allow_null=True, default=None)
     capital_percentage = serializers.DecimalField(max_digits=6, decimal_places=2, allow_null=True, default=None)
+    risk_percentage = serializers.DecimalField(max_digits=6, decimal_places=2, allow_null=True, required=False, default=None)
 
     def validate(self, attrs):
         override = attrs.get("override_sizing", False)
         method = attrs.get("sizing_method")
         quantity = attrs.get("fixed_quantity")
         percentage = attrs.get("capital_percentage")
+        risk_pct = attrs.get("risk_percentage")
         if override:
             if method not in QuantityType.values:
-                raise serializers.ValidationError({"sizing_method": "Choose fixed quantity or capital-based sizing."})
+                raise serializers.ValidationError({"sizing_method": "Choose fixed, capital-based, or risk-percent sizing."})
             if method == QuantityType.FIXED and (quantity is None or quantity < 1):
                 raise serializers.ValidationError({"fixed_quantity": "Quantity must be at least 1."})
             if method == QuantityType.CAPITAL_BASED and (percentage is None or not SIZING_FIELDS['capital_percentage']['min'] <= percentage <= SIZING_FIELDS['capital_percentage']['max']):
                 raise serializers.ValidationError({"capital_percentage": "Capital percentage must be greater than 0 and at most 100."})
+            if method == QuantityType.RISK_PERCENT and (risk_pct is None or not SIZING_FIELDS['risk_percentage']['min'] <= risk_pct <= SIZING_FIELDS['risk_percentage']['max']):
+                raise serializers.ValidationError({"risk_percentage": "Risk percentage must be greater than 0 and at most 100."})
         return attrs
 
 
@@ -223,7 +231,7 @@ class StrategyListSerializer(serializers.ModelSerializer):
 class StrategyCreateSerializer(StrategyDetailSerializer):
     """Creation fields sharing the transactional save and inventory admission."""
     
-    class Meta:
+    class Meta(StrategyDetailSerializer.Meta):
         model = Strategy
         fields = [
             'id', 'name', 'description', 'strategy_type', 'market_type',

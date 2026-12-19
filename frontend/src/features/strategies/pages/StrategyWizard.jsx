@@ -15,8 +15,8 @@ import { Textarea } from "@/shared/components/ui/textarea";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/components/ui/select";
 import { Switch } from "@/shared/components/ui/switch";
 
-import { AlertCircle
-} from 'lucide-react';
+import { AlertCircle, Sparkles } from 'lucide-react';
+import { Badge } from "@/shared/components/ui/badge";
 import { strategyApi } from '@/shared/services/strategyApi';
 import { useNotifications } from '@/shared/hooks/useNotifications';
 import { usePageTitle } from '@/shared/hooks/use-page-title';
@@ -67,6 +67,26 @@ export default function StrategyWizard() {
   const [saving, setSaving] = useState(false);
   const [errors, setErrors] = useState({});
   const [touched, setTouched] = useState({});
+  const [templates, setTemplates] = useState([]);
+  const [creatingTemplate, setCreatingTemplate] = useState('');
+
+  useEffect(() => {
+    if (isEdit) return;
+    strategyApi.getTemplates().then(setTemplates).catch(() => {});
+  }, [isEdit]);
+
+  const handleUseTemplate = async (template) => {
+    try {
+      setCreatingTemplate(template.key);
+      const created = await strategyApi.createFromTemplate(template.key);
+      notify.success(`Created "${created.name}". Add your watchlist instruments in Studio.`);
+      navigate(`/strategies/${created.id}/studio`, { replace: true });
+    } catch (error) {
+      notify.error(getApiErrorMessage(error, 'Failed to create strategy from template'));
+    } finally {
+      setCreatingTemplate('');
+    }
+  };
 
 
   const [formData, setFormData] = useState(() => ({
@@ -188,6 +208,48 @@ export default function StrategyWizard() {
       {/* ── Scrollable content ── */}
       <div className="flex-1 overflow-y-auto scrollbar-theme">
         <div className="page-content max-w-4xl mx-auto">
+          {!isEdit && templates.length > 0 && (
+            <section className="mb-5 rounded-xl border border-border bg-card/60 p-4">
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="flex items-center gap-1.5 text-sm font-semibold text-foreground">
+                    <Sparkles className="h-4 w-4 text-brand" />
+                    Start from a ready-made template
+                  </h2>
+                  <p className="text-xs text-muted-foreground">
+                    Pre-configured entry, exit, stop-loss, and schedule rules. Pick one and choose your watchlist in Studio.
+                  </p>
+                </div>
+              </div>
+              <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-3">
+                {templates.map((tpl) => (
+                  <div key={tpl.key} className="flex flex-col justify-between rounded-lg border border-border bg-background/80 p-3">
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <Badge variant="outline" className="text-[10px]">{tpl.category}</Badge>
+                        <span className="text-[11px] text-muted-foreground">{tpl.timeframe} · {tpl.strategy_type}</span>
+                      </div>
+                      <p className="text-sm font-semibold text-foreground">{tpl.name}</p>
+                      <p className="text-xs text-muted-foreground line-clamp-2">{tpl.description}</p>
+                      <ul className="space-y-0.5 pt-1 text-[11px] text-muted-foreground">
+                        {(tpl.highlights || []).map((item) => <li key={item}>• {item}</li>)}
+                      </ul>
+                    </div>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="mt-3 w-full"
+                      disabled={Boolean(creatingTemplate)}
+                      onClick={() => handleUseTemplate(tpl)}
+                    >
+                      {creatingTemplate === tpl.key ? 'Creating...' : 'Use Template'}
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
           {/* ── Basic Info Section ── */}
           <div className="space-y-3">
             <div className="grid gap-3 md:grid-cols-2">

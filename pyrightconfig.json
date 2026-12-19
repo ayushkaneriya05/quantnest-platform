@@ -1,6 +1,16 @@
 {
   "extraPaths": [
+    ".",
     "backend",
     "infra/shared/scripts"
-  ]
+  ],
+  "exclude": [
+    "**/.venv",
+    "**/node_modules",
+    "**/migrations",
+    "**/__pycache__",
+    "frontend/dist",
+    "backend/staticfiles"
+  ],
+  "pythonVersion": "3.12"
 }

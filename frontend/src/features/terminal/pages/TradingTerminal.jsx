@@ -9,6 +9,7 @@ import { Dialog, DialogContent, DialogTitle } from '@/shared/components/ui/dialo
 import { usePageActions } from '@/shared/context/pageActions';
 import { useEnums } from '@/shared/context/EnumsContext';
 import { useWebSocket } from '@/shared/hooks/useWebSocket';
+import ErrorBoundary from '@/shared/components/ErrorBoundary';
 import ChartView from '../components/ChartView';
 import Watchlist from '../components/Watchlist';
 import OrderTicket from '../components/OrderTicket';
@@ -157,21 +158,23 @@ export default function TradingTerminal() {
     className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden p-2 outline-none sm:px-3 sm:pb-3" tabIndex={0}>
     {view === 'workspace' && <div ref={workspace} className="flex min-h-0 flex-1 flex-col">
       <div className={bottomOpen && bottomExpanded ? 'hidden' : 'flex min-h-0 flex-1 gap-2'}>
-        <aside className="hidden min-h-0 min-w-0 shrink-0 lg:block" style={{ width: watchlistWidth, maxWidth: '32%' }}>{!watchlistOpen && watchlist}</aside>
+        <aside className="hidden min-h-0 min-w-0 shrink-0 lg:block" style={{ width: watchlistWidth, maxWidth: '32%' }}>{!watchlistOpen && <ErrorBoundary variant="panel" label="Watchlist">{watchlist}</ErrorBoundary>}</aside>
         <div {...resizeHandle('watchlist')} className="group -mx-1 hidden w-2 shrink-0 touch-none cursor-col-resize items-center justify-center rounded transition-colors hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring lg:flex">
           <GripVertical className="h-7 w-3 text-muted-foreground/60 group-hover:text-primary" />
         </div>
-        <div className="min-w-0 flex-1"><ChartView symbol={selectedSymbol} instrument={selectedInstrument}
-          onBuyClick={() => trade(buy)} onSellClick={() => trade(sell)} onSessionChange={setSession} onPriceSelect={selectPrice} className="h-full" /></div>
-        <aside aria-label="Order ticket" className="hidden min-h-0 w-[280px] shrink-0 overflow-hidden rounded-xl border bg-card xl:block">{!ticketOpen && ticket}</aside>
+        <div className="min-w-0 flex-1"><ErrorBoundary variant="panel" label="Price chart"><ChartView symbol={selectedSymbol} instrument={selectedInstrument}
+          onBuyClick={() => trade(buy)} onSellClick={() => trade(sell)} onSessionChange={setSession} onPriceSelect={selectPrice} className="h-full" /></ErrorBoundary></div>
+        <aside aria-label="Order ticket" className="hidden min-h-0 w-[280px] shrink-0 overflow-hidden rounded-xl border bg-card xl:block">{!ticketOpen && <ErrorBoundary variant="panel" label="Order ticket">{ticket}</ErrorBoundary>}</aside>
       </div>
       {bottomOpen && <>
         {!bottomExpanded && <div {...resizeHandle('bottom')} className="group flex h-3 shrink-0 touch-none cursor-row-resize items-center justify-center rounded transition-colors hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
           <span className="flex h-2 items-center rounded-full bg-muted px-4"><GripHorizontal className="h-3 w-5 text-muted-foreground/70 group-hover:text-primary" /></span>
         </div>}
         <div className={'flex min-h-0 min-w-0 ' + (bottomExpanded ? 'flex-1' : 'shrink-0')} style={bottomExpanded ? undefined : { height: bottomHeight ?? '33%', maxHeight: 'max(140px, calc(100% - 260px))' }}>
-          <TerminalBlotter positions={positions} orders={openOrders} onSelect={select} expanded={bottomExpanded}
-            onToggleExpand={() => setBottomExpanded((value) => !value)} onCollapse={() => setBottomOpen(false)} />
+          <ErrorBoundary variant="panel" label="Positions and orders">
+            <TerminalBlotter positions={positions} orders={openOrders} onSelect={select} expanded={bottomExpanded}
+              onToggleExpand={() => setBottomExpanded((value) => !value)} onCollapse={() => setBottomOpen(false)} />
+          </ErrorBoundary>
         </div>
       </>}
     </div>}

@@ -118,6 +118,8 @@ class Candle:
     low: float
     close: float
     volume: float
+    observed_from: datetime | None = None
+    observed_through: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,6 +164,7 @@ class Intent:
     setup_state: dict = field(default_factory=dict)
     binding: tuple[int, int] | None = None  # signal and traded instrument at admission
     initial_risk_distance: float = 0.0  # Traded-price points, frozen at entry admission.
+    product_type: str = ''
 
 
 @dataclass(slots=True)
@@ -188,7 +191,6 @@ class Order:
     take_profit: Decimal | None = None
     charge_profile: dict = field(default_factory=dict)
     slippage_pct: Decimal = ZERO
-    persisted: bool = False
     broker_id: str = ''
     broker_ordered_at: datetime | None = None
     broker_updated_at: datetime | None = None
@@ -202,6 +204,7 @@ class Order:
     setup_state: dict = field(default_factory=dict)
     binding: tuple[int, int] | None = None
     initial_risk_distance: float = 0.0
+    product_type: str = ''
 
     @property
     def remaining(self) -> int:
@@ -240,6 +243,7 @@ class Position:
     settled_pnl: Decimal = ZERO  # MTM already paid on the remaining open quantity.
     settled_at: datetime | None = None
     last_fill_at: datetime | None = None
+    product_type: str = ''
 
     def mark_excursion(self, price: Decimal) -> None:
         """Lifetime price excursions use the entry basis, including settled MTM."""
@@ -273,7 +277,8 @@ class ClosedTrade:
     mae: Decimal = ZERO
     mfe: Decimal = ZERO
     slippage: Decimal = ZERO
-    settled_pnl: Decimal = ZERO  # Part of lifetime P&L paid before this exit.
+    settled_pnl: Decimal = ZERO
+    entry_order: str = ''  # Part of lifetime P&L paid before this exit.
 
 
 @dataclass(frozen=True, slots=True)
@@ -301,6 +306,7 @@ class Transition:
     trade: ClosedTrade | None = None
     allocation: Decimal | None = None
     broker_debit: Decimal = ZERO
+    broker_realized: Decimal | None = None
 
 
 @dataclass(slots=True)
@@ -330,6 +336,7 @@ class Account:
     broker_available: Decimal = ZERO
     broker_observed_at: datetime | None = None
     broker_spending: dict[int, Decimal] = field(default_factory=dict)
+    broker_realized_delta: dict[int, Decimal] = field(default_factory=dict)
     settlements: dict[str, int] = field(default_factory=dict)  # source/unit identity -> committed revision
 
     def __post_init__(self):

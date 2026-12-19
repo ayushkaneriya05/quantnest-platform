@@ -58,6 +58,40 @@ function ChartMenu({ label, icon: Icon, text, children }) {
 }
 ChartMenu.propTypes = { label: PropTypes.string.isRequired, icon: PropTypes.elementType, text: PropTypes.node, children: PropTypes.node.isRequired };
 
+function ChartReadoutOverlay({ subscribeReadout, overlays, indicators, showLegend, onToggleLegend, onChangeIndicators }) {
+  const [readout, setReadout] = useState(null);
+  useEffect(() => subscribeReadout(setReadout), [subscribeReadout]);
+  if (!readout) return null;
+  return (
+    <>
+      <div className="terminal-chart-legend" style={{ maxHeight: readout.priceBottom }}>
+        <div className="terminal-chart-readout" aria-label="Candle values">
+          {['open', 'high', 'low', 'close'].map((key) => <span key={key}><b>{key[0].toUpperCase()}</b> {formatNumber(readout.row[key])}</span>)}
+          {overlays.length > 0 && <Button type="button" variant="ghost" size="icon" className="terminal-chart-legend-action"
+            aria-label={showLegend ? 'Collapse overlay legends' : 'Expand overlay legends'} aria-expanded={showLegend}
+            title={showLegend ? 'Collapse overlay legends' : 'Expand overlay legends'}
+            onClick={onToggleLegend}><Layers size={12} /></Button>}
+        </div>
+        {showLegend && overlays.map((study) => <IndicatorLegend key={study.id} study={study} values={readout.values[study.id]} onChange={onChangeIndicators} />)}
+      </div>
+      {readout.panes.map(({ id, top }) => {
+        const study = indicators.find((row) => row.id === id);
+        return study?.visible && <div key={id} className="terminal-chart-pane-legend" style={{ top }}>
+          <IndicatorLegend study={study} values={readout.values[id]} onChange={onChangeIndicators} />
+        </div>;
+      })}
+    </>
+  );
+}
+ChartReadoutOverlay.propTypes = {
+  subscribeReadout: PropTypes.func.isRequired,
+  overlays: PropTypes.array.isRequired,
+  indicators: PropTypes.array.isRequired,
+  showLegend: PropTypes.bool.isRequired,
+  onToggleLegend: PropTypes.func.isRequired,
+  onChangeIndicators: PropTypes.func.isRequired,
+};
+
 export default function ChartView({ symbol, instrument, onBuyClick, onSellClick, onSessionChange, onPriceSelect, className = '' }) {
   const { enums, values } = useEnums(), { resolvedTheme } = useTheme();
   const userId = useSelector((state) => state.auth.user?.id);
@@ -73,7 +107,19 @@ export default function ChartView({ symbol, instrument, onBuyClick, onSellClick,
   const [showLegend, setShowLegend] = useState(true);
   const [tool, setTool] = useState('cursor'), [snap, setSnap] = useState(false);
   const [log, setLog] = useState(false), [expanded, setExpanded] = useState(false), [follow, setFollow] = useState(true);
-  const [readout, setReadout] = useState(null);
+  const [hasData, setHasData] = useState(false);
+  const readoutListenerRef = useRef(null), latestReadoutRef = useRef(null);
+  const subscribeReadout = useCallback((listener) => {
+    readoutListenerRef.current = listener;
+    listener(latestReadoutRef.current);
+    return () => { if (readoutListenerRef.current === listener) readoutListenerRef.current = null; };
+  }, []);
+  const pushReadout = useCallback((next) => {
+    latestReadoutRef.current = next;
+    readoutListenerRef.current?.(next);
+    setHasData((prev) => (prev === Boolean(next) ? prev : Boolean(next)));
+  }, []);
+  const toggleLegend = useCallback(() => setShowLegend((value) => !value), []);
   const canvas = useRef(null), priceNode = useRef(null), chart = useRef(null), latest = useRef({});
   const dataKey = JSON.stringify([symbol, interval]);
   const drawingKey = `terminal.drawings:${userId ?? 'local'}:${symbol ?? ''}`;
@@ -104,7 +150,7 @@ export default function ChartView({ symbol, instrument, onBuyClick, onSellClick,
 
   useLayoutEffect(() => {
     const instance = new TradingChart(canvas.current, {
-      onReadout: setReadout, onFollow: setFollow, onTool: setTool, name: () => latest.current.name,
+      onReadout: pushReadout, onFollow: setFollow, onTool: setTool, name: () => latest.current.name,
       onDrawings: (drawings) => saveSetting(latest.current.drawingKey, drawings),
       loadOlder: () => {
         if (!latest.current.older) return false;
@@ -120,7 +166,7 @@ export default function ChartView({ symbol, instrument, onBuyClick, onSellClick,
     });
     chart.current = instance;
     return () => { instance.destroy(); chart.current = null; };
-  }, []);
+  }, [pushReadout]);
 
   useLayoutEffect(() => {
     chart.current.reset(loadDrawings(drawingKey), interval);
@@ -190,7 +236,7 @@ export default function ChartView({ symbol, instrument, onBuyClick, onSellClick,
       <div className="terminal-chart-toolbar-end">
         <Button type="button" variant="ghost" size="sm" className="terminal-chart-button" aria-label="Logarithmic price scale"
           title="Logarithmic price scale" aria-pressed={log} onClick={() => setLog((value) => !value)}>Log</Button>
-        <IconButton icon={ArrowDownToLine} label="Download chart image" disabled={!readout} onClick={() => chart.current.saveImage()} />
+        <IconButton icon={ArrowDownToLine} label="Download chart image" disabled={!hasData} onClick={() => chart.current.saveImage()} />
       </div>
     </div>
     <div className="terminal-chart-body">
@@ -207,26 +253,16 @@ export default function ChartView({ symbol, instrument, onBuyClick, onSellClick,
       </div>
       <div className="terminal-chart-plot">
         <canvas ref={canvas} tabIndex={0} aria-label={`${instrument?.name || 'Instrument'} ${interval} price chart. Use arrows to pan, plus and minus to zoom.`} />
-        {readout && <>
-          <div className="terminal-chart-legend" style={{ maxHeight: readout.priceBottom }}>
-            <div className="terminal-chart-readout" aria-label="Candle values">
-              {['open', 'high', 'low', 'close'].map((key) => <span key={key}><b>{key[0].toUpperCase()}</b> {formatNumber(readout.row[key])}</span>)}
-              {overlays.length > 0 && <Button type="button" variant="ghost" size="icon" className="terminal-chart-legend-action"
-                aria-label={showLegend ? 'Collapse overlay legends' : 'Expand overlay legends'} aria-expanded={showLegend}
-                title={showLegend ? 'Collapse overlay legends' : 'Expand overlay legends'}
-                onClick={() => setShowLegend((value) => !value)}><Layers size={12} /></Button>}
-            </div>
-            {showLegend && overlays.map((study) => <IndicatorLegend key={study.id} study={study} values={readout.values[study.id]} onChange={setIndicators} />)}
-          </div>
-          {readout.panes.map(({ id, top }) => {
-            const study = indicators.find((row) => row.id === id);
-            return study?.visible && <div key={id} className="terminal-chart-pane-legend" style={{ top }}>
-              <IndicatorLegend study={study} values={readout.values[id]} onChange={setIndicators} />
-            </div>;
-          })}
-        </>}
+        <ChartReadoutOverlay
+          subscribeReadout={subscribeReadout}
+          overlays={overlays}
+          indicators={indicators}
+          showLegend={showLegend}
+          onToggleLegend={toggleLegend}
+          onChangeIndicators={setIndicators}
+        />
         {loading && <div className="terminal-chart-message"><GlobalLoader text="Loading chart…" fullHeight={false} /></div>}
-        {!loading && !readout && <div className="terminal-chart-message">{!symbol ? 'Choose an instrument from your watchlist.'
+        {!loading && !hasData && <div className="terminal-chart-message">{!symbol ? 'Choose an instrument from your watchlist.'
           : data.status === 'error' ? 'Chart history is unavailable.' : 'No candles returned for this range.'}</div>}
       </div>
     </div>

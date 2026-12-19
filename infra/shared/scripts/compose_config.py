@@ -6,7 +6,7 @@ import subprocess
 
 DEPLOYMENT_MODES = ("development", "public", "private")
 DEVELOPMENT_PROFILES = ("market-data", "research", "live")
-DATA_SERVICES = ("postgres", "redis", "redis-cache")
+DATA_SERVICES = ("postgres", "pgbouncer", "redis", "redis-cache")
 
 
 def compose_command(root, mode, *arguments, profiles=()):

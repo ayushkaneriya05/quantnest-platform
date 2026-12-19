@@ -1,6 +1,6 @@
 # backend/marketdata/models.py
 from django.db import models
-from common.encryption import EncryptedTextField
+from common.encryption import EncryptedJSONField, EncryptedTextField
 from django.utils import timezone
 
 from common.models import BaseTimestampModel
@@ -36,8 +36,42 @@ class MarketDataToken(models.Model):
         return f"MarketDataToken(valid={self.is_valid()}, expires_at={self.expires_at})"
 
 
+class MarketDataCredential(BaseTimestampModel):
+    """Multi-provider market-data credentials supporting primary/fallback vendors."""
+
+    id: int
+    provider = models.CharField(max_length=32, db_index=True)
+    account_key = models.CharField(max_length=64, default="default")
+    access_token = EncryptedTextField(null=True, blank=True)
+    refresh_token = EncryptedTextField(null=True, blank=True)
+    config = EncryptedJSONField(default=dict, blank=True)
+    expires_at = models.DateTimeField(null=True, blank=True)
+    is_active = models.BooleanField(default=True)
+    priority = models.PositiveSmallIntegerField(default=10)
+
+    class Meta:
+        db_table = "marketdata_credential"
+        ordering = ["priority", "id"]
+        constraints = [
+            models.UniqueConstraint(fields=["provider", "account_key"], name="unique_marketdata_provider_account"),
+        ]
+        indexes = [
+            models.Index(fields=["provider", "is_active", "priority"], name="md_cred_active_idx"),
+        ]
+
+    def is_valid(self) -> bool:
+        if not self.is_active or not self.access_token:
+            return False
+        if self.expires_at is None:
+            return True
+        return timezone.now() < self.expires_at
+
+    def __str__(self):
+        return f"MarketDataCredential({self.provider}:{self.account_key}, valid={self.is_valid()})"
+
+
 class HistoryCoverage(models.Model):
-    """Successfully acquired ranges. Empty results do not prove there were no trades."""
+    """Provider request ranges, independent of the number of candles stored."""
     id: int
     instrument_id: int
     instrument = models.ForeignKey(Instrument, on_delete=models.CASCADE)
@@ -47,11 +81,13 @@ class HistoryCoverage(models.Model):
     end = models.DateTimeField()
     checked_at = models.DateTimeField(auto_now=True)
     expires_at = models.DateTimeField(null=True, blank=True)
-    rejected_times = models.JSONField(default=list, db_default=[], blank=True,
-        help_text='UTC epoch seconds of provider candles excluded for invalid OHLCV')
+    has_data = models.BooleanField(null=True)
 
     class Meta:
-        indexes = [models.Index(fields=['instrument', 'provider', 'timeframe', 'start'], name='history_coverage_source')]
+        indexes = [
+            models.Index(fields=['instrument', 'provider', 'timeframe', 'start', 'end'], name='history_coverage_source'),
+            models.Index(fields=['expires_at'], name='history_coverage_expiry'),
+        ]
         constraints = [models.CheckConstraint(condition=models.Q(end__gt=models.F('start')), name='history_coverage_forward')]
 
 

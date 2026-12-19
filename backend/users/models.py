@@ -1,16 +1,22 @@
 import hashlib
+import hmac
 import secrets
-import string
 import uuid
+from typing import Any
 
+from django.conf import settings
 from django.contrib.auth.models import AbstractUser
 from django.core.exceptions import ValidationError
 from django.core.validators import MinLengthValidator
 from django.db import models
 
+_BACKUP_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # 32 unambiguous chars (5 bits/char)
+_BACKUP_CODE_LENGTH = 16  # 80 bits of entropy, formatted XXXX-XXXX-XXXX-XXXX
+
 
 class User(AbstractUser):
     id: int
+    totpdevice_set: "models.Manager[Any]"
     first_name = models.CharField(max_length=30, blank=True)
     last_name = models.CharField(max_length=30, blank=True)
     email = models.EmailField(unique=True)
@@ -57,27 +63,33 @@ class BackupCode(models.Model):
         return f"BackupCode({self.user.username}, {status})"
 
     @staticmethod
-    def generate_codes(count=10):
-        """Generate a set of backup codes. Returns list of (raw_code, code_hash)."""
-        codes = []
+    def _hash_code(user_id: int, normalized: str) -> str:
+        """Keyed HMAC-SHA256 bound to SECRET_KEY and user_id (resistant to offline DB-dump cracking)."""
+        key = settings.SECRET_KEY.encode("utf-8")
+        message = f"quantnest:backup-code:v2:{user_id}:{normalized}".encode("utf-8")
+        return hmac.new(key, message, hashlib.sha256).hexdigest()
+
+    @staticmethod
+    def generate_codes(count: int = 10, *, user_id: int) -> list[tuple[str, str]]:
+        """Generate high-entropy backup codes. Returns list of (formatted_code, code_hash)."""
+        codes: list[tuple[str, str]] = []
         for _ in range(count):
-            raw_code = "".join(secrets.choice(string.digits) for _ in range(8))
-            # Format as XXXX-XXXX for readability
-            formatted = f"{raw_code[:4]}-{raw_code[4:]}"
-            code_hash = hashlib.sha256(formatted.encode()).hexdigest()
-            codes.append((formatted, code_hash))
+            raw = "".join(secrets.choice(_BACKUP_CODE_ALPHABET) for _ in range(_BACKUP_CODE_LENGTH))
+            formatted = "-".join(raw[i : i + 4] for i in range(0, _BACKUP_CODE_LENGTH, 4))
+            codes.append((formatted, BackupCode._hash_code(user_id, raw)))
         return codes
 
     @staticmethod
-    def verify_code(user, raw_code):
-        """Verify a backup code. Returns True if valid and marks it as used."""
+    def verify_code(user, raw_code: str) -> bool:
+        """Verify a backup code atomically. Returns True if valid and marks it as used."""
         from django.utils import timezone
 
-        digits = raw_code.replace("-", "").replace(" ", "").strip()
-        if len(digits) != 8 or not digits.isdigit():
+        if not isinstance(raw_code, str):
             return False
-        formatted = f"{digits[:4]}-{digits[4:]}"
-        code_hash = hashlib.sha256(formatted.encode()).hexdigest()
+        normalized = raw_code.upper().replace("-", "").replace(" ", "").strip()
+        if len(normalized) != _BACKUP_CODE_LENGTH or any(ch not in _BACKUP_CODE_ALPHABET for ch in normalized):
+            return False
+        code_hash = BackupCode._hash_code(user.pk, normalized)
         updated = BackupCode.objects.filter(
             user=user, code_hash=code_hash, is_used=False
         ).update(is_used=True, used_at=timezone.now())

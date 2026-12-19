@@ -4,6 +4,7 @@ These functions run during admission, warmup or history repair. They are never
 called by numerical evaluation, matching or financial transition functions.
 """
 from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
@@ -47,11 +48,24 @@ def historical_contract(instrument: 'Instrument', start, end) -> Contract:
         option_type=instrument.option_type)
 
 
-def candles_from_frame(frame, timeframe: str, calendar: MarketSessionCalendar) -> list[Candle]:
-    """A data frame is indexed by candle OPEN; completion is exchange-calendar time."""
-    return [Candle(row.Index.to_pydatetime(), calendar.candle_close(row.Index, timeframe),
-                   row.open, row.high, row.low, row.close, row.volume)
-            for row in frame.itertuples()]
+def candles_from_frame(frame, *, intraday: bool) -> list[Candle]:
+    """Vectorized NumPy column extraction avoiding slow pandas itertuples() namedtuple boxing."""
+    if frame.empty:
+        return []
+    timestamps = frame.index.to_pydatetime()
+    opens = frame['open'].to_numpy(dtype=float, copy=False)
+    highs = frame['high'].to_numpy(dtype=float, copy=False)
+    lows = frame['low'].to_numpy(dtype=float, copy=False)
+    closes = frame['close'].to_numpy(dtype=float, copy=False)
+    volumes = frame['volume'].to_numpy(dtype=float, copy=False)
+    return [
+        Candle(ts, datetime.fromtimestamp(int(available), timezone.utc), float(o), float(h), float(l), float(c), float(v),
+               datetime.fromtimestamp(int(first), timezone.utc) if intraday else ts,
+               datetime.fromtimestamp(int(last), timezone.utc) + timedelta(minutes=1) if intraday else None)
+        for ts, o, h, l, c, v, available, first, last in zip(
+            timestamps, opens, highs, lows, closes, volumes,
+            frame['available_at'], frame['source_start'], frame['source_end'])
+    ]
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,7 +135,17 @@ def compile_markets(config: dict, version: int, *, as_of=None, retained=None, se
         prepared_selections[route] = selector, candidates
         instruments.update(candidates)
         bindings[route]['trade'] = next(iter(candidates))
-    calendars = {identity: MarketSessionCalendar.for_instrument(item) for identity, item in instruments.items()}
+    # Deduplicate ExchangeConfig lookups by (exchange, segment) so compiling a
+    # 512-contract option chain runs 1-2 queries instead of 512+ N+1 queries.
+    shared_calendars: dict[tuple[str, int], MarketSessionCalendar] = {}
+    calendars = {}
+    for identity, item in instruments.items():
+        cal_key = (item.exchange, item.segment)
+        cal = shared_calendars.get(cal_key)
+        if cal is None:
+            cal = MarketSessionCalendar.for_instrument(item)
+            shared_calendars[cal_key] = cal
+        calendars[identity] = cal
     programs, inputs = {}, {identity: [] for identity in instruments}
     for watch in watches:
         route = watch['route_id'], watch['leg_id']

@@ -30,7 +30,7 @@ export default function TradeJournal() {
     {error && <div role="alert" className="rounded-xl border border-loss/30 bg-loss/10 p-3 text-sm text-loss">
       {error}<Button variant="ghost" size="sm" onClick={reload}>Retry</Button>
     </div>}
-    <TradeTable trades={trades} loading={loading} page={Number(filters.page || 1)} onPage={turnPage} onPageSize={setPageSize} onReview={setSelected} />
+    <TradeTable trades={trades} loading={loading} page={Number(filters.page || 1)} pageSize={Number(filters.page_size || 20)} onPage={turnPage} onPageSize={setPageSize} onReview={setSelected} />
     {!!details?.mistake_tags?.length && <section className="rounded-xl border border-border bg-background/60 p-3">
       <h2 className="font-semibold">Patterns in your reviews</h2>
       <p className="mt-1 text-xs text-muted-foreground">Tags reflect your assessment. A close with several tags appears in each group.</p>

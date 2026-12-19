@@ -22,7 +22,7 @@ import {
   referencesFormula,
   referencesCapture,
 } from "../strategyExpressions";
-import { expressionContexts } from "../studioPresentation";
+import { expressionContexts, expressionText } from "../studioPresentation";
 
 export default function StudioConditions({
   document,
@@ -224,6 +224,11 @@ export default function StudioConditions({
               (input) =>
                 input.context === "market" && input.source === "signal",
             );
+            const preview = expressionText(
+              group.condition,
+              enums,
+              document.time_rule.candle_timeframe,
+            );
             return (
               <details
                 key={group.id}
@@ -240,9 +245,16 @@ export default function StudioConditions({
                 data-group-id={group.id}
               >
                 <summary className="studio-group-summary">
-                  <strong className="min-w-0 flex-1 break-words text-sm">
-                    {group.name}
-                  </strong>
+                  <div className="min-w-0 flex-1">
+                    <strong className="block break-words text-sm">
+                      {group.name}
+                    </strong>
+                    {preview && (
+                      <span className="mt-0.5 block truncate text-xs font-normal text-muted-foreground" title={preview}>
+                        {preview}
+                      </span>
+                    )}
+                  </div>
                   <span className="studio-tag">
                     {group.is_active === false ? "Disabled" : "Enabled"}
                   </span>

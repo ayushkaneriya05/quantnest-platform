@@ -164,8 +164,9 @@ sequenceDiagram
 
 The current Studio execution generates market orders. Manual limit/stop ticket
 matching belongs to the simulated Terminal; it is not a hidden Live strategy
-setting. Equity product mapping uses CNC and derivatives MARGIN rather than
-switching product merely because the strategy is called Intraday.
+setting. Intraday strategies default to INTRADAY. Other strategies default to
+CNC for stocks, ETFs and bonds and MARGIN for derivatives. Closing orders use
+the product recorded on the open position, including after recovery.
 
 ### Ambiguous submission
 
@@ -194,7 +195,8 @@ broker timestamps, exchange ID and rejection text.
 2. Match the exact stored broker order ID first.
 3. Otherwise parse the exact `QN` plus positive local-order-ID tag and validate
    that the candidate is owned by this credential/session/allocation.
-4. Reject conflicting IDs or supplied symbol/side/quantity inconsistencies.
+4. Reject conflicting IDs or inconsistencies in the supplied symbol, side,
+   product or quantity.
 5. Ignore unmatched external orders rather than import an unrelated position.
 6. Queue a `BROKER` command to the account owner.
 
@@ -224,9 +226,13 @@ financial implementation that independently rebuilds trades from a broker tradeb
   is enabled. It groups by credential rather than calling the broker per session.
 - It includes active/paused/stopping/error work and accounts with unresolved orders
   or open exposure, rather than assuming only RUNNING sessions need recovery.
-- User **Sync** requests an owned orderbook reconciliation for the session's broker
+- **Reconcile orders** requests an owned orderbook reconciliation for the session's broker
   account. It does not import all broker positions/trades.
 - Funds snapshots refresh the financial ceiling separately from order fills.
+- If a submission remains UNKNOWN after 60 seconds and the order book omits it,
+  reconciliation records a mismatch and retains its reservation. Repeated misses
+  cannot release the reservation or trigger a resubmission. Check the broker's
+  order book and reconcile the original order before taking further action.
 - WebSocket disconnects can increase confirmation delay until REST catches up;
   they do not justify marking an order filled locally.
 

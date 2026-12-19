@@ -11,22 +11,34 @@ from common.enums import (
 from notifications.services import NotificationService
 
 from .models import (
-    PaperPosition, PaperAccount, PaperTradingSession,
+    PaperOrder, PaperPosition, PaperAccount, PaperTradingSession,
     Portfolio, CapitalAllocation, FundTransaction
 )
+
+
+DEFAULT_VIRTUAL_CAPITAL = Decimal("1000000")
 
 
 class PortfolioService:
     @staticmethod
     def get_or_create_portfolio(user):
-        portfolio, _ = Portfolio.objects.get_or_create(
+        portfolio, created = Portfolio.objects.get_or_create(
             user=user,
             defaults={
                 "name": "Primary Portfolio",
-                "initial_capital": Decimal("0"),
-                "current_capital": Decimal("0"),
+                "initial_capital": DEFAULT_VIRTUAL_CAPITAL,
+                "current_capital": DEFAULT_VIRTUAL_CAPITAL,
             },
         )
+        if created:
+            FundTransaction.objects.create(
+                portfolio=portfolio,
+                transaction_type=TransactionType.DEPOSIT,
+                amount=DEFAULT_VIRTUAL_CAPITAL,
+                balance_before=Decimal("0"),
+                balance_after=DEFAULT_VIRTUAL_CAPITAL,
+                notes="Initial virtual trading capital",
+            )
         return portfolio
 
     @staticmethod
@@ -77,7 +89,7 @@ class PortfolioService:
         from common.enums import ExecutionMode, ExecutionCommandType
         allocation = CapitalAllocation.objects.select_for_update().get(pk=allocation.pk)
         portfolio = Portfolio.objects.select_for_update().get(pk=allocation.portfolio_id)
-        account = PaperAccount.objects.filter(allocation_id=allocation.pk).first()
+        account = PaperAccount.objects.select_for_update().filter(allocation_id=allocation.pk).first()
         delta = amount - allocation.allocated_amount
         if not amount.is_finite() or amount <= 0:
             raise ValueError("Allocation must be positive.")
@@ -202,6 +214,9 @@ class PaperExecutionService:
             account=session.account, strategy=session.strategy, quantity__gt=0
         ).exists():
             raise ValueError("Close all open positions before changing paper execution costs.")
+        from execution.order_reports import ACTIVE
+        if PaperOrder.objects.filter(account=session.account, status__in=ACTIVE).exists():
+            raise ValueError("Cancel or finish active orders before changing paper execution costs.")
 
         slippage_pct, profile, snapshot = PaperExecutionService._resolve_cost_configuration(
             session.user, slippage_pct, charge_profile_id, include_charges
@@ -305,7 +320,7 @@ class PaperExecutionService:
     def resume_session(session):
         from django.contrib.auth import get_user_model
         get_user_model().objects.select_for_update().get(pk=session.account.user_id)
-        account = PaperAccount.objects.select_for_update().get(pk=session.account_id)
+        PaperAccount.objects.select_for_update().get(pk=session.account_id)
         CapitalAllocation.objects.select_for_update().get(pk=session.allocation_id)
         session = PaperTradingSession.objects.select_for_update().get(pk=session.pk)
         from strategies.services import StrategyDeploymentService

@@ -1,9 +1,13 @@
 {$ORIGIN_HOSTNAME} {
 	encode zstd gzip
+	log {
+		output stdout
+		format json
+	}
 	request_body {
 		max_size 12MB
 	}
-	@internal path /api/v1/research/tools /api/v1/research/tools/*
+	@internal path /api/v1/research/tools /api/v1/research/tools/* /metrics /metrics/*
 	respond @internal "Not found" 404
 	reverse_proxy api:8000 {
 		header_up X-Forwarded-Proto https
@@ -12,5 +16,6 @@
 	header {
 		X-Content-Type-Options nosniff
 		Referrer-Policy strict-origin-when-cross-origin
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
 	}
 }

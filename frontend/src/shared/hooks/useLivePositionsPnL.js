@@ -1,18 +1,19 @@
 import { useEffect, useMemo } from "react";
 import { useEnums } from "@/shared/context/EnumsContext";
 import { useWebSocket } from "./useWebSocket";
+import { useQuotesForSymbols } from "../realtime/quoteStore";
 import { valuePositions } from "../utils/positionValuation";
 
 const EMPTY_POSITIONS = [];
 
 /**
- * Calculate P&L from LivePosition serializer rows and the central quote store.
- * Paper and Terminal adapters below supply this same row format.
+ * Calculate P&L from LivePosition serializer rows and the external quoteStore.
+ * Only re-renders when a symbol in `positions` receives a newer tick.
  */
 export function useLivePositionsPnL(positions = EMPTY_POSITIONS) {
   const { values } = useEnums();
   const sell = values.Side?.SELL;
-  const { subscribe, tickData, isConnected } = useWebSocket();
+  const { subscribe, isConnected } = useWebSocket();
   const symbols = useMemo(
     () => [...new Set(positions
       .map((position) => position.instrument_symbol)
@@ -20,6 +21,7 @@ export function useLivePositionsPnL(positions = EMPTY_POSITIONS) {
     [positions],
   );
   const symbolsKey = symbols.join("\u001f");
+  const quotes = useQuotesForSymbols(symbols);
 
   // Position polling may replace the array every few seconds. Subscribe only
   // when the instrument set changes, not on every refresh.
@@ -30,13 +32,13 @@ export function useLivePositionsPnL(positions = EMPTY_POSITIONS) {
   }, [subscribe, symbolsKey]);
 
   return useMemo(() => {
-    const valuation = valuePositions(positions, tickData, sell, isConnected);
+    const valuation = valuePositions(positions, quotes, sell, isConnected);
     return { ...valuation, totals: {
       totalInvested: valuation.summary.invested,
       totalUnrealizedPnL: valuation.summary.unrealized_pnl,
       totalCurrentValue: valuation.summary.current_value,
     } };
-  }, [positions, tickData, isConnected, sell]);
+  }, [positions, quotes, isConnected, sell]);
 }
 
 /** Summary inputs include all matching positions, even when the table is paged. */

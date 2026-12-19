@@ -41,14 +41,6 @@ export function formatTime(value, options = {}) {
   return formatDateTime(value, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', ...options });
 }
 
-// Exchange dates identify daily/weekly/monthly chart bars.
-export function formatDateKey(value) {
-  const parts = getFormatter('date', { year: 'numeric', month: '2-digit', day: '2-digit' })
-    .formatToParts(new Date(value));
-  const part = (type) => parts.find((item) => item.type === type).value;
-  return part('year') + '-' + part('month') + '-' + part('day');
-}
-
 // A date-picker value represents a calendar date in the user's browser.
 export function formatDateInput(date) {
   return date ? [date.getFullYear(), String(date.getMonth() + 1).padStart(2, '0'),

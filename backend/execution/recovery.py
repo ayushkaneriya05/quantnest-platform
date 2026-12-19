@@ -5,7 +5,10 @@ Model queries here also supply session configuration to the admission thread;
 they are never part of an observation or fill calculation.
 """
 from datetime import timedelta
+from decimal import Decimal
 from uuid import NAMESPACE_URL, uuid5
+
+from django.utils import timezone
 
 from common.costs import snapshot_charge_profile
 from common.enums import ExecutionMode, ExecutionSessionStatus, InstrumentType, OrderIntent, OrderType, Side, TerminalOrderType
@@ -61,7 +64,12 @@ def _strategy_account(key) -> Account:
     mode, identity = key
     sessions = sessions_for_account(key)
     if mode == ExecutionMode.PAPER:
-        account = Account(key, PaperAccount.objects.get(pk=identity).current_balance)
+        account = Account(
+            key,
+            PaperAccount.objects.get(pk=identity).current_balance,
+            futures_margin_pct=Decimal('15'),
+            short_option_margin_pct=Decimal('20'),
+        )
         positions = PaperPosition.objects.filter(account_id=identity)
         orders = PaperOrder.objects.filter(account_id=identity, status__in=ACTIVE_STATUSES)
         session_by_allocation = {session.allocation_id: session for session in sessions}
@@ -75,8 +83,20 @@ def _strategy_account(key) -> Account:
         orders = LiveOrder.objects.filter(broker_credential_id=identity, status__in=ACTIVE_STATUSES)
         session_by_allocation = {session.allocation_id: session for session in sessions}
     configure_sessions(account, sessions)
+    def _resolve_paper_session(record):
+        alloc_id = getattr(record, 'allocation_id', None)
+        if alloc_id is not None and alloc_id in session_by_allocation:
+            return session_by_allocation[alloc_id]
+        target = (record.route_id, record.leg_id)
+        for candidate in sessions:
+            if candidate.strategy_id == record.strategy_id and any(
+                    (w['route_id'], w['leg_id']) == target
+                    for w in deployed_version(candidate).config_snapshot['watchlist_instruments']):
+                return candidate
+        raise ValueError(f'No active paper session owns route {target} for account {identity}.')
+
     for record in positions.select_related('instrument').filter(quantity__gt=0):
-        session = sessions[0] if isinstance(record, PaperPosition) else session_by_allocation[record.allocation_id]
+        session = _resolve_paper_session(record) if isinstance(record, PaperPosition) else session_by_allocation[record.allocation_id]
         contract = contract_from_instrument(record.instrument)
         unit = mode, session.pk, record.route_id, record.leg_id
         watch = next(item for item in deployed_version(session).config_snapshot['watchlist_instruments']
@@ -90,21 +110,26 @@ def _strategy_account(key) -> Account:
             settled_pnl=record.settled_pnl, binding=(binding['signal'], contract.instrument_id))
         owner_filter = {'account_id': identity} if isinstance(record, PaperPosition) else {'allocation_id': record.allocation_id}
         last_fill = (PaperOrder if mode == ExecutionMode.PAPER else LiveOrder).objects.filter(
-            **owner_filter, route_id=record.route_id, leg_id=record.leg_id,
+            **owner_filter, strategy_id=record.strategy_id, route_id=record.route_id, leg_id=record.leg_id,
             instrument_id=record.instrument_id, executed_at__gte=record.opened_at
-        ).order_by('-executed_at').values_list('executed_at', flat=True).first()
-        position.last_fill_at = last_fill or position.opened_at
+        ).order_by('-executed_at', '-pk').values_list('executed_at', 'product_type').first()
+        position.last_fill_at = last_fill[0] if last_fill else position.opened_at
+        position.product_type = record.product_type if isinstance(record, LivePosition) else (
+            last_fill[1] if last_fill else contract.product)
         account.positions[unit], account.position_revisions[unit] = position, 1
     for record in orders.select_related('instrument'):
-        session = sessions[0] if isinstance(record, PaperOrder) else session_by_allocation[record.allocation_id]
+        session = _resolve_paper_session(record) if isinstance(record, PaperOrder) else session_by_allocation[record.allocation_id]
         contract = contract_from_instrument(record.instrument)
         unit = mode, session.pk, record.route_id, record.leg_id
         watch = next(item for item in deployed_version(session).config_snapshot['watchlist_instruments']
                      if (item['route_id'], item['leg_id']) == unit[2:])
         binding = InstrumentResolver.input_bindings(watch)
-        filled_value = record.filled_quantity * (record.avg_fill_price or ZERO)
+        filled_value = (record.filled_value if isinstance(record, LiveOrder)
+                        else record.filled_quantity * (record.avg_fill_price or ZERO))
         order = Order(str(record.request_id), unit, contract, record.side, record.quantity,
-            record.created_at, record.reason, order_type=record.order_type, price=record.price,
+            record.created_at, record.reason, order_type=record.order_type, product_type=record.product_type,
+            price=record.price if record.order_type in (OrderType.LIMIT, OrderType.STOP_LIMIT) else None,
+            trigger=getattr(record, 'trigger_price', None), reference_price=record.price or ZERO,
             filled=record.filled_quantity, filled_value=filled_value, status=record.status,
             version=account.versions[session.pk], charge_profile=account.profiles.get(session.pk, {}),
             binding=(binding['signal'], contract.instrument_id))
@@ -152,7 +177,7 @@ def _terminal_account(identity: int) -> Account:
                 from dataclasses import replace
                 remaining, kept = fill.quantity, []
                 for lot in sorted(position.lots, key=lambda item: (
-                    item.at.astimezone().date() != fill.timestamp.astimezone().date(), item.at)):
+                    timezone.localdate(item.at) != timezone.localdate(fill.timestamp), item.at)):
                     used = min(remaining, lot.quantity)
                     remaining -= used
                     if lot.quantity > used:
@@ -237,10 +262,12 @@ def load_configuration(key, *, instrument_ids=(), committed=False):
                 if owned.unit[1] == session.pk:
                     retained.setdefault(owned.unit[2:], set()).add(owned.contract.instrument_id)
         compiled = compile_markets(snapshot, version.pk, retained=retained)
+        loaded_cals: set[int] = set()
         for identity, calendar in compiled.calendars.items():
-            # Both numerical preparation and admission carry holiday-aware
-            # calendars into workers; the event loop never queries holidays.
-            calendar.load_holidays(today-timedelta(days=7), today+timedelta(days=31))
+            # Deduplicate holiday loading across shared segment calendars (1 query per segment, not 512).
+            if id(calendar) not in loaded_cals:
+                calendar.load_holidays(today-timedelta(days=7), today+timedelta(days=31))
+                loaded_cals.add(id(calendar))
             prepared_calendars[identity] = calendar
         sizing = {}
         for watch in snapshot['watchlist_instruments']:
@@ -257,7 +284,8 @@ def load_configuration(key, *, instrument_ids=(), committed=False):
                     working = next((order for order in state.working.values() if order.unit == unit), None) if state else None
                     pinned = owned or working
                     if pinned is not None:
-                        assert program.binding is not None
+                        if program.binding is None:
+                            raise ValueError('Automatic selection program is missing its route binding.')
                         program = replace(program, binding=(program.binding[0], pinned.contract.instrument_id))
                     ids.update(program.candidates)
                     sources.update({str(identity): symbol for identity, symbol in program.candidates.items()})
@@ -273,7 +301,8 @@ def load_configuration(key, *, instrument_ids=(), committed=False):
             sizing[unit] = rule
         paper = isinstance(session, PaperTradingSession)
         allocation = session.allocation
-        assert allocation is not None
+        if allocation is None:
+            raise ValueError(f'Session {session.pk} is missing its capital allocation.')
         sessions[session.pk] = dict(version=version.pk,
             status=status, sizing=sizing,
             profile=session.charge_profile_snapshot if isinstance(session, PaperTradingSession) and session.include_charges else {},

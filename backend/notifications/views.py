@@ -1,5 +1,5 @@
 from common.validation import validate_value
-from typing import cast
+from typing import Any, cast
 from rest_framework.request import Request
 from common.pagination import StandardPagination
 from django.db.models import Q
@@ -18,7 +18,7 @@ class NotificationViewSet(mixins.DestroyModelMixin, viewsets.ReadOnlyModelViewSe
     serializer_class = NotificationSerializer
     permission_classes = [permissions.IsAuthenticated]
 
-    def get_queryset(self):
+    def get_queryset(self) -> Any:
         qs = Notification.objects.filter(user=self.request.user)
         if self.action == 'list':
             search = self.request.query_params.get('search', '')[:100]
@@ -59,6 +59,6 @@ class NotificationPreferenceViewSet(mixins.ListModelMixin, mixins.UpdateModelMix
     permission_classes = [permissions.IsAuthenticated]
     http_method_names = ["get", "patch", "put", "head", "options"]
 
-    def get_queryset(self):
+    def get_queryset(self) -> Any:
         NotificationService.ensure_preferences(self.request.user)
         return NotificationPreference.objects.filter(user=self.request.user).order_by("type")

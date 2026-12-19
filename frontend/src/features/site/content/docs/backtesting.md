@@ -52,10 +52,12 @@ indicators and rolling windows. Warmup prepares values; it does not trade before
 your requested interval. Separate signal and traded instruments both need the
 history their rules and execution require.
 
-Candles follow exchange/segment sessions and holidays. Higher-timeframe inputs
-become available only when their bars complete. Missing data is not filled with
-invented trades, and a quiet instrument need not have a trade every minute.
-Read coverage warnings before interpreting a result as evidence about your rules.
+Historical candles are grouped by local exchange date, using the prices
+actually stored. **Historical data coverage** shows stored candles, observed
+days and unchecked date ranges. A quiet instrument may have gaps between
+candles. Higher-timeframe inputs become available after their period ends.
+Daily-only tests use the next observed opening price for signals based on
+completed daily data. Strategies with clock-based schedules use intraday prices.
 
 If the saved strategy sets **Daily square-off**, the replay closes open
 positions at the first eligible contract price at or after the cutoff. Check

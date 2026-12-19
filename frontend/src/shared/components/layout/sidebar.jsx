@@ -75,7 +75,7 @@ const navigationSections = [
     id: 'tools', label: 'Trading Tools', icon: Wrench,
     iconClassName: 'text-teal-700 dark:text-teal-400',
     links: [
-      { to: '/terminal', label: 'Trading Terminal', icon: CandlestickChart, scope: 'paper' },
+      { to: '/terminal', label: 'Trading Terminal', icon: CandlestickChart },
       { to: '/brokers/charge-profiles', label: 'Charge Profiles', icon: ReceiptText },
     ],
   },

@@ -8,7 +8,7 @@ The replay never waits for another OHLC landmark to price a generated order.
 """
 from collections import Counter
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, time, timedelta
 from decimal import Decimal
 from heapq import merge
 from itertools import groupby
@@ -17,6 +17,8 @@ from typing import cast
 
 from common.enums import CandleTimeframe, ExecutionMode, ExecutionSessionStatus, OrderIntent, OrderType, RuleType, Side
 from instruments.services import InstrumentResolver
+from marketdata.calendar import ObservedSessions
+from marketdata.contracts import interval_minutes
 
 from .compiler import FeatureGraph, compile_strategy
 from .engine import EvaluationUnit
@@ -28,20 +30,45 @@ from .types import Account, ClosedTrade, Contract, DAILY_SQUARE_OFF, Intent, Tic
 
 
 def observation_timeframe(schedule: dict) -> str:
-    """A clock exit needs intraday observations even with daily rule candles."""
-    return CandleTimeframe.M1 if schedule.get('square_off_time') else schedule['candle_timeframe']
+    """Clock constraints need minute prices. Longer strategies can use daily opening observations."""
+    base = schedule['candle_timeframe']
+    if interval_minutes(base) or any(
+            schedule.get(key) for key in ('square_off_time', 'start_time', 'end_time', 'no_trade_windows')):
+        return CandleTimeframe.M1
+    return CandleTimeframe.D1
 
 
 class Replay:
     def __init__(self, *, identity: int, version: int, config: dict, markets: list[PreparedMarket],
                  start: datetime, end: datetime, capital: Decimal, profile: dict, slippage: Decimal,
-                 selections=None):
+                 selections=None,
+                 futures_margin_pct: Decimal | None = None,
+                 short_option_margin_pct: Decimal | None = None):
         self.identity, self.start, self.end = identity, start, end
-        self.account = Account((ExecutionMode.BACKTEST, identity), capital,
-            versions={identity: version}, statuses={identity: ExecutionSessionStatus.RUNNING},
-            profiles={identity: profile}, slippage={identity: slippage})
+        margin_cfg = config.get('margin_config') or {}
+        fut_margin = (
+            futures_margin_pct
+            if futures_margin_pct is not None
+            else Decimal(str(margin_cfg.get('futures_margin_pct', '15')))
+        )
+        short_opt_margin = (
+            short_option_margin_pct
+            if short_option_margin_pct is not None
+            else Decimal(str(margin_cfg.get('short_option_margin_pct', '20')))
+        )
+        self.account = Account(
+            (ExecutionMode.BACKTEST, identity),
+            capital,
+            versions={identity: version},
+            statuses={identity: ExecutionSessionStatus.RUNNING},
+            profiles={identity: profile},
+            slippage={identity: slippage},
+            futures_margin_pct=fut_margin,
+            short_option_margin_pct=short_opt_margin,
+        )
         self.units, self.graphs = {}, {}
         self.markets = {market.instrument_id: market for market in markets}
+        self.sessions = {market.instrument_id: ObservedSessions(market.calendar.zone) for market in markets}
         self.bindings = {}
         listeners: dict[int, set[UnitKey]] = {}
         self.candle_entries: dict[UnitKey, tuple[tuple[tuple[FeatureGraph, str], ...],
@@ -68,7 +95,8 @@ class Replay:
             key = route_key(ExecutionMode.BACKTEST, identity, watch)
             program = compile_strategy(config, version, calendar=self.markets[instrument].calendar,
                 signal_calendar=self.markets[binding['signal']].calendar)
-            program = replace(program, binding=(binding['signal'], instrument), selection=selection, candidates=candidates)
+            program = replace(program, binding=(binding['signal'], instrument), selection=selection,
+                              candidates=candidates, historical=True)
             self.units[key] = EvaluationUnit(key, self.account.key, program)
             self.bindings[key] = binding
             sources = binding if selection is None else {'signal': binding['signal'], **{str(key): key for key in candidates}}
@@ -78,7 +106,7 @@ class Replay:
                 listeners.setdefault(source, set()).add(key)
                 projection = program if binding['signal'] == instrument else program.for_source('signal' if role == 'signal' else 'trade')
                 capacity = max(projection.counts.values()) + 8
-                graph = self.graphs.setdefault(source, FeatureGraph(self.markets[source].calendar, capacity=capacity))
+                graph = self.graphs.setdefault(source, FeatureGraph(self.sessions[source], capacity=capacity))
                 graph.capacity = max(graph.capacity, capacity)
                 graph.register(projection)
             if selection is None:
@@ -95,6 +123,17 @@ class Replay:
             self.account.sizing[key] = sizing
         self.listeners = {instrument: tuple(sorted(keys)) for instrument, keys in listeners.items()}
         self.symbol_graphs = {self.markets[key].symbol: graph for key, graph in self.graphs.items()}
+        # Detect signal-only markets whose traded legs are exclusively Put (PE) options so
+        # underlying OHLC extremes pair coherently with inverse-delta Put option extremes.
+        self._inverse_signal_markets: set[int] = set()
+        for inst_id, route_keys in self.listeners.items():
+            traded_contracts = [
+                self.markets[self.bindings[rk]['trade']].contract
+                for rk in route_keys
+                if self.bindings[rk]['signal'] == inst_id and self.bindings[rk]['trade'] != inst_id
+            ]
+            if traded_contracts and all(c is not None and c.option_type == 'PE' for c in traded_contracts):
+                self._inverse_signal_markets.add(inst_id)
         self.trades: list[ClosedTrade] = []
         self.settlements = []
         self.equity: list[tuple[datetime, Decimal]] = []
@@ -110,26 +149,42 @@ class Replay:
                 yield bar.closed_at, 0, instrument, timeframe, bar
         def observations():
             long = self.entry_side == Side.BUY
+            # Invert OHLC extreme visitation for signal markets driving inverse-delta PE legs
+            # so underlying adverse move (high) aligns with PE adverse move (low) at phase 1.
+            adverse_is_low = (not long) if instrument in self._inverse_signal_markets else long
             for bar in market.candles[self.base_timeframe]:
                 if bar.opened_at < self.start or bar.closed_at > self.end:
                     continue
-                span = bar.closed_at - bar.opened_at
-                prices = (bar.open, bar.low if long else bar.high, bar.high if long else bar.low, bar.close)
+                opening = bar.observed_from or bar.opened_at
+                if bar.observed_from is not None and bar.observed_through is None:
+                    # Daily OHLC has no intraday trade clock. The opening
+                    # observation prices signals from previously completed bars.
+                    yield opening, 2, instrument, '', (bar.open, True)
+                    continue
+                closing = bar.observed_through or bar.closed_at
+                span = closing - opening
+                prices = (bar.open, bar.low if adverse_is_low else bar.high,
+                          bar.high if adverse_is_low else bar.low, bar.close)
                 for index, price in enumerate(prices):
                     # Close precedes the next open at the same clock instant.
                     phase = 1 if index == 3 else 2
-                    yield bar.opened_at + span * (index / 3), phase, instrument, '', (price, index == 3)
+                    yield opening + span * (index / 3), phase, instrument, '', (price, index == 3)
         settlement_events = ((price.available_at, 3, instrument, '', price) for price in market.settlements)
         def expiration():
             if market.contract is not None and market.contract.expiry is not None:
-                cutoff = market.calendar.session_close(market.contract.expiry)
+                cutoff = datetime.combine(market.contract.expiry + timedelta(days=1), time.min, market.calendar.zone)
                 if self.start <= cutoff <= self.end:
                     yield cutoff, 4, instrument, '', None
-        return merge(*(completed(tf, bars) for tf, bars in market.candles.items()), observations(), settlement_events, expiration(),
+        graph = self.graphs[instrument]
+        return merge(*(completed(tf, bars) for tf, bars in market.candles.items() if tf in graph.counts),
+                     observations(), settlement_events, expiration(),
                      key=lambda item: (item[0].timestamp(), *item[1:4]))
 
     def _commit(self, transition) -> None:
         acknowledge(self.account, transition.revision)
+        if transition.order.identity not in self.account.working:
+            # Prune terminal orders during replay so long multi-year backtests stay O(1) RAM.
+            self.account.orders.pop(transition.order.identity, None)
         if transition.trade is not None:
             self.trades.append(transition.trade)
         unit = self.units[transition.order.unit]
@@ -184,9 +239,9 @@ class Replay:
             unit, binding = self.units[target], self.bindings[target]
             position = self.account.positions.get(target)
             if (position is not None and position.contract.instrument_id == instrument and
-                    unit.program.square_off_due(at, since=position.opened_at, calendar=market.calendar)
-                    and market.calendar.is_open(at)):
-                if market.calendar.session_bounds(position.opened_at)[0] < market.calendar.session_bounds(at)[0]:
+                    unit.program.square_off_due(at, since=position.opened_at, calendar=market.calendar)):
+                sessions = self.sessions[instrument]
+                if sessions.session_day(position.opened_at) < sessions.session_day(at):
                     self.diagnostics['daily_square_off_carried'] += 1
                 self._close_position(target, DAILY_SQUARE_OFF)
                 continue
@@ -218,11 +273,12 @@ class Replay:
             else:
                 role = next(role for role, source in binding.items() if source == instrument)
                 intent = unit.evaluate_sources({role: self.graphs[source] for role, source in binding.items()}, tick, role)
-            if stamp is not None and unit.sequence != sequence:
+            if stamp is not None and unit.sequence != sequence and unit.program.allows_entry(at):
                 self.entry_samples[target] = stamp
             if intent is not None:
                 contract = self.markets[binding['trade']].contract
-                assert contract is not None, 'A traded market requires its contract specification.'
+                if contract is None:
+                    raise RuntimeError(f'A traded market ({binding["trade"]}) requires its contract specification.')
                 self._execute(intent, contract)
 
     def _stage_quotes(self, observations: list[tuple]) -> None:

@@ -22,6 +22,15 @@ class BrokerCredentialAdmin(admin.ModelAdmin):
 class BrokerSessionAdmin(admin.ModelAdmin):
     list_display = ["id", "credential", "is_valid", "token_expiry", "last_used_at"]
     list_filter = ["is_valid"]
+    # Never render decrypted bearer access_token in Django Admin HTML forms.
+    fields = ["credential", "is_valid", "token_expiry", "last_used_at", "created_at", "updated_at"]
+    readonly_fields = ["credential", "token_expiry", "last_used_at", "created_at", "updated_at"]
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
 
 

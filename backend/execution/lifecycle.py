@@ -15,12 +15,15 @@ def require_execution_scope(scope):
 
 @transaction.atomic
 def request_session_refresh(scope, session, *, close_positions=None):
+    from marketdata.live_feed import LiveMarketDataRegistry
     account_id = session.account_id if scope == ExecutionMode.PAPER else session.broker_credential_id
     payload = {'session_id': session.pk}
     # A version/capital refresh must not revoke an outstanding stop-and-close.
     if close_positions is not None:
         payload['close_positions'] = close_positions
-    return enqueue(scope, account_id, ExecutionCommandType.REFRESH, payload)
+    cmd = enqueue(scope, account_id, ExecutionCommandType.REFRESH, payload)
+    transaction.on_commit(LiveMarketDataRegistry.request_refresh, robust=True)
+    return cmd
 
 
 def request_catalog_refresh():

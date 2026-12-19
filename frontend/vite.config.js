@@ -46,6 +46,21 @@ export default defineConfig(({ command, mode }) => {
     server: {
       proxy: Object.fromEntries(['/api/', '/ws/', '/admin', '/health', '/static/', '/media/'].map(path => [path, backendProxy])),
     },
+    build: {
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (!id.includes('node_modules')) return undefined
+            if (id.includes('recharts') || id.includes('d3-')) return 'recharts'
+            if (id.includes('@radix-ui')) return 'radix-ui'
+            if (id.includes('react-markdown') || id.includes('remark-') || id.includes('micromark') || id.includes('mdast')) return 'markdown'
+            if (id.includes('@reduxjs') || id.includes('react-redux') || id.includes('@tanstack')) return 'state-query'
+            if (id.includes('react-dom') || id.includes('react-router') || id.includes('/react/')) return 'react-vendor'
+            return undefined
+          },
+        },
+      },
+    },
     resolve: {
       alias: {
         "@": fileURLToPath(new URL('./src', import.meta.url)),

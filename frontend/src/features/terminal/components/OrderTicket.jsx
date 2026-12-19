@@ -6,38 +6,37 @@ import { Input } from '@/shared/components/ui/input';
 import { Label } from '@/shared/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/shared/components/ui/select';
 import { useWebSocket } from '@/shared/hooks/useWebSocket';
+import { useHasObservedQuote } from '@/shared/realtime/quoteStore';
 import { useNotifications } from '@/shared/hooks/useNotifications';
 import { formatCurrency, formatNumber } from '@/shared/utils/formatters';
 import { getApiErrorMessage } from '@/shared/utils/apiErrors';
-import { isObservedQuote } from '@/shared/utils/marketData';
 import terminalApi from '../services/tradingTerminalApi';
 
 export default function OrderTicket({ instrument, account, side, onSideChange, onOrderPlaced, session, draft }) {
   const { enums, values } = useEnums();
   const orderTypes = enums.TerminalOrderType.filter((choice) => choice.user_selectable);
-  const { subscribe, getTickData } = useWebSocket();
+  const { subscribe } = useWebSocket();
   const { notify } = useNotifications();
-  const [tick, setTick] = useState(null), [now, setNow] = useState(Date.now());
+  const [now, setNow] = useState(Date.now());
   const [busy, setBusy] = useState(false), [type, setType] = useState(values.TerminalOrderType.MARKET), [size, setSize] = useState('1');
   const [price, setPrice] = useState(''), [trigger, setTrigger] = useState('');
   const [stop, setStop] = useState(''), [target, setTarget] = useState(''), [preview, setPreview] = useState(null);
   const symbol = instrument?.sym_ticker;
+  const hasPrice = useHasObservedQuote(symbol);
   const derivative = instrument && [values.InstrumentType.FUTURE, values.InstrumentType.OPTION].includes(instrument.instrument_type);
   const unitStep = Number(instrument?.lot_size || 1);
   const quantity = Number(size) * (derivative ? unitStep : 1);
   const orderConfig = orderTypes.find((choice) => choice.value === type);
-  const needsPrice = orderConfig.requires_price, needsTrigger = orderConfig.requires_trigger;
+  const needsPrice = Boolean(orderConfig?.requires_price), needsTrigger = Boolean(orderConfig?.requires_trigger);
   const time = Math.max(now, Date.now());
-  const hasPrice = isObservedQuote(tick);
   const open = session?.is_open && time / 1000 >= session.open && time / 1000 < session.close;
 
   useEffect(() => {
-    setTick(symbol ? getTickData(symbol) : null);
     setPrice(''); setTrigger(''); setStop(''); setTarget(''); setPreview(null); setSize('1');
     if (!symbol) return undefined;
-    return subscribe(symbol, setTick);
-  }, [symbol, getTickData, subscribe]);
-  useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(timer); }, []);
+    return subscribe(symbol);
+  }, [symbol, subscribe]);
+  useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 5000); return () => clearInterval(timer); }, []);
   useEffect(() => { if (draft) { setType(values.TerminalOrderType.LIMIT); setPrice(String(draft.price)); } }, [draft, values.TerminalOrderType.LIMIT]);
   const payload = useMemo(() => ({ sym_ticker: symbol, transaction_type: side, order_type: type, quantity,
     ...(needsPrice ? { price } : {}), ...(needsTrigger ? { trigger_price: trigger } : {}),
@@ -45,7 +44,6 @@ export default function OrderTicket({ instrument, account, side, onSideChange, o
   [symbol, side, type, quantity, needsPrice, needsTrigger, price, trigger, stop, target]);
   const valid = Number.isInteger(quantity) && quantity > 0 && quantity % unitStep === 0
     && (!needsPrice || Number(price) > 0) && (!needsTrigger || Number(trigger) > 0);
-  const previewCycle = type === values.TerminalOrderType.MARKET && hasPrice && open ? Math.floor(now / 5000) : 0;
   useEffect(() => {
     if (!instrument?.orderable || !valid) { setPreview(null); return undefined; }
     const controller = new AbortController();
@@ -53,7 +51,7 @@ export default function OrderTicket({ instrument, account, side, onSideChange, o
       .then((response) => { if (!controller.signal.aborted) setPreview(response.data); })
       .catch(() => { if (!controller.signal.aborted) setPreview(null); }), 300);
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [instrument?.orderable, valid, payload, previewCycle, account?.futures_margin_pct, account?.short_option_margin_pct, account?.balance]);
+  }, [instrument?.orderable, valid, payload, hasPrice, account?.futures_margin_pct, account?.short_option_margin_pct, account?.balance]);
   const submit = async (event) => {
     event.preventDefault();
     if (busy || !valid) return;

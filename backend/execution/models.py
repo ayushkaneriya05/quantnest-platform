@@ -4,6 +4,7 @@ CRUD accepts commands here. Account checkpoints and existing order/position/trad
 tables are committed together by the writer, never by the tick evaluation loop.
 """
 import uuid
+from typing import TYPE_CHECKING
 
 from django.db import models
 from django.utils import timezone
@@ -54,7 +55,14 @@ class Command(models.Model):
 
     class Meta:
         ordering = ['id']
-        indexes = [models.Index(fields=['applied_at', 'id'], name='execution_pending_commands')]
+        indexes = [
+            models.Index(fields=['applied_at', 'id'], name='execution_pending_commands'),
+            models.Index(
+                fields=['mode', 'account_id', 'id'],
+                condition=models.Q(applied_at__isnull=True),
+                name='exec_cmd_pending_acct_idx',
+            ),
+        ]
 
 
 class EvaluationCheckpoint(models.Model):
@@ -78,8 +86,9 @@ class RouteOwnership(models.Model):
     route_id = models.CharField(max_length=80, default='')
     leg_id = models.CharField(max_length=80, default='')
 
-    class Meta:
-        abstract = True
+    if not TYPE_CHECKING:
+        class Meta:
+            abstract = True
 
 
 class SettlementPrice(models.Model):

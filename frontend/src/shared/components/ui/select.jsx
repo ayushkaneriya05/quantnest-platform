@@ -84,107 +84,150 @@ function Select({
     page,
     selectedValue,
   );
-  const remoteItems = formatOption
-    ? remote.results.map(formatOption)
-    : remote.results;
-  const remoteSelected =
-    formatOption && remote.selected
-      ? formatOption(remote.selected)
-      : remote.selected;
+  const remoteItems = React.useMemo(
+    () => (formatOption ? remote.results.map(formatOption) : remote.results),
+    [formatOption, remote.results],
+  );
+  const remoteSelected = React.useMemo(
+    () => (formatOption && remote.selected ? formatOption(remote.selected) : remote.selected),
+    [formatOption, remote.selected],
+  );
   const searchText = query.trim().toLowerCase();
-  const options = resource
-    ? [
-        ...items.filter(
-          (item) =>
-            item.persistent &&
-            textOf(item.label).toLowerCase().includes(searchText),
-        ),
-        ...remoteItems,
-      ]
-    : items.filter((item) =>
-        (item.textValue || textOf(item.label))
-          .toLowerCase()
-          .includes(searchText),
-      );
-  const selected =
-    items.find((item) => item.value === selectedValue) ||
-    (remoteSelected?.value === selectedValue ? remoteSelected : null) ||
-    options.find((item) => item.value === selectedValue) ||
-    (selection.value === selectedValue && selection.label ? selection : null);
+  const options = React.useMemo(
+    () =>
+      resource
+        ? [
+            ...items.filter(
+              (item) =>
+                item.persistent &&
+                textOf(item.label).toLowerCase().includes(searchText),
+            ),
+            ...remoteItems,
+          ]
+        : items.filter((item) =>
+            (item.textValue || textOf(item.label))
+              .toLowerCase()
+              .includes(searchText),
+          ),
+    [resource, items, remoteItems, searchText],
+  );
+  const selected = React.useMemo(
+    () =>
+      items.find((item) => item.value === selectedValue) ||
+      (remoteSelected?.value === selectedValue ? remoteSelected : null) ||
+      options.find((item) => item.value === selectedValue) ||
+      (selection.value === selectedValue && selection.label ? selection : null),
+    [items, selectedValue, remoteSelected, options, selection],
+  );
 
-  function setOpen(next) {
-    if (disabled && next) return;
-    setLocalOpen(next);
-    if (next) {
-      setQuery("");
-      setPage(1);
-      setActiveValue(null);
-      setKeyboardNavigation(false);
-    }
-    onOpenChange?.(next);
-  }
-  function choose(option) {
-    if (disabled || option.disabled) return;
-    setSelection(option);
-    if (option.value !== selectedValue) onValueChange?.(option.value, option);
-    setOpen(false);
-  }
-  function onKeyDown(event) {
-    const enabled = options.filter((item) => !item.disabled);
-    if (["ArrowDown", "ArrowUp"].includes(event.key)) {
-      event.preventDefault();
-      setKeyboardNavigation(true);
-      const index = enabled.findIndex((item) => item.value === activeValue);
-      const next =
-        index < 0
-          ? event.key === "ArrowDown"
-            ? 0
-            : enabled.length - 1
-          : (index + (event.key === "ArrowDown" ? 1 : -1) + enabled.length) %
-            enabled.length;
-      setActiveValue(enabled[next]?.value ?? null);
-    } else if (event.key === "Enter" && !event.nativeEvent.isComposing) {
-      event.preventDefault();
-      const option =
-        enabled.find((item) => item.value === activeValue) || enabled[0];
-      if (option) choose(option);
-    }
-  }
-  const context = {
-    selectedValue,
-    selected,
-    open,
-    disabled,
-    required,
-    options,
-    resource,
-    remote,
-    listId,
-    renderOption,
-    multiline,
-    searchRef,
-    query,
-    page,
-    activeValue,
-    setActiveValue,
-    keyboardNavigation,
-    setKeyboardNavigation,
-    setOpen,
-    choose,
-    onKeyDown,
-    search: (value) => {
-      setQuery(value);
-      setPage(1);
-      setActiveValue(null);
-      setKeyboardNavigation(false);
+  const setOpen = React.useCallback(
+    (next) => {
+      if (disabled && next) return;
+      setLocalOpen(next);
+      if (next) {
+        setQuery("");
+        setPage(1);
+        setActiveValue(null);
+        setKeyboardNavigation(false);
+      }
+      onOpenChange?.(next);
     },
-    turnPage: (next) => {
-      setPage(next);
-      setActiveValue(null);
-      setKeyboardNavigation(false);
-      searchRef.current?.focus();
+    [disabled, onOpenChange],
+  );
+  const choose = React.useCallback(
+    (option) => {
+      if (!option || disabled || option.disabled) return;
+      setSelection(option);
+      if (option.value !== selectedValue) onValueChange?.(option.value, option);
+      setOpen(false);
     },
-  };
+    [disabled, selectedValue, onValueChange, setOpen],
+  );
+  const onKeyDown = React.useCallback(
+    (event) => {
+      const enabled = options.filter((item) => !item.disabled);
+      if (["ArrowDown", "ArrowUp"].includes(event.key)) {
+        event.preventDefault();
+        setKeyboardNavigation(true);
+        const index = enabled.findIndex((item) => item.value === activeValue);
+        const next =
+          index < 0
+            ? event.key === "ArrowDown"
+              ? 0
+              : enabled.length - 1
+            : (index + (event.key === "ArrowDown" ? 1 : -1) + enabled.length) %
+              enabled.length;
+        setActiveValue(enabled[next]?.value ?? null);
+      } else if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+        event.preventDefault();
+        const option =
+          enabled.find((item) => item.value === activeValue) || enabled[0];
+        if (option) choose(option);
+      }
+    },
+    [options, activeValue, choose],
+  );
+  const search = React.useCallback((nextValue) => {
+    setQuery(nextValue);
+    setPage(1);
+    setActiveValue(null);
+    setKeyboardNavigation(false);
+  }, []);
+  const turnPage = React.useCallback((next) => {
+    setPage(next);
+    setActiveValue(null);
+    setKeyboardNavigation(false);
+    searchRef.current?.focus();
+  }, []);
+  const context = React.useMemo(
+    () => ({
+      selectedValue,
+      selected,
+      open,
+      disabled,
+      required,
+      options,
+      resource,
+      remote,
+      listId,
+      renderOption,
+      multiline,
+      searchRef,
+      query,
+      page,
+      activeValue,
+      setActiveValue,
+      keyboardNavigation,
+      setKeyboardNavigation,
+      setOpen,
+      choose,
+      onKeyDown,
+      search,
+      turnPage,
+    }),
+    [
+      selectedValue,
+      selected,
+      open,
+      disabled,
+      required,
+      options,
+      resource,
+      remote,
+      listId,
+      renderOption,
+      multiline,
+      query,
+      page,
+      activeValue,
+      keyboardNavigation,
+      setOpen,
+      choose,
+      onKeyDown,
+      search,
+      turnPage,
+    ],
+  );
   return (
     <SelectContext.Provider value={context}>
       <PopoverPrimitive.Root modal open={open} onOpenChange={setOpen}>

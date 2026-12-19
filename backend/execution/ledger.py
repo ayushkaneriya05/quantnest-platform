@@ -6,14 +6,19 @@ Nothing in this module queries a database, reads a quote, or contacts a broker.
 """
 from copy import deepcopy
 from dataclasses import replace
+from datetime import timedelta
 from math import isfinite
-from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
+from decimal import Decimal, ROUND_HALF_UP
 
 from common.costs import TradingCostCalculator
 from brokers.charge_rates import resolve_charge_rates
-from common.enums import ExecutionSessionStatus, InstrumentType, OrderIntent, OrderStatus, OrderType, QuantityType, QuantityUnit, Side
+from common.enums import ExecutionSessionStatus, InstrumentType, OrderIntent, OrderStatus, OrderType, ProductType, Side
 
+from .policies.sizing import get_sizing_policy
 from .types import ACTIVE_STATUSES, Account, ClosedTrade, Contract, DAILY_SQUARE_OFF, EntryLot, Fill, Intent, MONEY, Order, Position, PositionView, Transition, UnitKey, ZERO
+
+# Tolerate bounded NTP/exchange clock skew so real live orders/fills never reject spuriously.
+LIVE_CLOCK_SKEW_TOLERANCE_SECONDS = 5.0
 
 
 def collateral_per_unit(account: Account, contract: Contract, side: str, price: Decimal) -> Decimal:
@@ -25,7 +30,9 @@ def collateral_per_unit(account: Account, contract: Contract, side: str, price: 
         percentage = account.short_option_margin_pct
         if contract.strike_price is None or contract.strike_price <= ZERO:
             raise ValueError('Short option margin requires the contract strike price.')
-        price = contract.strike_price
+        strike_collateral = contract.value(contract.strike_price, 1) * percentage / 100
+        premium_collateral = contract.value(price, 1)
+        return max(strike_collateral, premium_collateral)
     return contract.value(price, 1) * percentage / 100
 
 
@@ -61,30 +68,26 @@ def position_view(account: Account, unit: UnitKey) -> PositionView:
 
 def size_order(sizing: dict, contract: Contract, price: Decimal, capital: Decimal,
                *, account: Account, side: str) -> int:
-    """Size whole lots against the same collateral policy used for admission.
+    """Size whole lots via pluggable SizingPolicy registry.
 
     Premium is the capital basis for long options; futures and option writers
     use configured simulation collateral. This is not a broker margin quote.
     """
     if price <= ZERO or not price.is_finite():
         return 0
-    if sizing['sizing_method'] == QuantityType.FIXED:
-        quantity = int(sizing['fixed_quantity'])
-        unit = QuantityUnit(sizing.get('quantity_unit', QuantityUnit.UNITS))
-        if unit == QuantityUnit.LOTS:
-            quantity *= contract.lot_size
-        if quantity <= 0 or quantity != contract.units(quantity):
-            raise ValueError(f'Fixed quantity must be a positive multiple of {contract.lot_size} units; choose Lots or correct the units.')
-        return quantity
-    elif sizing['sizing_method'] == QuantityType.CAPITAL_BASED:
-        budget = (max(capital, ZERO) * Decimal(str(sizing['capital_percentage'])) / 100).quantize(MONEY, rounding=ROUND_DOWN)
-        lot_cost = collateral_per_unit(account, contract, side, price) * contract.lot_size
-        if lot_cost <= ZERO:
-            raise ValueError('Capital sizing requires a positive collateral amount per lot.')
-        # Round only the final reservation, never each unit/lot before sizing.
-        return int(budget / lot_cost) * contract.lot_size
-    else:
+    method = sizing.get('sizing_method')
+    if not method:
         raise ValueError('Unsupported position sizing method.')
+    policy = get_sizing_policy(str(method))
+    return policy.compute_quantity(
+        sizing,
+        contract,
+        price,
+        capital,
+        account=account,
+        side=side,
+        collateral_per_unit_fn=collateral_per_unit,
+    )
 
 
 def order_transition(account: Account, order: Order, *, fill: Fill | None = None,
@@ -143,14 +146,19 @@ def accept_intent(account: Account, intent: Intent, contract: Contract) -> Trans
             raise ValueError('There is no owned position to reduce.')
         quantity = min(quantity, abs(view.quantity)) if intent.manual else abs(view.quantity)
     elif not quantity:
-        quantity = size_order(account.sizing[intent.unit], contract, intent.reference_price, available(account, session),
+        sizing_cfg = account.sizing[intent.unit]
+        if intent.initial_risk_distance > 0 and 'stop_distance' not in sizing_cfg:
+            sizing_cfg = {**sizing_cfg, 'stop_distance': intent.initial_risk_distance}
+        quantity = size_order(sizing_cfg, contract, intent.reference_price, available(account, session),
                               account=account, side=intent.side)
-    if account.live and not closing and (account.broker_observed_at is None or
-            not 0 <= (intent.at - account.broker_observed_at).total_seconds() <= 90):
+    if account.live and not closing and (
+        account.broker_observed_at is None
+        or (intent.at - account.broker_observed_at).total_seconds() > 180
+    ):
         raise ValueError('Wait for a fresh broker funds snapshot before opening a position.')
     contract.validate(quantity, (intent.limit_price, intent.trigger_price, intent.stop_loss, intent.take_profit), intent.at)
     signed = quantity if intent.side == Side.BUY else -quantity
-    # Reserve only increased exposure. Ordinary manual sells can also close longs.
+    # Reserve only net increased collateral beyond margin released when closing existing exposure.
     old = account.positions.get(intent.unit)
     owned = old.quantity if old else 0
     already_closing = sum(o.remaining for o in account.working.values()
@@ -158,9 +166,24 @@ def accept_intent(account: Account, intent: Intent, contract: Contract) -> Trans
     reducing = min(max(abs(owned) - already_closing, 0), quantity) if owned * signed < 0 else 0
     if closing and reducing < quantity:
         raise ValueError('Existing orders already reserve this position for closing.')
-    reserved = margin(account, contract, signed // quantity * (quantity - reducing), intent.reference_price)
+    price_basis = intent.limit_price or intent.trigger_price or intent.reference_price
+    opening_units = quantity - reducing
+    released_on_close = (
+        (old.margin * reducing / abs(owned)).quantize(MONEY, rounding=ROUND_HALF_UP)
+        if old is not None and reducing and owned
+        else ZERO
+    )
+    reserved = max(
+        ZERO,
+        margin(account, contract, (1 if intent.side == Side.BUY else -1) * opening_units, price_basis) - released_on_close,
+    )
     if reserved > available(account, session):
         raise ValueError('Insufficient unreserved account or deployment capital.')
+    resolved_product = (
+        (old.product_type if closing and old is not None and old.product_type else '')
+        or intent.product_type
+        or contract.product
+    )
     order = Order(intent.identity, intent.unit, contract, intent.side, quantity, intent.at,
         intent.reason, intent=intent.intent, order_type=intent.order_type, price=intent.limit_price,
         trigger=intent.trigger_price, reduce_only=closing, reserved=reserved, version=intent.version,
@@ -170,6 +193,7 @@ def accept_intent(account: Account, intent: Intent, contract: Contract) -> Trans
         setup_state=deepcopy(intent.setup_state),
         binding=intent.binding,
         initial_risk_distance=intent.initial_risk_distance,
+        product_type=resolved_product,
         status='UNKNOWN' if account.live else OrderStatus.PENDING)
     account.orders[order.identity] = order
     return order_transition(account, order)
@@ -213,7 +237,15 @@ def _closing_costs(position: Position, order: Order, quantity: int, fill: Fill) 
             TradingCostCalculator.get_tax_classification(item.at, fill.at) != intraday, item.at)):
         taken = min(lot.quantity, remaining)
         if taken:
-            classification = TradingCostCalculator.get_tax_classification(lot.at, fill.at)
+            explicit_intraday = (
+                position.product_type == ProductType.INTRADAY
+                or order.product_type == ProductType.INTRADAY
+            )
+            classification = (
+                ProductType.INTRADAY
+                if explicit_intraday
+                else TradingCostCalculator.get_tax_classification(lot.at, fill.at)
+            )
             side = Side.BUY if position.quantity > 0 else Side.SELL
             for leg, price, leg_side, profile in (
                 ('entry_charges', lot.price, side, lot.charge_profile),
@@ -255,15 +287,25 @@ def _closing_costs(position: Position, order: Order, quantity: int, fill: Fill) 
     return result, lots
 
 
-def apply_fill(account: Account, fill: Fill) -> Transition:
+def apply_fill(account: Account, fill: Fill, *, cumulative_value: Decimal | None = None) -> Transition:
     """Apply an incremental fill once; broker cumulative quantities are normalized first."""
     order = account.orders[fill.order_id]
     before_available = available(account, order.unit[1])
     if fill.quantity <= 0 or fill.quantity > order.remaining or not fill.price.is_finite() or fill.price <= ZERO:
         raise ValueError('Invalid incremental fill.')
-    # Brokers report whole-second execution clocks. Keep their original time,
-    # but compare at that precision so a fast fill in the submission second is valid.
-    eligible_at = order.eligible_at.replace(microsecond=0) if account.live else order.eligible_at
+    # A broker's incremental unit price can be a recurring decimal. Keep the exact
+    # reported total rather than multiplying that rounded quotient back out.
+    if cumulative_value is None:
+        cumulative_value = order.filled_value + fill.price * fill.quantity
+    fill_value = cumulative_value - order.filled_value
+    if not fill_value.is_finite() or fill_value <= ZERO:
+        raise ValueError('Invalid incremental fill value.')
+    # Brokers report whole-second execution clocks and can drift slightly vs local host NTP.
+    # Tolerate bounded negative skew on live broker fills so an executed real fill is never dropped.
+    if account.live:
+        eligible_at = order.eligible_at.replace(microsecond=0) - timedelta(seconds=LIVE_CLOCK_SKEW_TOLERANCE_SECONDS)
+    else:
+        eligible_at = order.eligible_at
     if fill.at < eligible_at:
         raise ValueError('A fill cannot precede order eligibility.')
     previous = account.positions.get(order.unit)
@@ -279,15 +321,15 @@ def apply_fill(account: Account, fill: Fill) -> Transition:
     opened = fill.quantity - closed
     average = previous.average if previous else fill.price
     if old_quantity * change > 0:
-        average = (abs(old_quantity) * average + fill.quantity * fill.price) / abs(new_quantity)
+        average = (abs(old_quantity) * average + fill_value) / abs(new_quantity)
     elif not old_quantity or old_quantity * new_quantity < 0:
         average = fill.price
     new_margin = margin(account, order.contract, new_quantity, average)
     old_margin = previous.margin if previous else ZERO
-    if not account.live and opened and new_margin - old_margin > available(account, order.unit[1]) + order.reserved:
-        return reject_order(account, order.identity, 'Insufficient capital at the actual fill price.')
     trade = None
     settled_release = ZERO
+    cash_change = ZERO
+    fees = ZERO
     lots = list(previous.lots) if previous else []
     slippage = (order.contract.value(abs(fill.price - fill.reference_price), fill.quantity)
                 if fill.reference_price is not None else ZERO)
@@ -299,7 +341,8 @@ def apply_fill(account: Account, fill: Fill) -> Transition:
             taken = min(left, lot.quantity)
             entry_slippage += lot.slippage * taken
             left -= taken
-        gross = order.contract.value(fill.price - previous.average, closed) * (1 if old_quantity > 0 else -1)
+        close_value = fill_value if closed == fill.quantity else fill.price * closed
+        gross = (close_value - previous.average * closed) * order.contract.multiplier * (1 if old_quantity > 0 else -1)
         if account.live:
             charges, remaining = {}, closed
             kept = []
@@ -317,16 +360,23 @@ def apply_fill(account: Account, fill: Fill) -> Transition:
         # but release only the residual amount when these units close.
         settled_release = previous.settled_pnl * closed / abs(old_quantity)
         cash_change = net - settled_release
+        entry_order_id = previous.lots[0].order_id if previous and previous.lots else ''
+        trade = ClosedTrade(order.unit, order.contract, closed,
+            Side.BUY if old_quantity > 0 else Side.SELL, previous.average, fill.price,
+            previous.opened_at, fill.at, gross, net, charges, order.identity, order.reason,
+            previous.mae, previous.mfe, entry_slippage + slippage * closed / fill.quantity,
+            settled_pnl=settled_release, entry_order=entry_order_id)
+    if not account.live and opened:
+        post_close_available = max(available(account, order.unit[1]) + cash_change, ZERO)
+        released_old = (old_margin * closed / abs(old_quantity)).quantize(MONEY, rounding=ROUND_HALF_UP) if closed and old_quantity else ZERO
+        if new_margin - (old_margin - released_old) > post_close_available + order.reserved + released_old:
+            return reject_order(account, order.identity, 'Insufficient capital at the actual fill price.')
+    if previous is not None and closed:
         account.balance += cash_change
         account.realized += cash_change
         account.charges_paid += fees
         if order.unit[1] in account.allocations:
             account.allocations[order.unit[1]] += cash_change
-        trade = ClosedTrade(order.unit, order.contract, closed,
-            Side.BUY if old_quantity > 0 else Side.SELL, previous.average, fill.price,
-            previous.opened_at, fill.at, gross, net, charges, order.identity, order.reason,
-            previous.mae, previous.mfe, entry_slippage + slippage * closed / fill.quantity,
-            settled_pnl=settled_release)
     revision = account.position_revisions.get(order.unit, 0) + 1
     account.position_revisions[order.unit] = revision
     if new_quantity:
@@ -337,7 +387,8 @@ def apply_fill(account: Account, fill: Fill) -> Transition:
             fill.at if previous is None or reversal else previous.opened_at,
             revision, new_margin, lots,
             setup_state=deepcopy(previous.setup_state if previous is not None and not reversal else order.setup_state),
-            binding=previous.binding if previous is not None and not reversal else order.binding)
+            binding=previous.binding if previous is not None and not reversal else order.binding,
+            product_type=previous.product_type if previous is not None and not reversal and previous.product_type else (order.product_type or order.contract.product))
         if previous is not None and not reversal:
             position.stop_loss, position.take_profit = previous.stop_loss, previous.take_profit
             position.stop_distance, position.peak = previous.stop_distance, previous.peak
@@ -357,14 +408,39 @@ def apply_fill(account: Account, fill: Fill) -> Transition:
     else:
         account.positions.pop(order.unit, None)
     order.filled += fill.quantity
-    order.filled_value += fill.price * fill.quantity
+    order.filled_value = cumulative_value
     order.status = OrderStatus.FILLED if not order.remaining else OrderStatus.PARTIAL_FILL
-    order.reserved = order.reserved * order.remaining / (order.remaining + fill.quantity)
+    if not order.remaining:
+        order.reserved = ZERO
+    else:
+        cur_pos = account.positions.get(order.unit)
+        cur_owned = cur_pos.quantity if cur_pos else 0
+        rem_signed = order.remaining if order.side == Side.BUY else -order.remaining
+        other_closing = sum(
+            o.remaining for o in account.working.values()
+            if o.identity != order.identity and o.unit == order.unit and o.side == order.side
+        )
+        rem_reducing = min(max(abs(cur_owned) - other_closing, 0), order.remaining) if cur_owned * rem_signed < 0 else 0
+        rem_opening = order.remaining - rem_reducing
+        rem_released = (
+            (cur_pos.margin * rem_reducing / abs(cur_owned)).quantize(MONEY, rounding=ROUND_HALF_UP)
+            if cur_pos is not None and rem_reducing and cur_owned
+            else ZERO
+        )
+        rem_price = order.price or order.trigger or order.reference_price or fill.price
+        order.reserved = max(
+            ZERO,
+            margin(account, order.contract, (1 if order.side == Side.BUY else -1) * rem_opening, rem_price) - rem_released,
+        )
     transition = order_transition(account, order, fill=fill, trade=trade)
     if account.live and opened:
         debit = margin(account, order.contract, opened if order.side == Side.BUY else -opened, fill.price)
         account.broker_spending[transition.revision] = debit
         transition = replace(transition, broker_debit=debit)
+    if account.live and trade is not None:
+        realized_delta = trade.net - settled_release
+        account.broker_realized_delta[transition.revision] = realized_delta
+        transition = replace(transition, broker_realized=realized_delta)
     # Filled exposure is protected immediately, but new orders cannot spend an
     # uncommitted gain or released collateral until the writer acknowledges it.
     hold_until_commit(account, transition.revision, available(account, order.unit[1]) - before_available)

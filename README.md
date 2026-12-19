@@ -1,208 +1,208 @@
 # QuantNest
 
-QuantNest is software for researching, building, backtesting and running a
-customer's own trading rules. The customer website and workspace share one React
-frontend. Public subscriptions support simulation through Paper; personal Live
-execution is retained in a separate personal Private instance; customer Live is not offered.
+QuantNest is an algorithmic trading platform for researching instruments, building strategy rules, running historical backtests, trading in Paper/simulated Terminal modes, and executing Personal Live strategies through connected broker accounts. The customer website and trading workspace share one React + TypeScript/Vite frontend backed by Django ASGI, persistent CPU execution workers, Celery workers, TimescaleDB/PostgreSQL, Redis, and an optional FastAPI AI research service.
 
-[Commercial operations](docs/commercial-operations.md) covers catalogue publication,
-allowances, checkout, renewal and payment recovery. [Customer Support](docs/customer-support.md)
-covers enquiries, replies, email delivery and account records; deployment commands
-remain in [infrastructure](infra/START-HERE.md).
+[Commercial operations](docs/commercial-operations.md) covers catalogue publication, allowances, checkout, renewal and payment recovery. [Customer Support](docs/customer-support.md) covers enquiries, replies, email delivery and account records; deployment guides start in [infrastructure](infra/START-HERE.md).
 
-## Application workflow
+---
 
-1. Research instruments, screen stocks and review existing strategy/backtest evidence.
-2. Build entry, full-position exit, time and position-sizing rules. Save strategy versions.
-3. Preview a backtest workload, run the historical simulation and review its results.
-4. Allocate simulated capital and deploy a saved version to Paper.
-5. Use the independent manual Terminal for simulated orders and positions.
-6. Review closes in Journal and compare aggregate results in Reports.
-7. In Private, connect your own authorized broker account and deploy a saved strategy.
+## Quickstart: Run Locally in Docker (Recommended)
 
-Automated execution currently supports active NSE stocks through Direct routing.
-Index data is for analysis, not direct index orders. Futures/options remain
-coming soon; they are not enabled for strategy orders.
+The local Docker stack runs PostgreSQL/TimescaleDB, Redis (persistence + cache), Django ASGI API/WebSockets, the persistent Execution Engine, Celery workers (`background`, `compute`, `beat`), and the Vite React frontend with hot reload — with optional profiles for FYERS `market-data`, AI `research`, and `live` broker events.
 
-## Repository structure
+### Prerequisites
+- **Docker Desktop** running with Linux containers (WSL 2 backend on Windows)
+- **Python 3.12** (only the standard library is used by the launcher; application dependencies stay inside Docker)
+
+### 1. Start the local Docker stack
+
+**Windows (PowerShell):**
+```powershell
+Set-Location E:\QuantNest
+.\.venv\Scripts\python.exe infra/development/dev.py
+```
+
+**macOS / Linux:**
+```sh
+python3 infra/development/dev.py
+```
+
+On first run, `dev.py` automatically:
+1. Creates `infra/development/backend.env`, `infra/development/research.env`, and `infra/development/frontend.env` (preserving any existing files and importing local FYERS/SMTP/Gemini settings if already configured in `backend/.env` or `research_service/.env`).
+2. Builds the Docker images, starts TimescaleDB and Redis, runs Django migrations, configures the site, and starts all services.
+3. Runs health and readiness checks across the API, execution workers, and Celery queues.
+
+### 2. Open QuantNest
+- **Web App (Frontend):** http://localhost:5173
+- **Backend API:** http://localhost:8000/api/v1/
+- **Django Admin:** http://localhost:8000/admin/
+- **FYERS Market-Data Sign-In (staff account):** http://localhost:8000/api/v1/market/fyers/login/
+
+### 3. Day-to-day Docker commands
+
+```powershell
+# Faster restart reusing already-built images (after Python worker/Celery code edits)
+.\.venv\Scripts\python.exe infra/development/dev.py --no-build
+
+# Prepare env files only, without starting containers
+.\.venv\Scripts\python.exe infra/development/dev.py --prepare-only
+
+# Check service health & queue subscriptions
+.\.venv\Scripts\python.exe infra/development/dev.py status
+
+# Follow live container logs
+.\.venv\Scripts\python.exe infra/development/dev.py logs
+
+# Stop all containers (retains PostgreSQL & Redis volumes)
+.\.venv\Scripts\python.exe infra/development/dev.py stop
+```
+
+### 4. Optional Docker profiles (auto-enabled by env files)
+Edit the generated files under `infra/development/` and re-run `dev.py --no-build`:
+- **`market-data`** (`feed` service): auto-enabled when `FYERS_CLIENT_ID` and `FYERS_SECRET` are set in `infra/development/backend.env`.
+- **`research`** (AI FastAPI service): auto-enabled when `GEMINI_API_KEY` is set in `infra/development/research.env`.
+- **`live`** (`broker-events` service): auto-enabled when `EXECUTION_ENABLED_SCOPES=paper,live` in `infra/development/backend.env`.
+
+> API/Research Python edits and React/Vite frontend edits hot-reload automatically. After editing `execution/`, `marketdata/`, or Celery task code, restart with `dev.py --no-build`. After editing dependency lockfiles (`requirements.lock`), run `dev.py` without `--no-build` to rebuild images.
+>
+> For a full step-by-step walkthrough (including creating an admin user and OTP setup), see [infra/development/SETUP.md](infra/development/SETUP.md) and [infra/development/README.md](infra/development/README.md).
+
+---
+
+## Application Workflow
+
+1. **Trading Cockpit (`/overview`)**: Track today's realized P&L, live MTM open exposure, active Paper/Live sessions, engine/feed/broker health, position drift alerts, and a 4-step onboarding checklist.
+2. **Research & Market Screener**: Screen built-in NSE index universes (NIFTY 50, NIFTY Bank, NIFTY IT, F&O Eligible) with starter presets, inspect instruments, ask the AI Research Assistant, and send symbols directly to a watchlist, Terminal, or new Strategy.
+3. **Strategy Studio**: Start from scratch or 5 curated starter templates, preview live plain-English rule expressions, save immutable strategy versions, or clone shared public strategies in one click.
+4. **Backtesting**: Preview workloads, simulate with configurable fill models (`SIGNAL_CLOSE` / `NEXT_BAR_OPEN`), slippage, and Indian charge profiles, and review metrics, diagnostics, equity/drawdown curves, and Monte Carlo simulations.
+5. **Paper Trading**: Auto-seeded ₹10,00,000 virtual wallet, real-time evaluation with 5-second **Live Strategy Diagnostics**, and a guided **Promote to Live** pre-flight checklist.
+6. **Manual Trading Terminal**: Independent simulated order entry, bracket protection, order amendment, and real-time charts.
+7. **Live Execution (Private / opted-in Development)**: Connect broker credentials, receive 08:30 IST pre-market token re-auth alerts + global reconnect banner, monitor QuantNest-vs-Broker **Position Drift**, cancel individual orders or close single positions, and receive In-App (top-header Bell) + Email alerts.
+8. **Journal & Performance Reports**: Review closed trades, cumulative realized P&L & drawdown charts, and aggregate performance.
+
+Automated execution currently supports active NSE stocks through Direct routing. Index data is for analysis, not direct index orders. Futures/options remain coming soon; they are not enabled for strategy orders.
+
+---
+
+## Repository Structure
 
 | Directory | Responsibility |
 | --- | --- |
-| `backend/` | Django API, execution domain, market-data pipeline and runtime processes |
-| `frontend/` | React customer site, authentication and trading workspace |
-| `research_service/` | Private FastAPI provider for bounded AI research |
-| `functions/` | Cloudflare Pages gateway for Public API, WebSocket and administrator access |
-| `infra/development/` | Local stack and environment examples |
+| `backend/` | Django ASGI API, pluggable broker/market-data/indicator registries, low-latency execution engine, backtesting & Celery tasks |
+| `frontend/` | React + TypeScript/Vite customer website, authentication, and trading workspace |
+| `research_service/` | Private FastAPI service for bounded AI research |
+| `functions/` | Cloudflare Pages gateway for Public API, WebSocket, and admin routing |
+| `infra/development/` | Local Docker Compose stack, `dev.py` launcher, and environment templates |
 | `infra/public/` | Hosted Paper stack and Cloudflare/Caddy configuration |
-| `infra/private/` | Personal Paper/Live stack with Docker-built React/Caddy |
-| `infra/shared/` | Shared images, Redis/PostgreSQL setup and deployment/recovery scripts |
-| `docs/` | Operating guides, execution reference and current business specifications |
+| `infra/private/` | Personal Paper/Live stack with Docker-built React/Caddy and PgBouncer |
+| `infra/shared/` | Shared Dockerfiles, Redis/PostgreSQL configs, and deploy/diagnostics/backup scripts |
+| `docs/` | Operating guides, execution reference, and product specifications |
 
-## Deployment modes
+---
+
+## Deployment Modes
 
 | Mode | Scope |
 | --- | --- |
-| Development | Local development; usage is recorded and commercial allowances are bypassed |
-| Public | Explore/Build/Pro allowances; Terminal, research, backtests and Paper; Live execution blocked |
-| Private | Personal production with shared registration/UI, no commercial quotas or billing; owned broker execution |
+| Development | Local Docker development; usage is recorded and commercial allowances are bypassed |
+| Public | Hosted subscriptions with Explore/Build/Pro allowances; Terminal, research, backtests and Paper; Live blocked |
+| Private | Personal production with shared UI, no commercial quotas or billing, and owned broker Live execution |
 
-`QUANTNEST_DEPLOYMENT_MODE` is independent of `DEBUG`. Production requires
-`DEBUG=False`, configured providers, published feature states and enabled execution scopes. See
-[deployment boundaries](infra/README.md) and [allowances](docs/commercial-operations.md).
+`QUANTNEST_DEPLOYMENT_MODE` is independent of `DEBUG`. Production requires `DEBUG=False`, configured providers, published feature states, and enabled execution scopes. See [infra/START-HERE.md](infra/START-HERE.md), [infra/README.md](infra/README.md), [infra/public/SETUP.md](infra/public/SETUP.md), and [infra/private/SETUP.md](infra/private/SETUP.md).
 
-## Configure and run
+---
 
-For a beginner walkthrough from the current repository, start with
-[Your deployment checklist](infra/START-HERE.md), then follow
-[Development](infra/development/SETUP.md), [Public](infra/public/SETUP.md) or
-[Personal Private](infra/private/SETUP.md). The guides include tools, external
-accounts, callbacks, first launch, verification and ongoing operations.
+## Architecture Highlights
 
-Use the [infrastructure guide](infra/README.md) to select one mode. Its Compose
-stack is the deployment entry point and supervises the required services. Follow
-the matching mode README for environment files, secrets and startup commands:
+- **Shared-Memory Seqlock Market Feed**: `market-data` owns verified history and publishes sequenced live ticks/candles into zero-copy shared memory buffers (`marketdata/shared_memory.py`).
+- **O(1) Incremental Indicators & Shared Feature Graphs**: Persistent execution workers compute technical indicators incrementally (`execution/features.py`) and evaluate each session/instrument independently.
+- **Single-Owner Financial Ledger**: One `AccountOwner` per account handles reservations, fills, and single-position closes outside the tick path; the cold controller commits PostgreSQL transitions and runs broker I/O asynchronously.
+- **Pluggable Extensibility**: Broker adapters (`brokers/registry.py`), market-data providers (`marketdata/registry.py`), and technical indicators (`execution/plugins/`) register through typed plugin registries.
+- **Live Strategy Diagnostics**: Workers emit cold-path 5-second snapshots of live indicator values, rule-group states, and signal skip/rejection reasons to Redis for real-time inspection in the UI.
 
-- [Development](infra/development/README.md)
-- [Public](infra/public/README.md)
-- [Private](infra/private/README.md)
+| Process | Purpose |
+| --- | --- |
+| Django ASGI (`api`) | REST API, authentication, WebSockets, and Django Admin |
+| `feed` (`market-data`) | Provider connection, verified history, and shared-memory market buffers |
+| `execution` | Persistent evaluators and account owners for Paper, Live, and Terminal |
+| `broker-events` | Live broker order/position WebSocket observations (when `live` profile is enabled) |
+| Celery (`background` / `compute` / `beat`) | Backtests, email alerts, drift checks, 08:30 IST broker reminders, and maintenance |
+| Research FastAPI (`research`) | AI provider calls and research tool orchestration |
 
-For provider accounts, callbacks and integration configuration, follow the
-[third-party setup guide](docs/third-party-setup.md). The current stack uses
-PostgreSQL/TimescaleDB, Redis, the existing FYERS data integration, Brevo email and
-Cloudflare for the Public React frontend. Public host provisioning uses Oracle.
+---
 
-Local frontend setup:
+## Optional: Host Python & Frontend Environment (For Running Tests / IDE Tooling)
 
-```sh
-cd frontend
-npm ci
-npm run dev
-```
+Docker handles all runtime dependencies automatically. If you also want a local host environment for running unit tests, linters, or IDE static analysis:
 
-The browser uses same-origin `/api/v1/` and `/ws/` routes. Vite forwards these to
-`QUANTNEST_API_PROXY_TARGET`; its proxy token stays on the server. Public
-production traffic goes through the Cloudflare gateway. Do not expose the trusted
-token as a `VITE_*` browser variable.
-
-Use Python **3.12** for local development, matching Docker and CI. The backend
-uses shared incremental indicators with locked Numba/NumPy dependencies. TA-Lib supplies the advertised candle
-patterns. No vendored package or legacy NumPy compatibility patch is required.
-
-From the repository root, create the environment with Python 3.12 and install the
-locked dependencies:
-
-```sh
-python3.12 -m venv .venv
-.venv/bin/python -m pip install --require-hashes -r backend/requirements.lock -r research_service/requirements.lock
-```
-
-On Windows with `uv`:
-
+**Python 3.12 (with `uv` on Windows):**
 ```powershell
 uv python install 3.12
 uv venv --python 3.12 --seed .venv
 uv pip install --python .venv/Scripts/python.exe --require-hashes -r backend/requirements.lock -r research_service/requirements.lock
 ```
 
-Stop API, Celery, research and runtime processes before replacing an existing
-Python 3.11 environment, then select the new interpreter in the IDE and restart
-those processes. Dependency resolution supports Python 3.12–3.13; Python 3.14 is
-outside the current Numba compatibility range.
+**Python 3.12 (standard `venv` on Linux/macOS):**
+```sh
+python3.12 -m venv .venv
+.venv/bin/python -m pip install --require-hashes -r backend/requirements.lock -r research_service/requirements.lock
+```
 
-Regenerate the backend lock after changing dependency constraints:
+**Frontend (Node 22):**
+```sh
+cd frontend
+npm ci
+```
 
+*(Regenerating lockfiles after changing `requirements.txt`:)*
 ```sh
 uv pip compile backend/requirements.txt --constraint backend/constraints.txt --python-version 3.12 --universal --generate-hashes --output-file backend/requirements.lock
 uv pip compile research_service/requirements.txt --constraint research_service/constraints.txt --constraint backend/requirements.lock --python-version 3.12 --universal --generate-hashes --output-file research_service/requirements.lock
 ```
 
-### FYERS market-data sign-in
-
-Start a fresh authorization at `/api/v1/market/fyers/login/`. It uses the origin
-configured in `FYERS_REDIRECT_URI` and requires an active staff account. For the
-default local configuration, use:
-
+### FYERS Market-Data Sign-In
+Start a fresh authorization at `/api/v1/market/fyers/login/` (requires an active staff account and matches `FYERS_REDIRECT_URI`):
 ```text
 http://localhost:8000/api/v1/market/fyers/login/
 ```
+Finish the FYERS OAuth flow in the same browser within ten minutes. Market-data authorization and broker execution credentials are separate.
 
-The login redirects from `127.0.0.1` to the configured hostname before creating
-the verification cookie. Sign in on that hostname if prompted. Finish the FYERS
-flow in the same browser within ten minutes. Authorization links cannot be
-replayed; expired access tokens require a new sign-in.
+---
 
-Public mode requires the canonical gateway address for login, callback and admin
-access. Register the exact callback URL with FYERS. Market-data authorization and
-customer broker execution credentials are separate.
+## Verification & Quality Checks
 
-## Execution architecture
-
-The market-data service owns verified history and sequenced local observations.
-Persistent execution workers share numerical features and evaluate each session/instrument independently. One financial owner per account handles reservations and fills. The controller commits financial transitions and performs broker I/O outside the tick path.
-
-Backtesting, Paper, Live and Terminal use the shared evaluator/matcher/ledger where applicable. Live fills come from cumulative broker order reports; historical OHLC fills remain explicitly approximate.
-
-| Process | Purpose |
-| --- | --- |
-| Django ASGI | API, authentication, administration and browser sockets |
-| market-data | Source connection, history and shared market buffers |
-| execution | Persistent evaluators and account owners for Paper, Live and Terminal |
-| broker-events | Live broker observations, when enabled |
-| Celery background / compute / Beat | Maintenance, history, backtests, research and scheduling |
-| Research FastAPI | AI provider calls and research tool orchestration |
-
-Run `python -m execution` from backend. The `python -m quantnest_runtime execution` alias starts the same service. Market-data and broker-events retain their quantnest_runtime commands. Separate orders, terminal and outbox services are removed. See [runtime operations](docs/paper-trading.md).
-
-## Build and configuration checks
-
-With the intended backend environment configured:
-
-```sh
-cd backend
-python manage.py check
-python manage.py makemigrations --check --dry-run
+**Backend:**
+```powershell
+Set-Location backend
+..\.venv\Scripts\python.exe manage.py check
+..\.venv\Scripts\python.exe manage.py makemigrations --check --dry-run
 ```
 
-Frontend:
-
-```sh
-cd frontend
-npm run lint
-npm run build
+**Frontend:**
+```powershell
+npm --prefix frontend run lint
+npm --prefix frontend run typecheck
+npm --prefix frontend run build
 ```
 
-CI checks configuration, migration consistency, frontend
-lint/build, images and the three Compose definitions. Production capacity and
-provider acceptance must be checked on the configured deployment.
+Compose deployment automatically runs migrations and `python manage.py configure_site`. See [infra/shared/scripts/README.md](infra/shared/scripts/README.md) for deployment, diagnostics, and encrypted backup/restore runbooks.
 
-Compose deployment also runs `python manage.py configure_site` after migrations
-to configure Django's selected Site for email/social sign-in. Run it explicitly
-for native setup or after changing the website origin. The mode READMEs cover
-administrator OTP enrolment and first source authorization.
+---
 
-The [infrastructure operations runbook](infra/shared/scripts/README.md) explains
-every deploy/diagnostics/backup/restore command. The scripts need Python 3.12,
-Docker/Compose and age for encrypted backups; no OCI host environment or signed
-Private installer is required. Financial recovery comes from PostgreSQL commands
-and account checkpoints. General Redis DB 3 provides runtime coordination; the
-separate research-cache Redis is disposable.
+## Reference Guides
 
-## Reference guides
+Start with the [documentation index](docs/README.md):
 
-Start with the [documentation index](docs/README.md) to choose the guide for your task.
-
-- [Commercial operations: catalogues, allowances and billing](docs/commercial-operations.md)
-- [Customer Support: requests, replies and account records](docs/customer-support.md)
-- [Backtesting: complete workflow](docs/backtesting.md)
-- [Paper trading: execution and operations](docs/paper-trading.md)
-- [Live trading: broker orders and recovery](docs/live-trading.md)
+- [Strategy Studio: configuration & examples](docs/strategy-configuration.md)
+- [Backtesting workflow](docs/backtesting.md)
+- [Paper trading: execution & operations](docs/paper-trading.md)
+- [Live trading: broker orders & recovery](docs/live-trading.md)
 - [Trading Terminal: manual simulation](docs/trading-terminal.md)
-- [AI Research and Market Screener: complete workflow](docs/ai-research.md)
+- [AI Research & Market Screener](docs/ai-research.md)
+- [Authentication & session lifecycle](docs/authentication.md)
+- [Customer website & workspace](docs/customer-site.md)
+- [Commercial operations: catalogues, allowances & billing](docs/commercial-operations.md)
+- [Customer Support](docs/customer-support.md)
+- [Integration setup (FYERS, Brevo, Gemini, Cloudflare)](docs/third-party-setup.md)
 - [Deployment boundaries](infra/README.md)
-- [Strategy Studio: complete current guide and examples](docs/strategy-configuration.md)
-- [Authentication and session lifecycle](docs/authentication.md)
-- [Customer website, workspace and shared pagination](docs/customer-site.md)
 - [Research service configuration](research_service/README.md)
-- [Integration setup](docs/third-party-setup.md)
-- [Business plan](docs/business-plan.md)
-- [Implementation specification](docs/implementation-plan.md)

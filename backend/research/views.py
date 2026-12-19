@@ -1,4 +1,4 @@
-from typing import cast
+from typing import Any, cast
 from rest_framework.request import Request
 from common.validation import validate_value, validate_data
 import hmac
@@ -15,6 +15,7 @@ from rest_framework.decorators import (
     api_view,
     authentication_classes,
     permission_classes,
+    throttle_classes,
 )
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from common.pagination import StandardPagination
@@ -33,6 +34,96 @@ from .services import accept_run, update_active_run
 from .tool_registry import execute_tool
 from .validation import SCREEN_DEFAULTS
 
+BUILTIN_UNIVERSES: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
+    (
+        "nifty50",
+        "NIFTY 50",
+        "Benchmark 50 large-cap NSE equities",
+        (
+            "ADANIENT", "ADANIPORTS", "APOLLOHOSP", "ASIANPAINT", "AXISBANK",
+            "BAJAJ-AUTO", "BAJFINANCE", "BAJAJFINSV", "BEL", "BHARTIARTL",
+            "CIPLA", "COALINDIA", "DRREDDY", "EICHERMOT", "ETERNAL",
+            "GRASIM", "HCLTECH", "HDFCBANK", "HDFCLIFE", "HEROMOTOCO",
+            "HINDALCO", "HINDUNILVR", "ICICIBANK", "INDUSINDBK", "INFY",
+            "ITC", "JIOFIN", "JSWSTEEL", "KOTAKBANK", "LT",
+            "M&M", "MARUTI", "NESTLEIND", "NTPC", "ONGC",
+            "POWERGRID", "RELIANCE", "SBILIFE", "SBIN", "SHRIRAMFIN",
+            "SUNPHARMA", "TATACONSUM", "TATAMOTORS", "TATASTEEL", "TCS",
+            "TECHM", "TITAN", "TRENT", "ULTRACEMCO", "WIPRO",
+        ),
+    ),
+    (
+        "nifty_bank",
+        "NIFTY Bank",
+        "Major NSE banking constituents",
+        (
+            "HDFCBANK", "ICICIBANK", "SBIN", "KOTAKBANK", "AXISBANK",
+            "INDUSINDBK", "BANKBARODA", "PNB", "FEDERALBNK", "IDFCFIRSTB",
+            "AUBANK", "CANBK",
+        ),
+    ),
+    (
+        "nifty_it",
+        "NIFTY IT",
+        "Large-cap Indian IT services equities",
+        (
+            "TCS", "INFY", "HCLTECH", "WIPRO", "TECHM",
+            "LTIM", "PERSISTENT", "COFORGE", "MPHASIS", "LTTS",
+        ),
+    ),
+)
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def research_universes(request):
+    """Return built-in NSE index universes resolved to catalog Instrument IDs."""
+    from instruments.models import Instrument
+
+    all_symbols = {sym for _, _, _, symbols in BUILTIN_UNIVERSES for sym in symbols}
+    by_symbol: dict[str, dict[str, Any]] = {}
+    for inst in (
+        Instrument.objects.filter(exchange="NSE", instrument_type="STOCK", is_active=True, symbol__in=all_symbols)
+        .only("id", "symbol", "sym_ticker", "name")
+        .order_by("id")
+    ):
+        if inst.symbol not in by_symbol:
+            by_symbol[inst.symbol] = {
+                "id": inst.pk,
+                "symbol": inst.symbol,
+                "sym_ticker": inst.sym_ticker,
+                "name": inst.name,
+            }
+
+    universes = []
+    for key, label, description, symbols in BUILTIN_UNIVERSES:
+        matched = [by_symbol[sym] for sym in symbols if sym in by_symbol]
+        universes.append({
+            "key": key,
+            "label": label,
+            "description": description,
+            "count": len(matched),
+            "instruments": matched,
+        })
+
+    fno_qs = (
+        Instrument.objects.filter(exchange="NSE", instrument_type="STOCK", is_active=True, has_futures=True)
+        .only("id", "symbol", "sym_ticker", "name")
+        .order_by("symbol")[:50]
+    )
+    fno_items = [
+        {"id": inst.pk, "symbol": inst.symbol, "sym_ticker": inst.sym_ticker, "name": inst.name}
+        for inst in fno_qs
+    ]
+    universes.append({
+        "key": "fno_stocks",
+        "label": "Futures-eligible NSE stocks (first 50 by symbol)",
+        "description": "A bounded list for scans that can backfill history.",
+        "count": len(fno_items),
+        "instruments": fno_items,
+    })
+    return Response({"universes": universes})
+
 
 class ResearchSessionViewSet(viewsets.ModelViewSet):
     request: Request
@@ -41,7 +132,7 @@ class ResearchSessionViewSet(viewsets.ModelViewSet):
     pagination_class = StandardPagination
     http_method_names = ["get", "post", "patch", "delete", "head", "options"]
 
-    def get_queryset(self):
+    def get_queryset(self) -> Any:
         queryset = ResearchSession.objects.filter(user=self.request.user)
         if self.action == "list":
             if self.request.query_params.get("search"):
@@ -87,11 +178,13 @@ class ResearchRunViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = ResearchRunSerializer
     pagination_class = StandardPagination
 
-    def get_queryset(self):
+    def get_queryset(self) -> Any:
         queryset = ResearchRun.objects.filter(user=self.request.user).prefetch_related("actions")
         if self.action == "list":
             if self.request.query_params.get("session"):
-                queryset = queryset.filter(session_id=self.request.query_params["session"])
+                from rest_framework.fields import IntegerField
+                session_id = cast(int, validate_value(IntegerField(min_value=1), self.request.query_params["session"]))
+                queryset = queryset.filter(session_id=session_id)
             if self.request.query_params.get("active") == "true":
                 queryset = queryset.filter(status__in=ACTIVE_RUN_STATUSES)
             if self.request.query_params.get('before'):
@@ -132,16 +225,34 @@ class ResearchRunViewSet(viewsets.ReadOnlyModelViewSet):
 
     @action(detail=True, methods=['get'], url_path=r'evidence/(?P<evidence_id>E[0-9]+)/rows')
     def evidence_rows(self, request, pk=None, evidence_id=None):
+        from django.db.models import F, FloatField, Q
+        from django.db.models.fields.json import KeyTextTransform
+        from django.db.models.functions import Cast
         from .models import ResearchEvidenceRow
         from rest_framework.fields import ChoiceField
         run = self.get_object()
         rows = ResearchEvidenceRow.objects.filter(run=run, evidence_id=evidence_id)
         query = request.query_params.get('search', '')[:100]
         if query:
-            rows = rows.filter(symbol__icontains=query)
-        columns = ['symbol', 'close', 'return_20_bars_pct', 'volatility_20_bars_pct', 'ordinal']
+            rows = rows.filter(Q(symbol__icontains=query) | Q(payload__name__icontains=query) | Q(payload__ticker__icontains=query))
+        evidence = next((item for item in run.evidence if item['evidence_id'] == evidence_id), {})
+        if evidence.get('data', {}).get('screen_results'):
+            mode = validate_value(ChoiceField(choices=('matched', 'unmatched', 'all', 'unavailable')), request.query_params.get('match', 'matched'))
+            if mode == 'unavailable':
+                rows = rows.filter(payload__has_key='unavailable_reason')
+            elif mode == 'all':
+                rows = rows.exclude(payload__has_key='unavailable_reason')
+            else:
+                rows = rows.filter(payload__matched=mode == 'matched')
+        market_metrics = {'change_pct', 'volume', 'relative_volume_20', 'average_traded_value_20'}
+        columns = ['symbol', 'close', 'return_20_bars_pct', 'volatility_20_bars_pct', 'ordinal', *sorted(market_metrics)]
         ordering = cast(str, validate_value(ChoiceField(choices=[name for column in columns for name in (column, '-' + column)]), request.query_params.get('ordering', 'ordinal')))
-        page = self.paginate_queryset(rows.order_by(ordering, 'ordinal'))
+        column = ordering.lstrip('-')
+        if column in market_metrics:
+            rows = rows.alias(metric_sort=Cast(KeyTextTransform(column, 'payload'), FloatField()))
+            column = 'metric_sort'
+        sort = F(column).desc(nulls_last=True) if ordering.startswith('-') else F(column).asc(nulls_last=True)
+        page = self.paginate_queryset(rows.order_by(sort, 'ordinal'))
         return self.get_paginated_response([{**{key: value for key, value in row.payload.items() if key not in {'chart', 'coverage'}}, 'ordinal': row.ordinal} for row in page])
 
     @action(detail=True, methods=['get'], url_path=r'evidence/(?P<evidence_id>E[0-9]+)/rows/(?P<ordinal>[0-9]+)')
@@ -163,7 +274,7 @@ class ResearchActionViewSet(viewsets.ReadOnlyModelViewSet):
     permission_classes = [IsAuthenticated]
     pagination_class = StandardPagination
 
-    def get_queryset(self):
+    def get_queryset(self) -> Any:
         return ResearchAction.objects.filter(run__user=self.request.user)
 
     @action(detail=True, methods=["post"])
@@ -177,6 +288,7 @@ class ResearchActionViewSet(viewsets.ReadOnlyModelViewSet):
 @permission_classes([IsAuthenticated])
 def research_schema(request):
     from brokers.models import BrokerChargeProfile
+    from .context import STOCK_UNIVERSES
 
     today = timezone.localdate()
     return Response(
@@ -185,6 +297,7 @@ def research_schema(request):
                 "timeout_seconds": settings.RESEARCH_TIMEOUT_SECONDS,
             },
             "defaults": SCREEN_DEFAULTS,
+            "stock_universes": [{"key": key, "label": entry[0]} for key, entry in STOCK_UNIVERSES.items()],
             "backtest_defaults": {
                 "name": "Research experiment",
                 "start_date": today.replace(month=1, day=1).isoformat(),
@@ -212,6 +325,7 @@ def allowance(request):
 @api_view(["POST"])
 @authentication_classes([])
 @permission_classes([AllowAny])
+@throttle_classes([])
 def research_tool(request):
     secret = settings.RESEARCH_SERVICE_TOKEN
     if not secret or not hmac.compare_digest(request.headers.get("X-Research-Service-Token", ""), secret):

@@ -28,3 +28,23 @@ export function describeRule(rule, enums = {}) {
   return `${describeOperand(rule.operand_a_type, rule.operand_a_params, enums)}${rule.operand_a_timeframe ? ` [${rule.operand_a_timeframe}]` : ""} ${choiceLabel(enums, "ComparisonOperator", rule.comparison)} ${describeOperand(rule.operand_b_type, rule.operand_b_params, enums)}${rule.operand_b_timeframe ? ` [${rule.operand_b_timeframe}]` : ""}`;
 }
 
+export function screenComparisons(node) {
+  if (!node) return [];
+  return node.op === "compare" ? [node] : (node.args || []).flatMap(screenComparisons);
+}
+
+const arithmeticSymbols = { add: "+", subtract: "−", multiply: "×", divide: "÷" };
+
+function describeScreenValue(node, enums) {
+  if (node.op === "input") {
+    return describeOperand(node.type, node.params, enums) + (node.timeframe ? ` [${node.timeframe}]` : "");
+  }
+  const args = (node.args || []).map(value => describeScreenValue(value, enums));
+  if (arithmeticSymbols[node.op]) return `(${args.join(` ${arithmeticSymbols[node.op]} `)})`;
+  return `${title(node.op)}(${[...args, ...(node.bars ? [`${node.bars} bars`] : [])].join(", ")})`;
+}
+
+export function describeScreenComparison(node, enums) {
+  return `${describeScreenValue(node.left, enums)} ${choiceLabel(enums, "ComparisonOperator", node.comparison)} ${describeScreenValue(node.right, enums)}`;
+}
+

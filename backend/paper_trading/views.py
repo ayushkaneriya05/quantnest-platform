@@ -1,5 +1,6 @@
+from common.enums import OrderStatus
 from common.validation import validate_value
-from typing import cast
+from typing import Any, cast
 from rest_framework.request import Request
 from common.pagination import StandardPagination
 from common.list_filters import record_filters
@@ -30,7 +31,7 @@ class PortfolioViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = PortfolioSerializer
     permission_classes = [permissions.IsAuthenticated]
 
-    def get_queryset(self):
+    def get_queryset(self) -> Any:
         return Portfolio.objects.filter(user=self.request.user)
 
     @action(detail=False, methods=['get'])
@@ -66,7 +67,7 @@ class FundTransactionViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = FundTransactionSerializer
     permission_classes = [permissions.IsAuthenticated]
 
-    def get_queryset(self):
+    def get_queryset(self) -> Any:
         qs = record_filters(FundTransaction.objects.filter(portfolio__user=self.request.user), self.request.query_params, 'created_at', instrument=False, account=False)
         kind = self.request.query_params.get('type')
         if kind:
@@ -89,7 +90,7 @@ class PaperSessionViewSet(viewsets.ReadOnlyModelViewSet):
         counts = {row['status']: row['count'] for row in PaperTradingSession.objects.filter(user=request.user).values('status').annotate(count=Count('id')).order_by()}
         return Response({'total': sum(counts.values()), 'statuses': counts})
 
-    def get_queryset(self):
+    def get_queryset(self) -> Any:
         sessions = PaperTradingSession.objects.filter(user=self.request.user).select_related(
             "strategy", "allocation__deployed_version__created_by", "charge_profile"
         ).prefetch_related(Prefetch("account", queryset=PaperAccount.objects.with_totals())).order_by("-created_at", "-id")
@@ -170,10 +171,12 @@ class PaperSessionViewSet(viewsets.ReadOnlyModelViewSet):
 
     @action(detail=True, methods=['post'])
     def stop(self, request, pk=None):
+        from rest_framework.fields import BooleanField
         session = self.get_object()
         if session.status == "STOPPED":
             return Response({"error": "Session is already STOPPED"}, status=status.HTTP_400_BAD_REQUEST)
-        session, remaining_positions = PaperExecutionService.stop_session(session)
+        close_positions = cast(bool, validate_value(BooleanField(), request.data.get("close_positions", True)))
+        session, remaining_positions = PaperExecutionService.stop_session(session, close_positions=close_positions)
         return Response({"status": session.status, "remaining_positions": remaining_positions})
 
     @action(detail=True, methods=['post'])
@@ -192,7 +195,7 @@ class PaperAccountViewSet(viewsets.ReadOnlyModelViewSet):
     pagination_class = StandardPagination
     permission_classes = [permissions.IsAuthenticated]
 
-    def get_queryset(self):
+    def get_queryset(self) -> Any:
         return PaperAccount.objects.with_totals().filter(user=self.request.user).prefetch_related('sessions').order_by('-created_at', '-id')
 
 class PaperPositionViewSet(viewsets.ReadOnlyModelViewSet):
@@ -202,7 +205,7 @@ class PaperPositionViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = PaperPositionSerializer
     permission_classes = [permissions.IsAuthenticated]
 
-    def get_queryset(self):
+    def get_queryset(self) -> Any:
         qs = PaperPosition.objects.filter(account__user=self.request.user, quantity__gt=0).select_related('instrument', 'strategy')
         return record_filters(qs, self.request.query_params, 'opened_at').order_by('-opened_at', '-id')
 
@@ -219,19 +222,18 @@ class PaperOrderViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = PaperOrderSerializer
     permission_classes = [permissions.IsAuthenticated]
 
-    def get_queryset(self):
+    def get_queryset(self) -> Any:
         qs = PaperOrder.objects.filter(account__user=self.request.user).select_related('instrument', 'strategy')
         qs = record_filters(qs, self.request.query_params, 'placed_at')
         value = self.request.query_params.get('status')
         if value:
             from rest_framework.fields import ChoiceField
-            value = cast(str, validate_value(ChoiceField(choices=PaperOrder._meta.get_field('status').choices), value))
+            value = cast(str, validate_value(ChoiceField(choices=OrderStatus.choices), value))
             qs = qs.filter(status=value)
         return qs.order_by('-placed_at', '-id')
 
     @action(detail=False, methods=['get'])
     def summary(self, request):
-        from common.enums import OrderStatus
         return Response(self.get_queryset().aggregate(total=Count('id'),
             filled=Count('id', filter=Q(status=OrderStatus.FILLED)),
             active=Count('id', filter=Q(status__in=[OrderStatus.PENDING, OrderStatus.PLACED, OrderStatus.PARTIAL_FILL])),
@@ -245,7 +247,7 @@ class PaperTradeViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = PaperTradeSerializer
     permission_classes = [permissions.IsAuthenticated]
 
-    def get_queryset(self):
+    def get_queryset(self) -> Any:
         qs = PaperTrade.objects.filter(account__user=self.request.user).select_related('instrument', 'strategy')
         qs = record_filters(qs, self.request.query_params, 'exit_time')
         mode = self.request.query_params.get('pnl_mode', 'net')
@@ -268,8 +270,8 @@ class PaperTradeViewSet(viewsets.ReadOnlyModelViewSet):
             winning_trades=Count('id', filter=Q(**{field + '__gt': 0})),
             losing_trades=Count('id', filter=Q(**{field + '__lt': 0})),
             avg_pnl=Avg(field), total_pnl=Sum(field),
-            avg_winner=Avg('net_pnl', filter=Q(**{field + '__gt': 0})),
-            avg_loser=Avg('net_pnl', filter=Q(**{field + '__lt': 0})),
+            avg_winner=Avg(field, filter=Q(**{field + '__gt': 0})),
+            avg_loser=Avg(field, filter=Q(**{field + '__lt': 0})),
         )
         for key in ('avg_pnl', 'total_pnl', 'avg_winner', 'avg_loser'):
             stats[key] = float(stats[key] or 0)
@@ -277,13 +279,14 @@ class PaperTradeViewSet(viewsets.ReadOnlyModelViewSet):
         from django.db.models.functions import TruncDate
         from django.utils import timezone
         from datetime import timedelta
+        from common.list_filters import date_range_filter
         today = timezone.localdate()
-        recent = qs.filter(exit_time__date__gte=today - timedelta(days=29), exit_time__date__lte=today)
+        recent = qs.filter(**date_range_filter('exit_time', start_date=today - timedelta(days=29), end_date=today))
         daily = list(recent.annotate(date=TruncDate('exit_time')).values('date').annotate(pnl=Sum(field)).order_by('date'))
         wins = recent.aggregate(total=Count('id'), wins=Count('id', filter=Q(**{field + '__gt': 0})))
         stats['performance'] = {
-            'weekPnl': qs.filter(exit_time__date__gte=today - timedelta(days=6), exit_time__date__lte=today).aggregate(pnl=Sum(field))['pnl'] or 0,
-            'monthPnl': qs.filter(exit_time__date__gte=today.replace(day=1), exit_time__date__lte=today).aggregate(pnl=Sum(field))['pnl'] or 0,
+            'weekPnl': qs.filter(**date_range_filter('exit_time', start_date=today - timedelta(days=6), end_date=today)).aggregate(pnl=Sum(field))['pnl'] or 0,
+            'monthPnl': qs.filter(**date_range_filter('exit_time', start_date=today.replace(day=1), end_date=today)).aggregate(pnl=Sum(field))['pnl'] or 0,
             'bestDay': max(daily, key=lambda row: row['pnl']) if daily else None,
             'worstDay': min(daily, key=lambda row: row['pnl']) if daily else None,
             'winRate': wins['wins'] / wins['total'] * 100 if wins['total'] else 0,

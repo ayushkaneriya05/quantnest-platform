@@ -35,14 +35,6 @@ export function createStrategySpecification(enums) {
     comparisonNode: () => materialize(spec.defaults.templates.comparison),
     numericArgument: () => materialize(spec.defaults.templates.numeric_argument),
     initialRiskNode: () => materialize(spec.defaults.templates.initial_risk),
-    screenCondition: () => {
-      const { left, right, comparison } = materialize(spec.defaults.templates.screen_comparison);
-      return {
-        operand_a_type: left.type, operand_a_params: left.params, operand_a_timeframe: left.timeframe,
-        operand_b_type: right.type, operand_b_params: right.params, operand_b_timeframe: right.timeframe,
-        comparison, is_active: spec.defaults.templates.group.is_active,
-      };
-    },
     groupTemplate: () => materialize(spec.defaults.templates.group),
     defaultContractSelection: () => structuredClone(spec.defaults.templates.contract_selection),
     captureSetup: (group, timeframe) => ({

@@ -6,12 +6,14 @@ Used by backtesting, paper trading and the simulated Terminal.
 """
 from copy import deepcopy
 from decimal import Decimal, ROUND_HALF_UP
-from typing import Dict, Tuple
+from typing import Dict
 from datetime import datetime
-from django.utils import timezone
+from zoneinfo import ZoneInfo
 
-from common.enums import Exchange, FyersSegment, ProductType, Side, InstrumentType
+from common.enums import Exchange, FyersSegment, ProductType, Side, InstrumentType, Timezone
 from brokers.charge_rates import resolve_charge_rates
+
+DEFAULT_EXCHANGE_ZONE = ZoneInfo(Timezone.ASIA_KOLKATA)
 
 CHARGE_PROFILE_FIELDS = (
     "brokerage_per_order",
@@ -42,13 +44,19 @@ def snapshot_charge_profile(profile):
 
 
 def get_charges_breakdown(charge_records):
-    """Combine stored entry/exit charges for one trade or a report."""
-    totals = dict.fromkeys(('brokerage', 'stt', 'exchange_txn', 'clearing', 'ipft', 'sebi', 'stamp_duty', 'gst', 'total'), 0.0)
+    """Combine stored entry/exit/settlement charges for one trade or a report."""
+    totals = dict.fromkeys(
+        ('brokerage', 'stt', 'exchange_txn', 'clearing', 'ipft', 'sebi', 'stamp_duty', 'gst', 'settlement', 'total'),
+        0.0,
+    )
     for charges in charge_records:
         charges = charges or {}
         totals['total'] += float(charges.get('total_charges', 0) or 0)
-        for leg_name in ('entry_charges', 'exit_charges'):
+        for leg_name in ('entry_charges', 'exit_charges', 'settlement_charges'):
             leg = charges.get(leg_name) or {}
+            if leg_name == 'settlement_charges' and not isinstance(leg, dict):
+                totals['settlement'] += float(leg)
+                continue
             totals['brokerage'] += float(leg.get('brokerage', 0) or 0)
             totals['stt'] += float(leg.get('stt', 0) or 0)
             totals['exchange_txn'] += float(leg.get('exchange_charges', 0) or 0)
@@ -57,6 +65,8 @@ def get_charges_breakdown(charge_records):
             totals['sebi'] += float(leg.get('sebi_fee', 0) or 0)
             totals['stamp_duty'] += float(leg.get('stamp_duty', 0) or 0)
             totals['gst'] += float(leg.get('gst', 0) or 0)
+            if leg_name == 'settlement_charges':
+                totals['settlement'] += float(leg.get('total', leg.get('settlement_fee', 0)) or 0)
     return {key: round(value, 2) for key, value in totals.items()}
 
 
@@ -74,35 +84,17 @@ class TradingCostCalculator:
     """
     
     @staticmethod
-    def get_tax_classification(entry_time: datetime, exit_time: datetime) -> str:
-        """Use actual trade dates in the application's timezone, never the order product."""
-        return (ProductType.INTRADAY if timezone.localdate(entry_time) == timezone.localdate(exit_time)
-                else ProductType.CNC)
-
-    @staticmethod
-    def apply_slippage(price: Decimal, side: str, slippage_pct: Decimal) -> Decimal:
-        """Apply slippage to a fill price.
-        
-        For BUY orders: price increases (worse fill).
-        For SELL orders: price decreases (worse fill).
-        
-        Args:
-            price: The theoretical fill price.
-            side: 'BUY' or 'SELL'.
-            slippage_pct: Slippage as a percentage (e.g., 0.05 for 0.05%).
-        
-        Returns:
-            Adjusted fill price with slippage applied.
-        """
-        price = Decimal(str(price))
-        slippage_pct = Decimal(str(slippage_pct))
-        
-        slippage_amount = price * slippage_pct / Decimal('100')
-        
-        if side == Side.BUY:
-            return (price + slippage_amount).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-        else:  # SELL
-            return (price - slippage_amount).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+    def get_tax_classification(
+        entry_time: datetime,
+        exit_time: datetime,
+        *,
+        exchange_zone: ZoneInfo | None = None,
+    ) -> str:
+        """Classify intraday vs CNC using the exchange's local trading date (zero Django coupling)."""
+        zone = exchange_zone or DEFAULT_EXCHANGE_ZONE
+        entry_date = entry_time.astimezone(zone).date() if entry_time.tzinfo else entry_time.date()
+        exit_date = exit_time.astimezone(zone).date() if exit_time.tzinfo else exit_time.date()
+        return ProductType.INTRADAY if entry_date == exit_date else ProductType.CNC
     
     @staticmethod
     def calculate_brokerage(
@@ -148,7 +140,7 @@ class TradingCostCalculator:
                 return Decimal('0')
             field = 'ctt_options_sell_pct' if instrument_type == InstrumentType.OPTION else 'ctt_futures_sell_pct'
             pct = Decimal(profile.get(field, '0'))
-        elif instrument_type == InstrumentType.STOCK:
+        elif instrument_type in (InstrumentType.STOCK, InstrumentType.ETF):
             if tax_classification == ProductType.CNC:
                 pct = Decimal(profile['stt_eq_delivery_pct'])
             else:  # ProductType.INTRADAY
@@ -295,29 +287,17 @@ class TradingCostCalculator:
         include_charges: bool = True,
         *, segment: int = FyersSegment.CAPITAL_MARKET,
         exchange: str = Exchange.NSE, symbol: str = '',
+        multiplier: Decimal = Decimal('1'),
+        exchange_zone: ZoneInfo | None = None,
     ) -> Dict:
-        """Calculate complete charges for a round-trip trade (entry + exit).
-        
-        Args:
-            entry_price: Entry fill price.
-            exit_price: Exit fill price.
-            quantity: Number of order units (lots must already be converted).
-            side: Entry side ('BUY' or 'SELL').
-            instrument_type: InstrumentType
-            entry_time: Datetime of entry.
-            exit_time: Datetime of exit.
-            profile: Saved charge-profile dictionary.
-            include_charges: If False, returns zero charges.
-        
-        Returns:
-            Dict with entry_charges, exit_charges, and total_charges.
-        """
-        entry_turnover = Decimal(str(entry_price)) * Decimal(str(quantity))
-        exit_turnover = Decimal(str(exit_price)) * Decimal(str(quantity))
+        """Calculate complete charges for a round-trip trade (entry + exit)."""
+        mult = Decimal(str(multiplier))
+        entry_turnover = Decimal(str(entry_price)) * Decimal(str(quantity)) * mult
+        exit_turnover = Decimal(str(exit_price)) * Decimal(str(quantity)) * mult
         
         exit_side = Side.BUY if side == Side.SELL else Side.SELL
         
-        tax_classification = cls.get_tax_classification(entry_time, exit_time)
+        tax_classification = cls.get_tax_classification(entry_time, exit_time, exchange_zone=exchange_zone)
         
         entry_charges = cls.calculate_charges(
             entry_turnover, instrument_type, tax_classification, side, profile, include_charges,
@@ -335,48 +315,3 @@ class TradingCostCalculator:
             'exit_charges': exit_charges,
             'total_charges': round(total_charges, 2),
         }
-    
-    @classmethod
-    def calculate_net_pnl(
-        cls,
-        gross_pnl: Decimal,
-        entry_price: Decimal,
-        exit_price: Decimal,
-        quantity: int,
-        side: str,
-        instrument_type: str,
-        entry_time: datetime,
-        exit_time: datetime,
-        profile: dict,
-        include_charges: bool = True,
-        *, segment: int = FyersSegment.CAPITAL_MARKET,
-        exchange: str = Exchange.NSE, symbol: str = '',
-    ) -> Tuple[Decimal, Dict]:
-        """Calculate net PnL after deducting all trading charges.
-        
-        Args:
-            gross_pnl: Gross profit/loss before charges.
-            entry_price: Entry fill price.
-            exit_price: Exit fill price.
-            quantity: Number of order units (lots must already be converted).
-            side: Entry side ('BUY' or 'SELL').
-            instrument_type: InstrumentType
-            entry_time: Datetime of entry.
-            exit_time: Datetime of exit.
-            profile: Saved charge-profile dictionary; an empty/resolved-only snapshot has no charges.
-            include_charges: If False, returns gross_pnl unchanged.
-        
-        Returns:
-            Tuple of (net_pnl, charges_breakdown_dict).
-        """
-        charges = cls.calculate_trade_charges(
-            entry_price, exit_price, quantity, side,
-            instrument_type, entry_time, exit_time, profile, include_charges,
-            segment=segment, exchange=exchange, symbol=symbol,
-        )
-        
-        gross_pnl = Decimal(str(gross_pnl))
-        total_charges = Decimal(str(charges['total_charges']))
-        net_pnl = (gross_pnl - total_charges).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-        
-        return net_pnl, charges

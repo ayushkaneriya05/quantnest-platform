@@ -57,7 +57,10 @@ Locally admitted orders reserve the account/session resources before broker
 submission. Broker reports determine accepted status and cumulative fills.
 Partial fills, rejections and uncertain submission can therefore produce a
 different outcome from a simulation. Do not submit duplicates while investigating
-an uncertain outcome.
+an uncertain outcome. If an order stays **Unknown**, check the original order
+in your broker account and use **Reconcile orders** under Deployments.
+An order missing from a broker update
+can still fill, so QuantNest keeps the funds reserved until confirmation.
 
 ## Running changes and controls
 
@@ -109,8 +112,10 @@ Coordinate with Support when recovery or manual intervention is needed.
 
 Available software does not imply every instrument/product combination has been
 accepted on your account. Review support during onboarding, especially cash short
-products and commodity funding ledgers. The current equity product policy uses
-CNC and derivatives use MARGIN; local simulation is not broker margin approval.
+products and commodity funding ledgers. Intraday strategies default to
+**INTRADAY**. Other strategies default to **CNC** for stocks, ETFs and bonds
+and **MARGIN** for derivatives. Exits keep the original product. Verify product
+eligibility and available margin with your broker before deploying.
 
 Atomic multi-leg execution, automatic rollover, general external-position
 attribution, actual broker-fee reconciliation and complete Live assignment,

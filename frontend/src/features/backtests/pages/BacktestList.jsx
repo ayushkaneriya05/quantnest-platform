@@ -299,6 +299,9 @@ export default function BacktestList() {
                     <th className="px-5 py-3.5 text-[11px] text-muted-foreground font-semibold uppercase tracking-wider">Strategy</th>
                     <th className="px-5 py-3.5 text-[11px] text-muted-foreground font-semibold uppercase tracking-wider">Period</th>
                     <th className="px-5 py-3.5 text-[11px] text-muted-foreground font-semibold uppercase tracking-wider">Capital</th>
+                    <th className="px-4 py-3.5 text-[11px] text-muted-foreground font-semibold uppercase tracking-wider text-right">Return</th>
+                    <th className="px-4 py-3.5 text-[11px] text-muted-foreground font-semibold uppercase tracking-wider text-right">Max DD</th>
+                    <th className="px-4 py-3.5 text-[11px] text-muted-foreground font-semibold uppercase tracking-wider text-right">Win Rate / Trades</th>
                     <th className="px-5 py-3.5 text-[11px] text-muted-foreground font-semibold uppercase tracking-wider">Status</th>
                     <th className="px-5 py-3.5 text-[11px] text-muted-foreground font-semibold uppercase tracking-wider text-right">Created</th>
                     <th className="px-5 py-3.5 text-[11px] text-muted-foreground font-semibold uppercase tracking-wider w-10"></th>
@@ -338,6 +341,45 @@ export default function BacktestList() {
                           <span className="text-sm text-foreground font-mono">
                             {formatCurrency(run.initial_capital)}
                           </span>
+                        </td>
+
+                        {/* Return / Net P&L */}
+                        <td className="px-4 py-3 text-right">
+                          {run.total_return_pct != null ? (
+                            <div className="flex flex-col items-end">
+                              <span className={`text-sm font-semibold font-mono ${Number(run.total_return_pct) >= 0 ? "text-success" : "text-loss"}`}>
+                                {Number(run.total_return_pct) >= 0 ? "+" : ""}{Number(run.total_return_pct).toFixed(2)}%
+                              </span>
+                              {run.net_pnl != null && (
+                                <span className="text-[11px] font-mono text-muted-foreground">
+                                  {formatCurrency(run.net_pnl)}
+                                </span>
+                              )}
+                            </div>
+                          ) : <span className="text-xs text-muted-foreground">—</span>}
+                        </td>
+
+                        {/* Max Drawdown */}
+                        <td className="px-4 py-3 text-right">
+                          {run.max_drawdown_pct != null ? (
+                            <span className="text-sm font-mono text-loss">
+                              -{Math.abs(Number(run.max_drawdown_pct)).toFixed(2)}%
+                            </span>
+                          ) : <span className="text-xs text-muted-foreground">—</span>}
+                        </td>
+
+                        {/* Win Rate / Trades */}
+                        <td className="px-4 py-3 text-right">
+                          {run.total_trades != null ? (
+                            <div className="flex flex-col items-end">
+                              <span className="text-sm font-mono text-foreground">
+                                {run.win_rate != null ? `${Number(run.win_rate).toFixed(1)}%` : "—"}
+                              </span>
+                              <span className="text-[11px] text-muted-foreground">
+                                {run.total_trades} {run.total_trades === 1 ? "trade" : "trades"}
+                              </span>
+                            </div>
+                          ) : <span className="text-xs text-muted-foreground">—</span>}
                         </td>
 
                         {/* Status + Progress */}

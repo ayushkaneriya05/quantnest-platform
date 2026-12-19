@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from paper_trading.models import PaperOrder
     from paper_trading.models import PaperPosition
     from paper_trading.models import PaperTrade
+    from paper_trading.models import PaperTradingSession
 
 from django.db import models
 from django.conf import settings
@@ -45,6 +46,7 @@ class Strategy(BaseTimestampModel):
     versions: "models.Manager[StrategyVersion]"
     backtest_runs: "models.Manager[BacktestRun]"
     capital_allocations: "models.Manager[CapitalAllocation]"
+    paper_sessions: "models.Manager[PaperTradingSession]"
     paper_positions: "models.Manager[PaperPosition]"
     paper_orders: "models.Manager[PaperOrder]"
     paper_trades: "models.Manager[PaperTrade]"
@@ -123,28 +125,6 @@ class Strategy(BaseTimestampModel):
     def __str__(self):
         return f"{self.name} ({self.user.username})"
 
-    def to_execution_dict(self):
-        """
-        Serializes the strategy and all its nested rules/configs into a single
-        JSON-serializable dictionary. This is used for caching in Redis to
-        avoid database hits during the live execution loop.
-        """
-        from strategies.services import StrategySnapshotService
-
-        data = StrategySnapshotService._serialize_strategy(self)
-        data.update(
-            {
-                "id": self.id,
-                "user": self.user_id,
-                "status": self.status,
-                "visibility": self.visibility,
-                "paper_trading_enabled": self.paper_trading_enabled,
-                "live_trading_enabled": self.live_trading_enabled,
-            }
-        )
-
-        return data
-
     def delete(self, *args, **kwargs):
         """Prevent deletion of strategies with associated trading data.
 
@@ -154,7 +134,8 @@ class Strategy(BaseTimestampModel):
         from django.core.exceptions import ValidationError
 
         has_paper = (
-            self.capital_allocations.exists()
+            self.paper_sessions.exists()
+            or self.capital_allocations.exists()
             or self.paper_positions.exists()
             or self.paper_orders.exists()
             or self.paper_trades.exists()
@@ -180,7 +161,7 @@ class Strategy(BaseTimestampModel):
                 f"Archive the strategy instead."
             )
 
-        super().delete(*args, **kwargs)
+        return super().delete(*args, **kwargs)
 
 class StrategyVersion(BaseTimestampModel):
     """
@@ -208,6 +189,12 @@ class StrategyVersion(BaseTimestampModel):
     class Meta:
         unique_together = ['strategy', 'version_number']
         ordering = ['-version_number']
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            from django.core.exceptions import ValidationError
+            raise ValidationError("StrategyVersion snapshots are immutable; create a new version instead.")
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return f"{self.strategy.name} v{self.version_number}"

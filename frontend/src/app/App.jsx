@@ -8,20 +8,28 @@ import PlatformProvider from '@/shared/context/PlatformProvider';
 
 import { NotificationContainer } from "@/shared/components/ui/notification";
 
-import { useNotifications } from "@/shared/hooks/useNotifications";
-import {reportClientError} from "@/shared/services/clientErrors";
+import { useNotify, useToastList } from "@/shared/hooks/useNotifications";
+import { reportClientError } from "@/shared/services/clientErrors";
+
+function ToastOverlay() {
+  const { notifications, removeNotification } = useToastList();
+  return <NotificationContainer notifications={notifications} onClose={removeNotification} />;
+}
 
 function AppContent() {
   useViewportHeight();
   useAuthSession();
-  const notifications = useNotifications();
+  const { notify } = useNotify();
 
   // Global error handler for unhandled promise rejections
   useEffect(() => {
     const handleUnhandledRejection = (event) => {
       if ((import.meta.env || {}).DEV) console.error("Unhandled promise rejection:", event.reason);
-      reportClientError("app_failure");
-      notifications.notify.error("An unexpected error occurred");
+      reportClientError("app_failure", {
+        message: event.reason?.message || String(event.reason || ""),
+        stack: event.reason?.stack,
+      });
+      notify.error("An unexpected error occurred");
     };
 
     window.addEventListener("unhandledrejection", handleUnhandledRejection);
@@ -32,17 +40,14 @@ function AppContent() {
         handleUnhandledRejection,
       );
     };
-  }, [notifications.notify]);
+  }, [notify]);
 
   return (
     <div className="min-h-[var(--viewport-height)] bg-background text-foreground">
       <AppRoutes />
 
-      {/* Global Notification System */}
-      <NotificationContainer
-        notifications={notifications.notifications}
-        onClose={notifications.removeNotification}
-      />
+      {/* Global Notification System — isolated so toasts never re-render AppContent */}
+      <ToastOverlay />
     </div>
   );
 }

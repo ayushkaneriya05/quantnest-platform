@@ -71,7 +71,15 @@ class Instrument(BaseTimestampModel):
     )
     expiry_date = models.DateField(null=True, blank=True)
     underlying_symbol = models.CharField(max_length=50, blank=True, default='')
-    underlying_fy_token = models.CharField(max_length=30, blank=True, default='')
+    underlying_fy_token = models.CharField(max_length=30, blank=True, default='', db_index=True)
+    underlying_instrument = models.ForeignKey(
+        'self',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='derivatives',
+        help_text="Canonical provider-neutral link to the underlying Instrument.",
+    )
 
     # ── Trading specifications ──
     lot_size = models.IntegerField(default=1)
@@ -131,16 +139,40 @@ class Instrument(BaseTimestampModel):
 
     class Meta:
         indexes = [
-            models.Index(fields=['symbol']),
-            models.Index(fields=['sym_ticker']),
             models.Index(fields=['exchange', 'segment']),
             models.Index(fields=['exchange', 'instrument_type']),
+            models.Index(fields=['exchange', 'segment', 'underlying_fy_token', 'instrument_type', 'is_active', 'expiry_date'], name='inst_deriv_chain_idx'),
             models.Index(fields=['underlying_symbol']),
             models.Index(fields=['isin']),
         ]
 
     def __str__(self):
         return f"{self.sym_ticker}"
+
+
+class InstrumentProviderMapping(BaseTimestampModel):
+    """Maps a canonical Instrument to any market-data or broker vendor's native symbol/token."""
+    id: int
+    instrument_id: int
+    instrument = models.ForeignKey(Instrument, on_delete=models.CASCADE, related_name='provider_mappings')
+    provider = models.CharField(max_length=32, db_index=True)
+    provider_symbol = models.CharField(max_length=120)
+    provider_token = models.CharField(max_length=64, blank=True, default='')
+    segment_code = models.CharField(max_length=32, blank=True, default='')
+    extra_metadata = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        db_table = 'instrument_provider_mapping'
+        constraints = [
+            models.UniqueConstraint(fields=['instrument', 'provider'], name='unique_instrument_provider_map'),
+            models.UniqueConstraint(fields=['provider', 'provider_symbol'], name='unique_provider_symbol_map'),
+        ]
+        indexes = [
+            models.Index(fields=['provider', 'provider_token'], name='inst_prov_token_idx'),
+        ]
+
+    def __str__(self):
+        return f"{self.provider}:{self.provider_symbol} -> {self.instrument_id}"
 
 
 class ContractSpecification(models.Model):

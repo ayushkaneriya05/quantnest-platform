@@ -126,6 +126,7 @@ export function NumberExpression({
             timeframe={node.timeframe}
             defaultTimeframe={operators.default_timeframe}
             ruleType={ruleType}
+            allowedValues={operators.allowed_operands}
             hideTimeframe={node.type === "LTP"}
             onChangeType={async (type) => {
               if (
@@ -181,6 +182,7 @@ export function NumberExpression({
           }
         />
         {node.op === "input" &&
+          operators.source_roles?.length > 0 &&
           node.type !== "CONSTANT" &&
           operands[node.type]?.context !== "position" && (
             <StudioSelect

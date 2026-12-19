@@ -4,7 +4,9 @@ import { getApiErrorMessage } from "../utils/apiErrors";
 import { AuthChangedError, getAuthGeneration } from "../services/authSession";
 
 // Remove tokens persisted by the previous implementation; do not reuse them.
-["accessToken", "refreshToken", "isAuthenticated"].forEach((key) => localStorage.removeItem(key));
+if (typeof localStorage !== "undefined") {
+  ["accessToken", "refreshToken", "isAuthenticated"].forEach((key) => localStorage.removeItem(key));
+}
 
 export const fetchUserProfile = createAsyncThunk(
   "auth/fetchUserProfile",
@@ -51,7 +53,7 @@ export const logoutUser = createAsyncThunk(
 const initialState = {
   accessToken: null, user: null,
   isLoading: false, isInitializing: false, initialized: false,
-  error: null, isAuthenticated: false,
+  error: null, profileError: null, isAuthenticated: false,
   initializationRequestId: null,
   profileLoading: false,
 };
@@ -61,8 +63,6 @@ const authSlice = createSlice({
   initialState,
   reducers: {
     setLoading: (state, action) => { state.isLoading = action.payload; },
-    setError: (state, action) => { state.error = action.payload; },
-    clearError: (state) => { state.error = null; },
     loginSuccess: (state, { payload }) => {
       if (!payload.access || !payload.user) return;
       state.accessToken = payload.access;
@@ -109,15 +109,16 @@ const authSlice = createSlice({
       })
       .addCase(fetchUserProfile.fulfilled, (state, { payload }) => {
         state.profileLoading = false;
+        state.profileError = null;
         if (payload && state.accessToken) state.user = payload;
       })
-      .addCase(fetchUserProfile.pending, state => { state.profileLoading = true; })
-      .addCase(fetchUserProfile.rejected, (state, { payload }) => { state.profileLoading = false; state.error = payload; });
+      .addCase(fetchUserProfile.pending, (state) => { state.profileLoading = true; })
+      .addCase(fetchUserProfile.rejected, (state, { payload }) => { state.profileLoading = false; state.profileError = payload; });
   },
 });
 
 export const {
-  setLoading, setError, clearError, loginSuccess, tokenRefreshed,
+  setLoading, loginSuccess, tokenRefreshed,
   logout, updateUser,
 } = authSlice.actions;
 export default authSlice.reducer;

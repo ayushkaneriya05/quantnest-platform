@@ -1,6 +1,6 @@
 """Read-only, owner-scoped settlement history. Financial writes use commands."""
 from common.validation import validate_value
-from typing import cast
+from typing import Any, cast
 from rest_framework.request import Request
 from django.db.models import Q
 from rest_framework import generics, serializers
@@ -33,7 +33,7 @@ class SettlementHistoryView(generics.ListAPIView):
     pagination_class = StandardPagination
     mode = ExecutionMode.TERMINAL
 
-    def get_queryset(self):
+    def get_queryset(self) -> Any:
         from paper_trading.models import PaperAccount
         from trading.models import Account
         from trading.views import filter_history_dates

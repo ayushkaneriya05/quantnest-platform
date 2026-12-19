@@ -1,83 +1,72 @@
 import { useEffect, useRef, useState, useCallback } from "react";
 import { useDispatch, useSelector } from "react-redux";
-import { useNotifications } from "./useNotifications";
+import { useNotify } from "./useNotifications";
 import { notificationApi } from "../services/notificationApi";
-import { ensureFreshAccessToken, getWebSocketUrl } from "../services/api";
 import { readAccessToken } from "../services/authSession";
 import { logout } from "../store/authSlice";
+import { store } from "../store/index";
+import { wsManager } from "../realtime/wsManager";
+import { NotificationEventSchema } from "../schemas/api";
 
 export function useSystemNotifications() {
-  const { notify } = useNotifications();
+  const { notify } = useNotify();
   const dispatch = useDispatch();
-  const accessToken = useSelector((state) => state.auth.accessToken);
+  // Connect based on auth state boolean + userId, NOT accessToken string, so 15-min JWT refresh never drops the socket
+  // while cross-tab user switches cleanly rebind the user channel.
+  const isAuthenticated = useSelector((state) => Boolean(state.auth.isAuthenticated && state.auth.accessToken));
   const userId = useSelector((state) => state.auth.user?.id);
   const [unreadCount, setUnreadCount] = useState(0);
   const [connected, setConnected] = useState(false);
-  const socketRef = useRef(null);
   const seenNotificationIdsRef = useRef(new Set());
-  const reconnectTimeoutRef = useRef(null);
-  const stableConnectionTimeoutRef = useRef(null);
-  const reconnectAttemptsRef = useRef(0);
 
   useEffect(() => {
     seenNotificationIdsRef.current.clear();
     setUnreadCount(0);
   }, [userId]);
 
-  const connect = useCallback(() => {
-    if (!accessToken) return;
-
-    if (
-      socketRef.current?.readyState === WebSocket.OPEN ||
-      socketRef.current?.readyState === WebSocket.CONNECTING
-    ) return;
-
-    const socket = new WebSocket(getWebSocketUrl("/ws/notifications/"));
-
-    socket.onopen = () => {
-      setConnected(true);
-      // A successful reconnect can miss notifications sent while offline.
-      // Refresh the persisted count so the badge recovers without a page reload.
-      notificationApi.getSummary()
-        .then(({ data }) => {
-          if (socketRef.current === socket) {
-            setUnreadCount(Math.max(0, Number(data?.unread) || 0));
+  useEffect(() => {
+    if (!isAuthenticated || !userId) {
+      setConnected(false);
+      return undefined;
+    }
+    let mounted = true;
+    const release = wsManager.acquire("/ws/notifications/", {
+      onStatusChange: (_status, isConnected) => {
+        if (mounted) setConnected(isConnected);
+      },
+      onOpen: () => {
+        notificationApi
+          .getSummary()
+          .then(({ data }) => {
+            if (mounted) setUnreadCount(Math.max(0, Number(data?.unread) || 0));
+          })
+          .catch((error) => {
+            console.error("Failed to refresh unread notification count", error);
+          });
+      },
+      onMessage: (raw) => {
+        const parsed = NotificationEventSchema.safeParse(raw);
+        if (!parsed.success) return;
+        const payload = parsed.data;
+        if (payload.type === "auth.revoked") {
+          const currentToken = store.getState().auth.accessToken;
+          if (payload.session_id === readAccessToken(currentToken)?.session_id) {
+            dispatch(logout());
           }
-        })
-        .catch((error) => {
-          console.error("Failed to refresh unread notification count", error);
-        });
-
-      if (stableConnectionTimeoutRef.current) {
-        clearTimeout(stableConnectionTimeoutRef.current);
-      }
-      stableConnectionTimeoutRef.current = setTimeout(() => {
-        reconnectAttemptsRef.current = 0;
-        stableConnectionTimeoutRef.current = null;
-      }, 30000);
-    };
-
-    socket.onmessage = (event) => {
-      try {
-        const payload = JSON.parse(event.data);
-        if (payload.type === "auth.revoked" && payload.session_id === readAccessToken(accessToken)?.session_id) {
-          dispatch(logout());
           return;
         }
         if (payload.type === "notification" && payload.data) {
           const { id, title, message, type } = payload.data;
           if (id != null) {
-            if (seenNotificationIdsRef.current.has(String(id))) return;
-            seenNotificationIdsRef.current.add(String(id));
+            const key = String(id);
+            if (seenNotificationIdsRef.current.has(key)) return;
+            seenNotificationIdsRef.current.add(key);
             if (seenNotificationIdsRef.current.size > 500) {
               const oldestId = seenNotificationIdsRef.current.values().next().value;
               seenNotificationIdsRef.current.delete(oldestId);
             }
           }
-          
-          // Increment unread count globally
           setUnreadCount((prev) => prev + 1);
-
           const notifyByType = {
             INFO: notify.info,
             WARNING: notify.warning,
@@ -88,55 +77,13 @@ export function useSystemNotifications() {
             duration: type === "CRITICAL" ? 8000 : 5000,
           });
         }
-      } catch (error) {
-        console.error("Could not process notification update", error);
-      }
-    };
-
-    socket.onclose = (event) => {
-      if (socketRef.current !== socket) return;
-      setConnected(false);
-      if (event.code === 4401) return;
-      if (event.code === 4001) {
-        ensureFreshAccessToken().catch(() => {});
-      }
-      if (stableConnectionTimeoutRef.current) {
-        clearTimeout(stableConnectionTimeoutRef.current);
-        stableConnectionTimeoutRef.current = null;
-      }
-
-      // Keep retrying with a capped exponential delay. A fixed retry count left
-      // notifications disconnected indefinitely after a temporary outage.
-      const attempt = reconnectAttemptsRef.current;
-      reconnectAttemptsRef.current += 1;
-      const delay = Math.min(1000 * (2 ** Math.min(attempt, 5)), 30000);
-      reconnectTimeoutRef.current = setTimeout(connect, delay);
-    };
-
-    socket.onerror = (error) => {
-      console.error("System Notifications WS Error:", error);
-    };
-
-    socketRef.current = socket;
-  }, [accessToken, dispatch, notify]);
-
-  useEffect(() => {
-    connect();
+      },
+    });
     return () => {
-      if (reconnectTimeoutRef.current) {
-        clearTimeout(reconnectTimeoutRef.current);
-      }
-      if (stableConnectionTimeoutRef.current) {
-        clearTimeout(stableConnectionTimeoutRef.current);
-      }
-      if (socketRef.current) {
-        socketRef.current.onclose = null;
-        socketRef.current.onmessage = null;
-        socketRef.current.close();
-        socketRef.current = null;
-      }
+      mounted = false;
+      release();
     };
-  }, [connect]);
+  }, [isAuthenticated, userId, dispatch, notify]);
 
   const syncUnreadCount = useCallback((count) => {
     setUnreadCount(Math.max(0, Number(count) || 0));

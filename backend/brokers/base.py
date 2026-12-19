@@ -1,22 +1,25 @@
 """Broker-neutral adapter contract, session lifecycle and API logging."""
 import time
 from abc import ABC, abstractmethod
-from datetime import date, datetime
+from collections.abc import Mapping
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
 from django.core.cache import cache
 from django.utils import timezone
 
-from common.enums import NotificationType
+from common.enums import NotificationType, OrderType, Side
 from notifications.services import NotificationService
-from .models import BrokerAPILog, BrokerSession
+from .dto import BrokerCapabilities, BrokerPosition, BrokerTrade
+from .models import BrokerSession
 
 if TYPE_CHECKING:
     from .websocket.base_websocket import BaseBrokerWebSocket
 
 
 BROKER_SESSION_EXPIRED_CACHE_KEY = "broker_session_expired_notification_{credential_id}"
+_SESSION_TOUCH_INTERVAL = timedelta(minutes=5)
 
 
 def notify_broker_session_expired(credential):
@@ -35,10 +38,12 @@ def notify_broker_session_expired(credential):
 
 
 class BaseBrokerAdapter(ABC):
-    """Implement vendor payloads in a subclass; return QuantNest dictionaries."""
+    """Implement vendor payloads in a subclass; return canonical QuantNest dictionaries/DTOs."""
+
     broker_name: str
     display_name: str
     configuration_serializer: type
+    capabilities: BrokerCapabilities = BrokerCapabilities()
 
     def __init__(self, credential):
         self.credential = credential
@@ -56,18 +61,26 @@ class BaseBrokerAdapter(ABC):
         return value
 
     def _log(self, endpoint, request_data, response_data, *, started_at, status_code=200, error_message=""):
-        BrokerAPILog.objects.create(
-            credential=self.credential, endpoint=endpoint,
-            request_data=self.json_safe(request_data), response_data=self.json_safe(response_data),
+        from .audit_writer import enqueue_broker_api_log
+
+        enqueue_broker_api_log(
+            credential_id=self.credential.pk if self.credential else None,
+            endpoint=endpoint,
+            request_data=self.json_safe(request_data),
+            response_data=self.json_safe(response_data),
             latency_ms=max(int((time.perf_counter() - started_at) * 1000), 0),
-            status_code=status_code, error_message=error_message,
+            status_code=status_code,
+            error_message=error_message,
         )
 
     def get_session(self) -> BrokerSession:
+        now = timezone.now()
         session = self.credential.sessions.filter(is_valid=True).order_by("-created_at").first()
-        if session and session.token_expiry > timezone.now():
-            session.last_used_at = timezone.now()
-            session.save(update_fields=["last_used_at", "updated_at"])
+        if session and session.token_expiry > now:
+            # Throttle last_used_at DB writes to avoid adding write latency on every order placement.
+            if session.last_used_at is None or now - session.last_used_at >= _SESSION_TOUCH_INTERVAL:
+                BrokerSession.objects.filter(pk=session.pk).update(last_used_at=now, updated_at=now)
+                session.last_used_at = now
             return session
         if session:
             session.is_valid = False
@@ -75,19 +88,38 @@ class BaseBrokerAdapter(ABC):
             notify_broker_session_expired(self.credential)
         raise ValueError("Reconnect this broker account before using live trading.")
 
-    def verify(self):
-        try:
-            profile = self.get_profile()
-        except ValueError as exc:
-            return {"verified": False, "broker": self.broker_name, "message": str(exc), "profile": {}}
-        return {"verified": True, "broker": self.broker_name, "message": "Broker account verified.", "profile": profile}
-
-    @staticmethod
-    def validate_order(payload: dict):
-        if payload["order_type"] != "MARKET":
-            raise ValueError("Only MARKET orders are supported for live execution.")
-        if payload["side"] not in {"BUY", "SELL"} or payload["quantity"] <= 0:
+    def validate_order(self, payload: dict) -> None:
+        supported = self.capabilities.supported_order_types
+        order_type = payload.get("order_type")
+        if order_type not in supported:
+            raise ValueError(
+                f"{self.display_name} supports order types: {', '.join(sorted(supported))} (got {order_type})."
+            )
+        if payload.get("side") not in {Side.BUY, Side.SELL} or int(payload.get("quantity", 0)) <= 0:
             raise ValueError("A broker order requires BUY/SELL and a positive quantity.")
+        if order_type in {OrderType.LIMIT, OrderType.STOP_LIMIT} and payload.get("limit_price") is None:
+            raise ValueError(f"{order_type} orders require a limit_price.")
+        if order_type in {OrderType.STOP_MARKET, OrderType.STOP_LIMIT} and payload.get("trigger_price") is None:
+            raise ValueError(f"{order_type} orders require a trigger_price.")
+
+    def exchange_auth_callback(self, params: Mapping[str, str]) -> BrokerSession:
+        """Default OAuth callback extractor; override for brokers with custom token params."""
+        code_param = self.capabilities.callback_code_param
+        auth_code = params.get(code_param)
+        if not auth_code:
+            raise ValueError(f"{self.display_name} sign-in did not return '{code_param}'. Start Connect again.")
+        return self.exchange_auth_code(auth_code)
+
+    def get_positions(self) -> list[BrokerPosition]:
+        """Return current broker net positions for drift reconciliation."""
+        return []
+
+    def get_tradebook(self) -> list[BrokerTrade]:
+        """Return executed broker fills for reconciliation."""
+        return []
+
+    def modify_order(self, broker_order_id: str, changes: dict) -> dict:
+        raise NotImplementedError(f"{self.display_name} does not support live order modification.")
 
     @abstractmethod
     def generate_auth_url(self, state: str) -> str: ...
@@ -97,10 +129,12 @@ class BaseBrokerAdapter(ABC):
     def connection_details() -> dict: ...
 
     @abstractmethod
-    def exchange_auth_code(self, auth_code: str) -> BrokerSession: ...
+    def exchange_auth_code(self, auth_code: str) -> BrokerSession:
+        """Return an unsaved candidate. Only the service may activate it after verification."""
+        ...
 
     @abstractmethod
-    def get_profile(self) -> dict: ...
+    def get_profile(self, *, session: BrokerSession | None = None) -> dict: ...
 
     @abstractmethod
     def get_funds(self) -> dict: ...

@@ -49,8 +49,6 @@ current behavior and operational limits are retained in these guides.
 | --- | --- | --- |
 | Understand product direction | [Business plan](business-plan.md) | Customers, positioning, subscriptions and priorities |
 | Plan quantitative capabilities | [Quantitative research roadmap](quantitative-research-roadmap.md) | Data quality, validation, portfolio analytics, ML, architecture and learning |
-| Build a separate research product | [AI research assistant transformation](ai-financial-research-transformation.md) | Separate repository, datasets, experiments, portfolio/ML methods and career evidence |
-| Find a local quant/fintech role | [Ahmedabad, Gandhinagar and GIFT City career plan](quant-fintech-career-plan-ahmedabad-2026-10.md) | Dated employer research, eligibility, project evidence and interview/application preparation |
 | Verify a release | [Acceptance checklist](../infra/START-HERE.md#7-acceptance-and-release-checklist) | User journeys, execution controls, mode policies, integration evidence and recovery |
 | Assess Private operation | [Private deployment](../infra/private/README.md) | Instance isolation, broker setup, service periods and supported Live boundaries |
 | First deployment as a beginner | [Start here](../infra/START-HERE.md) | Development/Public/Private walkthroughs, tools, first user and operations |
@@ -90,5 +88,3 @@ It includes supported broker connections and Live strategies, no public-plan
 quotas and no public subscription checkout or automatic licence expiry.
 See [Private deployment](../infra/private/README.md) and
 [commercial operation](commercial-operations.md#managed-private-offer).
-The [old Private marketing source](archive/private-marketing-2026-10-23.md) is
-inactive reference material and is not bundled into the application.

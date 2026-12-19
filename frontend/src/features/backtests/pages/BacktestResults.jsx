@@ -43,6 +43,8 @@ import { useNotifications } from "@/shared/hooks/useNotifications";
 import { useSetPageActions } from "@/shared/hooks/useSetPageActions";
 import { useBacktestProgress } from "@/shared/hooks/useBacktestProgress";
 import { formatCurrency, formatDateTime, formatNumber } from "@/shared/utils/formatters";
+import StrategyConfiguration from "@/shared/components/StrategyConfiguration";
+import { downsampleLttb } from "@/shared/utils/lttb";
 
 const STATUS_STYLES = {
   PENDING: { bg: "bg-warning/10 text-warning", text: "Pending", icon: RefreshCw },
@@ -72,6 +74,7 @@ export default function BacktestResults() {
   const [equityData, setEquityData] = useState([]);
   const [loading, setLoading] = useState(true);
   const [cancelling, setCancelling] = useState(false);
+  const [starting, setStarting] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
 
   const fetchData = useCallback(async (isSilent = true) => {
@@ -84,13 +87,12 @@ export default function BacktestResults() {
       ]);
       setRun(runData.data);
       setMetrics(metricsData.data);
-      setEquityData(
-        (equityCurveData.data || []).map((point) => ({
-          ...point,
-          timestamp: formatDateTime(point.timestamp),
-          equity: parseFloat(point.equity_value),
-        })),
-      );
+      const rawPoints = (equityCurveData.data || []).map((point) => ({
+        ...point,
+        timestamp: formatDateTime(point.timestamp),
+        equity: parseFloat(point.equity_value),
+      }));
+      setEquityData(downsampleLttb(rawPoints, "equity", 600));
 
     } catch (error) {
       notify.error(getApiErrorMessage(error, "Failed to load backtest"));
@@ -128,12 +130,15 @@ export default function BacktestResults() {
     fetchData(); // Fetch the full results when done
   }, [fetchData]);
 
+  const isRunActive = !run || ["PENDING", "QUEUED", "RUNNING"].includes(run.status);
+
   useBacktestProgress(
     Number(id), // Convert id to number just in case
     handleProgress,
     handleCompleteOrError,
     handleCompleteOrError,
-    fetchData
+    fetchData,
+    { enabled: isRunActive },
   );
 
   const handleCancel = useCallback(async () => {
@@ -148,6 +153,19 @@ export default function BacktestResults() {
       setCancelling(false);
     }
   }, [fetchData, id, notify]);
+
+  const handleStart = async () => {
+    setStarting(true);
+    try {
+      await backtestApi.startRun(id);
+      notify.success("Backtest queued for execution.");
+      await fetchData(false);
+    } catch (error) {
+      notify.error(getApiErrorMessage(error, "Could not start backtest."));
+    } finally {
+      setStarting(false);
+    }
+  };
 
   const consolidatedActions = useMemo(() => (
     <div className="flex items-center gap-2">
@@ -173,12 +191,12 @@ export default function BacktestResults() {
       </div>
 
       <div className="flex items-center gap-2">
-        {["QUEUED", "RUNNING"].includes(run?.status) && (
+        {["PENDING", "QUEUED", "RUNNING"].includes(run?.status) && (
           <Button
             variant="destructive-outline"
             size="sm"
             onClick={handleCancel}
-            disabled={cancelling}
+            disabled={cancelling || starting}
             className=""
           >
             <Power className="h-4 w-4 mr-2" />
@@ -231,7 +249,7 @@ export default function BacktestResults() {
         </Link>
       </div>
     </div>
-  ), [id, run?.status, cancelling, isRefreshing, navigate, fetchData, handleCancel]);
+  ), [id, run?.status, cancelling, starting, isRefreshing, navigate, fetchData, handleCancel]);
 
   useSetPageActions(consolidatedActions);
 
@@ -256,34 +274,34 @@ export default function BacktestResults() {
         </div>
       )}
 
-      {run?.data_quality?.warnings?.length > 0 && run?.data_quality?.complete !== false && (
+      {(run?.data_quality?.instruments?.length > 0 || run?.data_quality?.warnings?.length > 0) && (
         <details className="rounded-lg border border-warning/30 bg-warning/5 p-3 text-sm">
-          <summary className="cursor-pointer font-medium text-warning">Data quality and contract assumptions ({run.data_quality.warnings.length})</summary>
-          <ul className="mt-2 max-h-48 space-y-1 overflow-y-auto pl-4 text-muted-foreground list-disc">
-            {run.data_quality.warnings.map((warning, index) => <li key={`${index}-${warning}`}>{warning}</li>)}
-          </ul>
-          {run.data_quality.expiry_policy && <p className="mt-2 text-muted-foreground">{run.data_quality.expiry_policy}</p>}
-        </details>
-      )}
-
-      {run?.data_quality?.complete === false && (
-        <div className="bg-warning/5 dark:bg-warning/20 border border-warning/50 rounded-xl p-3 flex gap-3">
-          <AlertCircle className="h-5 w-5 text-warning shrink-0" />
-          <div className="text-warning text-sm">
-            <strong>Historical data is incomplete.</strong> Some expected candles were unavailable after vendor backfill; interpret this run with caution.
-            {run.data_quality.warnings?.length > 0 && <ul className="mt-2 list-disc pl-5">{run.data_quality.warnings.map((warning) => <li key={warning}>{warning}</li>)}</ul>}
-            {run.data_quality.instruments?.filter((item) => !item.complete).map((item) => (
-              <div className="mt-2" key={item.instrument}>
-                <span className="font-medium">{item.instrument}:</span>{" "}
-                {Object.entries(item.timeframes || {}).filter(([, coverage]) => coverage.missing_count > 0).map(([timeframe, coverage]) => (
-                  <span key={timeframe} className="mr-3">
-                    {timeframe} has {formatNumber(coverage.missing_count, { maximumFractionDigits: 0 })} missing {coverage.source_timeframe || timeframe} source candle(s) on {coverage.missing_dates?.join(", ")}
-                  </span>
+          <summary className="cursor-pointer font-medium text-warning">Historical data coverage</summary>
+          {run.data_quality.complete === false && (
+            <p className="mt-2 text-warning">Some date ranges remained unchecked. The run uses available stored candles.</p>
+          )}
+          {run.data_quality.instruments?.map((item) => {
+            const sources = new Map(Object.values(item.timeframes || {}).map((coverage) => [coverage.source_timeframe, coverage]));
+            return (
+              <div key={item.instrument} className="mt-2">
+                <p className="font-medium">{item.instrument}</p>
+                {[...sources].map(([source, coverage]) => (
+                  <p key={source} className="text-muted-foreground">
+                    {source} · {formatNumber(coverage.available_count ?? 0, { maximumFractionDigits: 0 })} stored candles
+                    {coverage.observed_days != null && ` · ${formatNumber(coverage.observed_days, { maximumFractionDigits: 0 })} observed days`}
+                    {coverage.pending_ranges?.length > 0 && ` · ${coverage.pending_ranges.length} unchecked range(s)`}
+                  </p>
                 ))}
               </div>
-            ))}
-          </div>
-        </div>
+            );
+          })}
+          {run.data_quality.warnings?.length > 0 && (
+            <ul className="mt-2 max-h-48 space-y-1 overflow-y-auto pl-4 text-muted-foreground list-disc">
+              {run.data_quality.warnings.map((warning, index) => <li key={`${index}-${warning}`}>{warning}</li>)}
+            </ul>
+          )}
+          {run.data_quality.expiry_policy && <p className="mt-2 text-muted-foreground">{run.data_quality.expiry_policy}</p>}
+        </details>
       )}
 
       {["QUEUED", "RUNNING"].includes(run?.status) && (
@@ -323,11 +341,18 @@ export default function BacktestResults() {
         <CardContent className="py-3 text-sm text-muted-foreground">
           <p className="font-medium text-foreground">Results are not available yet</p>
           <p className="mt-1">
-            {["PENDING", "QUEUED", "RUNNING"].includes(run?.status)
+            {run?.status === "PENDING"
+              ? "This backtest is ready to start."
+              : ["QUEUED", "RUNNING"].includes(run?.status)
               ? "History is prepared before simulation. Performance metrics and the equity curve appear when the backtest completes."
               : "This run has no completed performance results."}
           </p>
           <p className="mt-3">Initial capital: <span className="font-medium text-foreground">{formatCurrency(run?.initial_capital)}</span></p>
+          {run?.status === "PENDING" && (
+            <Button className="mt-3" size="sm" onClick={handleStart} disabled={starting || cancelling}>
+              {starting ? "Starting…" : "Start backtest"}
+            </Button>
+          )}
         </CardContent>
       </Card>}
 
@@ -451,6 +476,7 @@ export default function BacktestResults() {
                   strokeWidth={2}
                   fillOpacity={1}
                   fill="url(#colorEquity)"
+                  isAnimationActive={false}
                   dot={false}
                 />
               </AreaChart>
@@ -858,6 +884,49 @@ export default function BacktestResults() {
           </CardContent>
         </Card>
       </div>
+
+      {/* Execution Diagnostics & Tested Configuration Snapshot */}
+      {(run?.diagnostics && Object.keys(run.diagnostics).length > 0) && (
+        <Card className="border-border bg-card/60">
+          <CardHeader className="pb-2">
+            <CardTitle className="text-base text-foreground">Execution Diagnostics</CardTitle>
+            <CardDescription>
+              Kernel replay counters showing accepted/rejected intents, fills, and square-off behavior
+              {run?.strategy_version ? ` · Strategy version v${run.strategy_version}` : ""}
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+              {Object.entries(run.diagnostics).map(([key, value]) => (
+                <div key={key} className="rounded-lg border border-border/70 bg-secondary/30 p-3">
+                  <div className="text-[11px] uppercase tracking-wider text-muted-foreground">
+                    {key.replace(/_/g, " ")}
+                  </div>
+                  <div className="mt-1 font-mono text-lg font-semibold text-foreground">
+                    {typeof value === "number" ? formatNumber(value, { maximumFractionDigits: 2 }) : String(value ?? "—")}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
+      {run?.config_snapshot && (
+        <Card className="border-border bg-card/60">
+          <CardContent className="p-4">
+            <details>
+              <summary className="cursor-pointer text-sm font-semibold text-foreground">
+                Tested Strategy Configuration Snapshot
+                {run?.strategy_version ? ` (Version v${run.strategy_version})` : ""}
+              </summary>
+              <div className="mt-4">
+                <StrategyConfiguration snapshot={run.config_snapshot} />
+              </div>
+            </details>
+          </CardContent>
+        </Card>
+      )}
       </>}
     </div>
   );

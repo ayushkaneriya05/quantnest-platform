@@ -84,12 +84,14 @@ def handle_get_strategy_snapshot(run, arguments):
     return {'data': data}
 
 
-def get_backtest_report(run, backtest_id):
-    backtest = (
-        BacktestRun.objects.select_related("metrics")
-        .filter(pk=backtest_id, user_id=run.user_id)
-        .first()
-    )
+def get_backtest_report(run, backtest_id, *, prefetched_backtest=None):
+    backtest = prefetched_backtest
+    if backtest is None:
+        backtest = (
+            BacktestRun.objects.select_related("metrics")
+            .filter(pk=backtest_id, user_id=run.user_id)
+            .first()
+        )
     if not backtest:
         raise ValidationError('Choose one of your own backtests.')
     if backtest.status != 'COMPLETED' or not hasattr(backtest, 'metrics'):
@@ -149,7 +151,16 @@ def handle_get_backtest_reports(run, arguments):
         raise ValidationError('Find owned backtests or attach them to review results.')
     page, size = arguments.get('page', 1), arguments.get('page_size', 25)
     start = (page - 1) * size
-    reports = [get_backtest_report(run, value) for value in ids[start:start + size]]
+    page_ids = ids[start:start + size]
+    backtests_by_id = (
+        BacktestRun.objects.select_related("metrics")
+        .filter(pk__in=page_ids, user_id=run.user_id)
+        .in_bulk()
+    )
+    reports = [
+        get_backtest_report(run, value, prefetched_backtest=backtests_by_id.get(value))
+        for value in page_ids
+    ]
     completed = [item for item in reports if 'snapshot' in item]
     keys = ('start_date', 'end_date', 'initial_capital', 'slippage_pct', 'include_charges', 'charge_profile_id', 'snapshot')
     differences = [key for key in keys if any(item[key] != completed[0][key] for item in completed[1:])] if completed else []
@@ -200,23 +211,43 @@ def handle_validate_strategy_draft(run, arguments):
     return {'data': {'valid': True, 'draft': validate_draft(arguments['draft'])}}
 
 
+_RESEARCH_WEB_CLIENT = None
+
+
+def _web_client():
+    global _RESEARCH_WEB_CLIENT
+    if _RESEARCH_WEB_CLIENT is None:
+        import httpx
+        from django.conf import settings
+        _RESEARCH_WEB_CLIENT = httpx.Client(
+            timeout=httpx.Timeout(min(settings.RESEARCH_TIMEOUT_SECONDS, 120), connect=10),
+            limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+        )
+    return _RESEARCH_WEB_CLIENT
+
+
 def handle_research_web(run, arguments):
     import httpx
     from django.conf import settings
     from django.utils import timezone
     try:
-        response = httpx.post(f'{settings.RESEARCH_SERVICE_URL.rstrip("/")}/web-research',
-            json=arguments, headers={'X-Research-Service-Token': settings.RESEARCH_SERVICE_TOKEN},
-            timeout=httpx.Timeout(min(settings.RESEARCH_TIMEOUT_SECONDS, 120), connect=10))
+        response = _web_client().post(
+            f'{settings.RESEARCH_SERVICE_URL.rstrip("/")}/web-research',
+            json=arguments,
+            headers={'X-Research-Service-Token': settings.RESEARCH_SERVICE_TOKEN},
+        )
         if response.is_error:
-            detail = response.json().get('detail')
+            try:
+                detail = response.json().get('detail')
+            except (ValueError, AttributeError):
+                detail = None
             message = detail if isinstance(detail, str) else 'Web retrieval could not start. Use valid public HTTP/HTTPS URLs and check provider availability.'
             return {'data': {'summary': message,
                              'sources': [], 'grounded': False, 'available': False},
                     'provider_usage': {'requests': 1, 'total_tokens': 0, 'complete': False},
                     'source_as_of': timezone.now().isoformat()}
         result = response.json()
-    except httpx.RequestError:
+    except (httpx.RequestError, ValueError):
         return {'data': {'summary': 'The web research provider could not be reached. Continue with available evidence.',
                          'sources': [], 'grounded': False, 'available': False},
                 'provider_usage': {'requests': 1, 'total_tokens': 0, 'complete': False},

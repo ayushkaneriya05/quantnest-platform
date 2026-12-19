@@ -8,6 +8,7 @@ from .views import (
     allowance,
     research_schema,
     research_tool,
+    research_universes,
 )
 
 router = DefaultRouter()
@@ -17,6 +18,7 @@ router.register("actions", ResearchActionViewSet, basename="research-action")
 urlpatterns = [
     path("schema/", research_schema),
     path("allowance/", allowance),
+    path("universes/", research_universes),
     path("tools/", research_tool),
     path("", include(router.urls)),
 ]

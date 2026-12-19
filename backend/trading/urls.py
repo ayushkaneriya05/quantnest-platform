@@ -14,6 +14,7 @@ urlpatterns = [
 
     # Account, Position, and Order URLs
     path('account/', views.AccountView.as_view(), name='account-details'),
+    path('account/charges/', views.AccountChargesView.as_view(), name='terminal-account-charges'),
     path('positions/', views.PositionView.as_view(), name='position-list'),
     path('positions/<int:id>/', views.PositionDetailView.as_view(), name='position-detail'),
     path('positions/<int:id>/action/', views.PositionActionView.as_view(), name='position-action'),

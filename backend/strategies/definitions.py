@@ -213,7 +213,7 @@ def validate_definition(document):
         if not isinstance(overrides, list) or len(overrides) > LIMITS['sizing_overrides_per_contract']:
             raise ValueError('Each contract supports one sizing override.')
         for override in overrides:
-            if not isinstance(override, dict) or set(override) - {'override_sizing', 'sizing_method', 'fixed_quantity', 'capital_percentage', 'quantity_unit'}:
+            if not isinstance(override, dict) or set(override) - {'override_sizing', 'sizing_method', 'fixed_quantity', 'capital_percentage', 'risk_percentage', 'quantity_unit'}:
                 raise ValueError('Unsupported sizing override fields.')
             serializer = SizingOverrideSerializer(data=override)
             serializer.is_valid(raise_exception=True)
@@ -238,9 +238,22 @@ def compile_preview(strategy, document):
     instruments = Instrument.objects.in_bulk([w['instrument_id'] for w in document['watchlist_instruments']])
     # An empty watchlist is a valid draft; use the existing NSE cash calendar for
     # numerical validation only. Deployment still requires actual instruments.
-    from common.enums import Exchange, FyersSegment
+    from common.enums import Exchange, FyersSegment, InstrumentType, OperandType
+    from execution.expressions import input_requirements
     signal_ids = [watch.get('signal_instrument_id', watch['instrument_id']) for watch in document['watchlist_instruments']]
     signals = Instrument.objects.in_bulk(signal_ids)
+    if any(inst.instrument_type == InstrumentType.INDEX for inst in signals.values()):
+        volume_operands = {OperandType.VOLUME, OperandType.VWAP, OperandType.OBV, OperandType.MFI}
+        for group in document.get('rule_groups', []):
+            if not group.get('is_active', True):
+                continue
+            for item, _ in input_requirements(group['condition'], document.get('expressions', {})):
+                if item.get('source', 'signal') == 'signal' and (
+                    item['type'] in volume_operands or item.get('params', {}).get('source') in volume_operands
+                ):
+                    raise ValueError(
+                        f"Volume-based operand '{item['type']}' cannot read from an Index signal market (indices report zero trade volume). Use Traded contract source or a Futures signal instrument."
+                    )
     calendars = {(instruments[watch['instrument_id']].exchange,
                   FyersSegment.EQUITY_DERIVATIVES if watch.get('contract_selection') else instruments[watch['instrument_id']].segment,
                   signals[watch.get('signal_instrument_id', watch['instrument_id'])].exchange,

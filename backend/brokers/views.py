@@ -1,5 +1,5 @@
 from common.validation import validate_data, validate_value
-from typing import cast
+from typing import Any, cast
 from rest_framework.request import Request
 import hmac
 import logging
@@ -7,7 +7,6 @@ import secrets
 from urllib.parse import urlencode, urlsplit
 
 from django.conf import settings
-from django.db import transaction
 from django.db.models.deletion import ProtectedError
 from django.core import signing
 from django.core.cache import cache
@@ -67,7 +66,7 @@ OAUTH_SECONDS = 900
 
 
 def _connection_version(credential):
-    return salted_hmac("broker-app-version", f"{credential.client_id}:{credential.api_secret}").hexdigest()
+    return salted_hmac("broker-app-version", f"{credential.client_id}:{credential.api_secret}:{credential.updated_at.isoformat()}").hexdigest()
 
 
 def _oauth_response(response, *, clear_cookie=False):
@@ -82,8 +81,8 @@ class BrokerCredentialViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = BrokerCredentialSerializer
     permission_classes = [permissions.IsAuthenticated]
 
-    def get_queryset(self):
-        return BrokerCredential.objects.filter(user=self.request.user)
+    def get_queryset(self) -> Any:
+        return BrokerCredential.objects.filter(user=self.request.user).prefetch_related("sessions")
 
     @action(detail=False, methods=["post"])
     def configure(self, request):
@@ -178,8 +177,9 @@ class BrokerCredentialViewSet(viewsets.ReadOnlyModelViewSet):
 class BrokerSessionViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = BrokerSessionSerializer
     permission_classes = [permissions.IsAuthenticated]
+    pagination_class = StandardPagination
 
-    def get_queryset(self):
+    def get_queryset(self) -> Any:
         return BrokerSession.objects.filter(credential__user=self.request.user).select_related("credential")
 
 
@@ -191,13 +191,13 @@ class BrokerAPILogViewSet(viewsets.ReadOnlyModelViewSet):
     permission_classes = [permissions.IsAuthenticated]
     pagination_class = StandardPagination
 
-    def get_serializer_class(self):
+    def get_serializer_class(self) -> Any:
         if self.action == 'list':
             from .serializers import BrokerAPILogListSerializer
             return BrokerAPILogListSerializer
         return BrokerAPILogSerializer
 
-    def get_queryset(self):
+    def get_queryset(self) -> Any:
         queryset = BrokerAPILog.objects.filter(credential__user=self.request.user).select_related("credential")
 
         status_code = self.request.query_params.get("status_code")
@@ -220,7 +220,9 @@ class BrokerAPILogViewSet(viewsets.ReadOnlyModelViewSet):
 
 
 @require_GET
-def fyers_broker_callback(request):
+def broker_oauth_callback(request, broker_name: str = "FYERS"):
+    """Broker-neutral OAuth callback dispatching to any registered broker adapter without holding DB locks across HTTP."""
+    canonical = (broker_name or "FYERS").strip().upper()
     redirect_url = f"{settings.FRONTEND_URL.rstrip('/')}/brokers"
     credential = None
     try:
@@ -229,29 +231,29 @@ def fyers_broker_callback(request):
         if not state or not cookie or not hmac.compare_digest(state.encode(), cookie.encode()):
             raise ValueError("Sign-in verification is missing. Start Connect again on the configured hostname in the same browser.")
         payload = signing.loads(state, salt="broker-oauth-state", max_age=OAUTH_SECONDS)
-        with transaction.atomic():
-            credential = BrokerCredential.objects.select_for_update().select_related("user").get(
-                pk=payload["credential_id"], user_id=payload["user_id"], broker_name="FYERS", user__is_active=True,
-            )
-            if not hmac.compare_digest(payload["version"], _connection_version(credential)):
-                raise ValueError("The saved app credentials changed. Start Connect again.")
-            if not cache.add("broker-oauth-used:" + payload["nonce"], True, timeout=OAUTH_SECONDS):
-                raise ValueError("This sign-in has already been used. Start Connect again.")
-            auth_code = request.GET.get("auth_code")
-            if not auth_code:
-                raise ValueError("FYERS sign-in did not return an authorization code. Start Connect again.")
-            BrokerService.exchange_auth_code(credential, auth_code)
-        params = {"broker": "FYERS", "status": "connected"}
+        # Validate credential ownership and consume one-time nonce BEFORE external HTTP exchange (no select_for_update across HTTP).
+        credential = BrokerCredential.objects.select_related("user").get(
+            pk=payload["credential_id"], user_id=payload["user_id"], broker_name=canonical, user__is_active=True,
+        )
+        if not hmac.compare_digest(payload["version"], _connection_version(credential)):
+            raise ValueError("The saved app credentials changed. Start Connect again.")
+        if not cache.add("broker-oauth-used:" + payload["nonce"], True, timeout=OAUTH_SECONDS):
+            raise ValueError("This sign-in has already been used. Start Connect again.")
+        BrokerService.exchange_auth_callback(credential, request.GET)
+        params = {"broker": canonical, "status": "connected"}
     except Exception as exc:
-        logger.warning("FYERS broker authorization failed credential=%s error=%s",
-                       credential.pk if credential else None, type(exc).__name__)
+        logger.warning("%s broker authorization failed credential=%s error=%s",
+                       canonical, credential.pk if credential else None, type(exc).__name__)
         message = str(exc) if isinstance(exc, ValueError) else "Broker sign-in could not complete. Start Connect again."
         try:
             notify_broker_auth_failure(credential, message)
         except Exception:
             logger.exception("Could not record broker authorization failure")
-        params = {"broker": "FYERS", "status": "failed", "message": message}
+        params = {"broker": canonical, "status": "failed", "message": message}
     return _oauth_response(HttpResponseRedirect(f"{redirect_url}?{urlencode(params)}"), clear_cookie=True)
+
+
+fyers_broker_callback = broker_oauth_callback
 
 
 class BrokerChargeProfileViewSet(viewsets.ModelViewSet):
@@ -259,7 +261,7 @@ class BrokerChargeProfileViewSet(viewsets.ModelViewSet):
     serializer_class = BrokerChargeProfileSerializer
     permission_classes = [IsAuthenticated]
 
-    def get_queryset(self):
+    def get_queryset(self) -> Any:
         return BrokerChargeProfile.objects.filter(user=self.request.user)
 
     @action(detail=False, methods=['get'], url_path='defaults')

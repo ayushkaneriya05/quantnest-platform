@@ -20,6 +20,7 @@ export default function AccountTab() {
   const dispatch = useDispatch(), navigate = useNavigate();
   const { notify } = useNotifications();
   const [dialog, setDialog] = useState(''), [confirmation, setConfirmation] = useState('');
+  const [authInput, setAuthInput] = useState('');
   const [preflight, setPreflight] = useState(null), [checking, setChecking] = useState(false);
   const [checkError, setCheckError] = useState(''), [busy, setBusy] = useState('');
   const locked = useRef(false), checkRequest = useRef(0);
@@ -29,7 +30,7 @@ export default function AccountTab() {
     catch (failure) { if (request === checkRequest.current) setCheckError(getApiErrorMessage(failure)); }
     finally { if (request === checkRequest.current) setChecking(false); }
   }
-  function open(action) { setDialog(action); setConfirmation(''); check(); }
+  function open(action) { setDialog(action); setConfirmation(''); setAuthInput(''); check(); }
   async function exportAccount() {
     if (locked.current) return; locked.current = true; setBusy('export');
     try {
@@ -40,10 +41,11 @@ export default function AccountTab() {
     finally { locked.current = false; setBusy(''); }
   }
   async function disableAccount() {
-    if (locked.current || !preflight?.can_shutdown || checking || (dialog === 'delete' && confirmation !== 'DELETE')) return;
+    if (locked.current || !preflight?.can_shutdown || checking || !authInput.trim() || (dialog === 'delete' && confirmation !== 'DELETE')) return;
     locked.current = true; setBusy(dialog);
+    const credentials = { password: authInput, otp_token: authInput, confirm_email: authInput };
     try {
-      if (dialog === 'delete') await api.delete('/users/account/'); else await api.post('/users/account/deactivate/');
+      if (dialog === 'delete') await api.delete('/users/account/', { data: credentials }); else await api.post('/users/account/deactivate/', credentials);
       dispatch(logout()); notify.success(dialog === 'delete' ? 'Your account has been disabled and your sign-in identity erased.' : 'Your account has been deactivated. Contact support to request reactivation.'); navigate('/login', { replace: true });
     } catch (failure) { notify.error(getApiErrorMessage(failure)); await check(); }
     finally { locked.current = false; setBusy(''); }
@@ -62,8 +64,9 @@ export default function AccountTab() {
     <Dialog open={Boolean(dialog)} onOpenChange={value => { if (!busy && !value) { setDialog(''); ++checkRequest.current; } }}><DialogContent className="max-w-lg"><DialogHeader><DialogTitle>{dialog === 'delete' ? 'Delete your account?' : 'Deactivate your account?'}</DialogTitle><DialogDescription>{dialog === 'delete' ? 'Your sign-in identity will be erased. Required payment and execution records are retained. Export your records before continuing.' : 'Sign-in and new work will be disabled. Your saved records remain available if support reactivates the account.'}</DialogDescription></DialogHeader>
       {checking ? <WorkspaceState loading title="Checking trading activity" /> : checkError ? <WorkspaceState error={checkError} onRetry={check} /> : preflight && <div className="space-y-3"><p className={`text-sm ${preflight.can_shutdown ? 'text-muted-foreground' : 'text-destructive-text'}`}>{preflight.can_shutdown ? 'No open positions or pending orders were found.' : 'Settle the following activity before continuing. This action does not close or cancel your trades.'}</p>{Object.entries(preflight.exposure).filter(([, count]) => count > 0).map(([key, count]) => <div key={key} className="flex justify-between rounded-lg border px-3 py-2 text-sm"><span>{resources[key]}</span><strong>{count}</strong></div>)}<p className="text-xs leading-5 text-muted-foreground">Execution sessions will stop, broker connections will be disabled and running analysis will be cancelled. Cancel automatic subscription renewal in Billing and Usage before continuing. The server checks activity again when you confirm.</p></div>}
       {preflight?.automatic_renewal && <p className="text-sm text-destructive-text">Automatic renewal is still enabled. <Link className="underline" to="/settings/billing">Cancel future renewal in Billing and Usage</Link>, then check again. <Button size="sm" variant="outline" onClick={check} disabled={checking || Boolean(busy)}>Check again</Button></p>}
+      <div className="space-y-2"><Label htmlFor="account-reauth">Confirm your password (or 2FA code / email for Google-only accounts)</Label><Input id="account-reauth" type="password" value={authInput} onChange={event => setAuthInput(event.target.value)} autoComplete="current-password" disabled={Boolean(busy) || !preflight?.can_shutdown} /></div>
       {dialog === 'delete' && <div className="space-y-2"><Label htmlFor="delete-confirmation">Type DELETE to confirm</Label><Input id="delete-confirmation" value={confirmation} onChange={event => setConfirmation(event.target.value)} autoComplete="off" disabled={Boolean(busy) || !preflight?.can_shutdown} /></div>}
-      <DialogFooter><Button variant="outline" disabled={Boolean(busy)} onClick={() => { setDialog(''); }}>Keep account</Button><Button variant="destructive" onClick={disableAccount} disabled={Boolean(busy) || checking || !preflight?.can_shutdown || (dialog === 'delete' && confirmation !== 'DELETE')}>{busy ? <LoaderMark className="h-4 w-4" /> : null}{dialog === 'delete' ? 'Delete account' : 'Deactivate account'}</Button></DialogFooter>
+      <DialogFooter><Button variant="outline" disabled={Boolean(busy)} onClick={() => { setDialog(''); }}>Keep account</Button><Button variant="destructive" onClick={disableAccount} disabled={Boolean(busy) || checking || !preflight?.can_shutdown || !authInput.trim() || (dialog === 'delete' && confirmation !== 'DELETE')}>{busy ? <LoaderMark className="h-4 w-4" /> : null}{dialog === 'delete' ? 'Delete account' : 'Deactivate account'}</Button></DialogFooter>
     </DialogContent></Dialog>
   </div>;
 }

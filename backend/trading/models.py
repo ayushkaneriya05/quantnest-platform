@@ -137,6 +137,7 @@ class ClosedPositionLog(models.Model):
     realized_pnl = models.DecimalField(max_digits=15, decimal_places=2)
     gross_pnl = models.DecimalField(max_digits=20, decimal_places=2, default=Decimal('0'))
     recorded_charges = models.DecimalField(max_digits=20, decimal_places=2, default=Decimal('0'))
+    charges_breakdown = models.JSONField(default=dict, db_default={}, blank=True)
     exit_reason = models.CharField(max_length=100, choices=TerminalExitReason.choices, default=TerminalExitReason.MANUAL)
     entry_time = models.DateTimeField()
     exit_time = models.DateTimeField(default=timezone.now)

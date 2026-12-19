@@ -1,5 +1,5 @@
 import PropTypes from "prop-types";
-import { createContext, useCallback, useContext, useState, useEffect } from 'react';
+import { createContext, useCallback, useContext, useMemo, useState, useEffect } from 'react';
 import { enumsApi } from '@/shared/services/enumsApi';
 import { createStrategySpecification } from '@/shared/utils/strategySpecification';
 
@@ -41,8 +41,13 @@ export function EnumsProvider({ children }) {
     return () => { active = false; clearTimeout(retryTimer); };
   }, [revision]);
 
+  const contextValue = useMemo(
+    () => ({ ...metadata, refreshEnums }),
+    [metadata, refreshEnums],
+  );
+
   return (
-    <EnumsContext.Provider value={{ ...metadata, refreshEnums }}>
+    <EnumsContext.Provider value={contextValue}>
       {children}
     </EnumsContext.Provider>
   );

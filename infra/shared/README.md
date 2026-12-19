@@ -4,10 +4,10 @@ For hands-on preparation, use [Server setup](SERVER-SETUP.md) and
 [Integration setup](INTEGRATIONS.md) alongside your mode's `SETUP.md`.
 [Recovery setup](RECOVERY-SETUP.md) covers the first operator key and off-host copy.
 
-Oracle provisioning, NSG/security-list rules and the Ubuntu guest firewall belong
-to [Server setup](SERVER-SETUP.md). A1 is ARM64; current base-image manifests include
-that architecture, but locked application builds and acceptance must run on the
-target host. Compose uses the native platform without an AMD64 emulation override.
+Cloud-agnostic Linux server preparation, firewall rules, and multi-arch (`amd64` / `arm64`)
+deployment belong to [Server setup](SERVER-SETUP.md). Base images support native `amd64` and `arm64`
+without emulation overrides; all container memory/CPU limits are parameterized via environment
+variables with ideal production defaults rather than cramped single-host free-tier caps.
 
 These definitions are used by [Development](../development/README.md),
 [Public](../public/README.md) and [Private](../private/README.md). The
@@ -19,6 +19,7 @@ These definitions are used by [Development](../development/README.md),
 | --- | --- |
 | `docker/backend.Dockerfile` | Shared Python image for API, feed, execution, Celery, Beat and management commands. |
 | `docker/research.Dockerfile` | Internal FastAPI/Gemini service image. |
+| `research.env.example` | Shared starting template for the Public and Private research services. Copy it to the chosen mode's `research.env`. |
 | `docker/frontend.Dockerfile` | Builds Private React assets, then puts them into a Caddy image. |
 | `postgres/010-initialize.sh` | Initial Timescale extension and application database role. Runs only on an empty PostgreSQL volume. |
 | `scripts/compose_config.py` | Common mode/profile selection and private reading of effective Compose configuration. |
@@ -62,8 +63,9 @@ mode README lists its additions and exact commands.
 | `stop_grace_period: 90s` | Allows backend workers/controllers and the research service time to stop before Docker forces termination. Finish active backtests/research before upgrades; this grace period is not their full execution deadline. |
 | `logging.driver: json-file` | Docker captures console output. |
 | `logging.options.max-size: 10m`, `max-file: "3"` | Bounds each container's logs instead of growing indefinitely. |
-| `mem_limit` | Maximum container memory, not reserved idle usage. Leave host/build headroom. |
-| `cpus: 0.75` | Caps compute container CPU usage so backtests/research cannot consume all host CPU; not a dedicated execution reservation. |
+| `mem_limit` | Parameterized container memory ceiling (`${*_MEM_LIMIT:-...}`), sized for production workloads with headroom. |
+| `shm_size` | Shared memory for PostgreSQL parallel query workers (`${POSTGRES_SHM_SIZE:-1g}`). |
+| `tmpfs` (`runtime`) | Pure RAM-backed market-data ring buffer mount (`${RUNTIME_SHM_SIZE:-2g}`) with zero disk writeback jitter. |
 | `healthcheck.test: [CMD, ...]` | Executes the command directly. |
 | `healthcheck.test: [CMD-SHELL, ...]` | Runs through a shell when environment expansion is required. |
 | `interval`, `timeout`, `retries` | Probe frequency, per-probe deadline and failure threshold. |
@@ -81,15 +83,17 @@ mode README lists its additions and exact commands.
 | `DEBUG` | Django Boolean debug setting, independent from mode. Production is false. |
 | `EXECUTION_ENABLED_SCOPES` | `paper` or `paper,live`; determines server admission and UI execution access. Terminal is simulated. |
 | `BILLING_ENABLED: "False"` | Private has no checkout; production Public reads its configured switch. |
-| `DB_HOST: postgres`, `DB_PORT: "5432"` | Container-to-container database destination. |
-| `REDIS_URL: .../0` | Celery broker and Channels. |
-| `CACHE_URL: .../1` | Default Django cache. |
-| `MARKET_CACHE_URL: .../2` | Shared display quotes and quote fallback cache. |
-| `RUNTIME_REDIS_URL: .../3` | Subscription demand, provider ownership, history revisions and worker readiness. It is not the financial execution ledger. |
-| `RESEARCH_CACHE_URL: ...redis-cache.../0` | Larger disposable research frames/evaluations use a separate evictable process. |
+| `DB_HOST: pgbouncer`, `DB_PORT: "6432"` | Transaction-pooled PostgreSQL access via PgBouncer (`postgres:5432` for direct DDL/migrations). |
+| `REDIS_URL: .../0` | Authoritative Redis (`redis`): Celery broker (split queues) + execution wakeups. |
+| `CACHE_URL: .../1` | Authoritative Redis (`redis`): auth/2FA nonces, throttles, leases. |
+| `RUNTIME_REDIS_URL: .../3` | Authoritative Redis (`redis`): subscription demand, provider ownership, history revisions and worker readiness. |
+| `CHANNELS_REDIS_URL: ...redis-cache.../0` | Ephemeral Redis (`redis-cache`): Channels `RedisPubSubChannelLayer`. |
+| `API_CACHE_URL: ...redis-cache.../1` | Ephemeral Redis (`redis-cache`): API, catalog & backtest-plan cache. |
+| `MARKET_CACHE_URL: ...redis-cache.../2` | Ephemeral Redis (`redis-cache`): shared display quotes & chart cache. |
+| `RESEARCH_CACHE_URL: ...redis-cache.../3` | Ephemeral Redis (`redis-cache`): reproducible research frames & evaluations. |
 | `RESEARCH_SERVICE_URL: http://research:8001` | Internal AI provider endpoint. |
 | `RESEARCH_INTERNAL_API_URL: http://api:8000/api/v1/research/tools/` | Research service's authenticated Django tool callback; blocked at public ingress. |
-| `QUANTNEST_RUNTIME_DIR: /var/lib/quantnest/runtime` | Shared file-backed market buffers and execution ownership lock. Same path/volume for feed, API and execution. |
+| `QUANTNEST_RUNTIME_DIR: /var/lib/quantnest/runtime` | Pure RAM `tmpfs` lock-free seqlock market buffers (`v5`) shared across feed, API and execution. |
 
 Logical Redis databases separate key namespaces; they share one process's memory
 and availability. General Redis does not evict. Research cache pressure cannot
@@ -109,7 +113,7 @@ PostgreSQL 16 and TimescaleDB. The `postgres` volume keeps all durable applicati
 | `POSTGRES_PASSWORD` | Bootstrap password. |
 | `DB_USER`, `DB_PASSWORD` | Inputs read by the initializer, not built-in image user variables. |
 | `TIMESCALEDB_TELEMETRY: "off"` | Disables extension telemetry. |
-| `TS_TUNE_MEMORY: 1536MB`, `TS_TUNE_NUM_CPUS: "2"` | Production tuning budget matching the starter memory cap and assumed CPU count; review when changing host/container capacity. |
+| `TS_TUNE_MEMORY`, `TS_TUNE_NUM_CPUS` | Parameterized TimescaleDB tuning defaults (`${TS_TUNE_MEMORY:-4GB}`, `${TS_TUNE_NUM_CPUS:-4}`) paired with tuned `postgresql.conf` and `shm_size: 1g`. |
 | `pg_isready -h 127.0.0.1 -U ... -d ...` | Waits for the final TCP server. The temporary socket-only server used during first-volume initialization must not mark PostgreSQL ready before role/extension setup finishes. |
 | Development `127.0.0.1:54329:5432` | Optional host database tools can connect locally; production has no published database port. |
 
@@ -138,11 +142,9 @@ during uniqueness checks.
 | --- | --- |
 | `redis:7.4.6-bookworm` | Same version in every mode. |
 | `REDISCLI_AUTH` | Authenticates the health command without putting a password in its arguments. |
-| `--requirepass` | Authenticates application clients. The resolved Compose config contains secrets; use `config --quiet`, not printed `config`. |
-| General `--appendonly yes --appendfsync everysec` | Persists broker/coordination data with periodic fsync; database checkpoints remain the financial authority. |
-| General `--maxmemory 512mb --maxmemory-policy noeviction` | Fails writes at its limit instead of evicting queued work. Container ceiling is 768 MiB for process/persistence overhead. |
-| Research `--save "" --appendonly no` | No persistence needed for reproducible cached frames. |
-| Research `--maxmemory 128mb --maxmemory-policy allkeys-lru` | Evicts cache entries when necessary; container ceiling is 192 MiB. |
+| Mounted `redis-persist.conf` / `redis-cache.conf` | Configures Redis auth, `client-output-buffer-limit`, and `tcp-keepalive` without leaking passwords in process CLI arguments. |
+| Authoritative `redis` (`noeviction`, AOF `everysec`) | `${REDIS_MAXMEMORY:-1gb}` (`mem_limit: 1536m`) for Celery queues, leases, nonces and runtime coordination. |
+| Ephemeral `redis-cache` (`allkeys-lru`, no persistence) | `${REDIS_CACHE_MAXMEMORY:-1gb}` (`mem_limit: 1536m`) for Channels PubSub, quotes, API and research caches. |
 | `redis-cli ping` | Small authenticated readiness probe. |
 
 ### Application processes
@@ -153,8 +155,10 @@ during uniqueness checks.
 | `feed` | `python -m quantnest_runtime market-data`: provider connection, subscription demand, history warmup, shared observations and browser quote/chart publication. |
 | `execution` | `python -m execution`: sole supervisor for the controller and persistent Paper/Live/Terminal workers. Never scale the container count; adjust `EXECUTION_WORKERS`. |
 | `broker-events` | `python -m quantnest_runtime broker-events`: ingests personal Live order updates. Private includes it; Development uses the `live` profile; Public omits it. |
-| `background` | `celery -A backend worker --queues=...`: consumes default/support/maintenance, marketdata and permitted Live reconciliation jobs. `--concurrency=2` provides two slots; `--max-tasks-per-child=100` periodically releases process resources; `--hostname` distinguishes it from compute. |
-| `compute` | Consumes only `compute` for backtests/research. `--concurrency=1` bounds CPU/RAM use; `--max-tasks-per-child=25` and `--max-memory-per-child` recycle a child after work. The memory threshold is KiB and does not terminate an active job at that threshold; the container cap still applies. |
+| `background` | `celery -A backend worker --queues=default,marketdata`: consumes general/support/maintenance and marketdata backfill jobs (`--concurrency=${BG_CONCURRENCY:-4}`). |
+| `live-worker` | Isolated Live reconciliation worker (`--queues=live --concurrency=${LIVE_CONCURRENCY:-2}`), never stalled behind heavy syncs. |
+| `compute` | Dedicated backtesting/Monte Carlo worker (`--queues=compute --concurrency=${COMPUTE_CONCURRENCY:-2} --max-memory-per-child=2000000`). |
+| `research-worker` | Dedicated I/O-bound AI Research worker (`--queues=research --pool=threads --concurrency=${RESEARCH_CONCURRENCY:-8}`), never blocked behind backtests. |
 | `beat` | `celery -A backend beat --schedule=/var/lib/quantnest/scheduler/celerybeat`: one scheduler, persisted in its own volume. Its explicit `volumes` replaces the backend list because Beat does not need market buffers/media. |
 | `research` | Internal FastAPI service on 8001. A single Uvicorn worker owns the provider client; Django tools require the shared token. |
 | `frontend` | Development Node container runs `npm ci` then Vite with `--host 0.0.0.0`; the port is exposed only on host loopback. |
@@ -166,11 +170,7 @@ multiprocessing event locks. This allows `docker compose stop` to finish cleanly
 instead of depending on Docker's forced-kill timeout. Stopping services does not
 close positions at the broker; settle/review trading before maintenance.
 
-Public and Private cap the execution container at `1536m`. Increasing
-`EXECUTION_WORKERS` does not raise that cap: revisit the Compose resource budgets
-and host headroom together after measuring. More workers also do not multiply the
-controller's serial database-writer throughput. See the current
-[release verification and capacity measurement checklist](../START-HERE.md#capacity-recovery-and-beta).
+All resource limits (`API_MEM_LIMIT`, `EXECUTION_MEM_LIMIT`, `EXECUTION_WORKERS`, `POSTGRES_MEM_LIMIT`, `COMPUTE_MEM_LIMIT`, etc.) are parameterized with ideal production defaults (`api`: 4 workers / 2g, `execution`: 4 workers / 4g, `postgres`: 4g + 1g shm) and can be scaled to match any dedicated Linux host or cluster node.
 
 The API healthcheck uses Python's standard HTTP client to call `/health/` on the
 already running server. `ProxyHandler({})` bypasses inherited host HTTP proxy
