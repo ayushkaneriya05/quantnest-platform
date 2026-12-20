@@ -85,7 +85,8 @@ def _ensure_builtin_brokers() -> None:
     if _BOOTSTRAPPED:
         return
     from common.enums import BrokerName
-    from .fyers import FyersAdapter
+    from .adapters.fyers import FyersAdapter
+    from .adapters.kotak_neo import KotakNeoAdapter
 
     if BrokerName.FYERS not in _REGISTRY:
         register_broker(
@@ -96,6 +97,13 @@ def _ensure_builtin_brokers() -> None:
             logo_text="FY",
             enabled=True,
         )(FyersAdapter)
+    register_broker(
+        BrokerName.KOTAK_NEO,
+        display_name="Kotak Neo",
+        description="Connect a Kotak Neo Trade API account for live orders and synchronization.",
+        auth_type="TOTP_MPIN",
+        logo_text="KN",
+    )(KotakNeoAdapter)
     register_planned_broker(
         BrokerName.ZERODHA,
         display_name="Zerodha",

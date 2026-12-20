@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { AlertTriangle, RefreshCw, X } from "lucide-react";
 import { Button } from "@/shared/components/ui/button";
-import { brokersApi } from "@/shared/services/brokersApi";
+import { brokersApi, startBrokerConnection } from "@/shared/services/brokersApi";
 import { usePlatform } from "@/shared/context/platform";
 import { useNotifications } from "@/shared/hooks/useNotifications";
 import { getApiErrorMessage } from "@/shared/utils/apiErrors";
@@ -11,6 +11,7 @@ import { formatBrokerAccount } from "@/shared/utils/formatters";
 export default function BrokerAuthBanner() {
   const { executionScopes, loading: platformLoading } = usePlatform();
   const { notify } = useNotifications();
+  const navigate = useNavigate();
   const [expiredBrokers, setExpiredBrokers] = useState([]);
   const [dismissed, setDismissed] = useState(false);
   const [reconnectingId, setReconnectingId] = useState(null);
@@ -20,7 +21,7 @@ export default function BrokerAuthBanner() {
   useEffect(() => {
     if (platformLoading || !liveEnabled) return;
     let active = true;
-    brokersApi
+    const refresh = () => brokersApi
       .getCredentials({ page_size: 20 })
       .then(({ data }) => {
         if (!active) return;
@@ -34,8 +35,11 @@ export default function BrokerAuthBanner() {
         setExpiredBrokers(expired);
       })
       .catch(() => {});
+    refresh();
+    window.addEventListener("broker-connection-changed", refresh);
     return () => {
       active = false;
+      window.removeEventListener("broker-connection-changed", refresh);
     };
   }, [platformLoading, liveEnabled]);
 
@@ -45,13 +49,7 @@ export default function BrokerAuthBanner() {
   const handleReconnect = async () => {
     try {
       setReconnectingId(primary.id);
-      const { data } = await brokersApi.connectBroker(primary.id);
-      const url = data?.auth_url || data?.authorization_url;
-      if (url) {
-        window.location.href = url;
-      } else {
-        notify.error("Could not generate broker login link. Open Broker Connections to reconnect.");
-      }
+      await startBrokerConnection(primary.id, navigate);
     } catch (error) {
       notify.error(getApiErrorMessage(error, "Failed to initiate broker reconnect"));
     } finally {

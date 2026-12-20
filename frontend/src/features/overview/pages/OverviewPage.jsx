@@ -1,9 +1,9 @@
 import { useMemo, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { Plus } from "lucide-react";
 import { Button } from "@/shared/components/ui/button";
 import RefreshButton from "@/shared/components/RefreshButton";
-import { brokersApi } from "@/shared/services/brokersApi";
+import { startBrokerConnection } from "@/shared/services/brokersApi";
 import { getApiErrorMessage } from "@/shared/utils/apiErrors";
 import { useLivePositionSummary } from "@/shared/hooks/useLivePositionsPnL";
 import { useSetPageActions } from "@/shared/hooks/useSetPageActions";
@@ -19,6 +19,7 @@ import { useOverviewSnapshot } from "../useOverviewSnapshot";
 export default function OverviewPage() {
   const { executionScopes, loading: platformLoading } = usePlatform();
   const { notify } = useNotifications();
+  const navigate = useNavigate();
   const liveEnabled = executionScopes.includes("live");
   const paperEnabled = executionScopes.includes("paper");
   const { data, error, refreshing, refresh } = useOverviewSnapshot({
@@ -47,10 +48,7 @@ export default function OverviewPage() {
   const reconnect = async (broker) => {
     try {
       setReconnectingId(broker.id);
-      const { data } = await brokersApi.connectBroker(broker.id);
-      const url = data?.auth_url || data?.authorization_url;
-      if (url) window.location.href = url;
-      else notify.error("Broker authorization URL unavailable. Reconnect from Broker Connections.");
+      await startBrokerConnection(broker.id, navigate);
     } catch (error) {
       notify.error(getApiErrorMessage(error, "Could not start broker reconnect."));
     } finally {

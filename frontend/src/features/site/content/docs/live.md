@@ -18,7 +18,7 @@ simulated even in Private; its manual tickets do not send real broker orders.
 ## Prepare your first deployment
 
 1. Complete [broker authorization](/docs/brokers/) and verify the account identity,
-   readiness and latest funds observation. FYERS is currently implemented.
+   readiness and latest funds observation. Choose FYERS or Kotak Neo.
 2. Save and validate your strategy in [Studio](/docs/builder/). Review the exact
    version, signal and traded instruments, direction, size, stops and schedule.
 3. Check that the selected contracts and products are supported by the broker

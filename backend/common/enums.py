@@ -362,6 +362,7 @@ class BrokerName(models.TextChoices):
     ZERODHA = 'ZERODHA', 'Zerodha'
     ANGEL = 'ANGEL', 'Angel Broking'
     FYERS = 'FYERS', 'Fyers'
+    KOTAK_NEO = 'KOTAK_NEO', 'Kotak Neo'
     UPSTOX = 'UPSTOX', 'Upstox'
     IIFL = 'IIFL', 'IIFL Securities'
     ICICI = 'ICICI', 'ICICI Direct'

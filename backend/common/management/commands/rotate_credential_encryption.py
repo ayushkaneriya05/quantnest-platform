@@ -10,7 +10,7 @@ class Command(BaseCommand):
         total = 0
         for model, names in (
             (BrokerCredential, ["api_secret", "encrypted_config"]),
-            (BrokerSession, ["access_token"]),
+            (BrokerSession, ["access_token", "connection_state"]),
             (MarketDataToken, ["access_token"]),
             (MarketDataCredential, ["access_token", "refresh_token", "config"]),
         ):

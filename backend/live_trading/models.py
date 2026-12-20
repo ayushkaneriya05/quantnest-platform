@@ -228,6 +228,7 @@ class LiveOrder(BaseTimestampModel, RouteOwnership):
     side = models.CharField(max_length=10, choices=Side.choices)
     price = models.DecimalField(max_digits=12, decimal_places=4, null=True, blank=True)
     quantity = models.PositiveIntegerField()
+    broker_quantity = models.PositiveIntegerField(null=True, blank=True)
     filled_quantity = models.PositiveIntegerField(default=0)
     pending_quantity = models.PositiveIntegerField(default=0)
     avg_fill_price = models.DecimalField(max_digits=12, decimal_places=4, null=True, blank=True)

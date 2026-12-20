@@ -49,6 +49,7 @@ class BrokerSession(BaseTimestampModel):
         related_name="sessions",
     )
     access_token = EncryptedTextField()
+    connection_state = EncryptedJSONField(default=dict, blank=True)
     token_expiry = models.DateTimeField()
     is_valid = models.BooleanField(default=True)
     last_used_at = models.DateTimeField(default=timezone.now)

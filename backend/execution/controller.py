@@ -53,6 +53,7 @@ class BrokerDispatch:
     order_pk: int
     credential_id: int
     request_id: str
+    instrument_id: int
     symbol: str
     side: str
     quantity: int
@@ -61,7 +62,6 @@ class BrokerDispatch:
     broker_order_id: str = ''
     limit_price: Decimal | None = None
     trigger_price: Decimal | None = None
-    urgent: bool = False
 
 
 def prepare_settlements(accounts):
@@ -70,6 +70,29 @@ def prepare_settlements(accounts):
     close_old_connections()
     try:
         queue_settlements(accounts)
+    finally:
+        close_old_connections()
+
+
+def prepare_broker_routes(credential_id, markets):
+    """Prime the broker's local catalog without blocking rule or order workers."""
+    from brokers.models import BrokerCredential, BrokerSession
+    from brokers.services import BrokerService
+    close_old_connections()
+    try:
+        credential = BrokerCredential.objects.filter(pk=credential_id, is_active=True, is_verified=True).first()
+        if credential is None:
+            return
+        adapter = BrokerService.get_adapter(credential)
+        if not adapter.capabilities.requires_order_catalog:
+            return
+        session = BrokerSession.objects.filter(
+            credential=credential, is_valid=True, token_expiry__gt=timezone.now(),
+        ).first()
+        if session:
+            adapter.warm_order_routes(markets, session)
+    except Exception:
+        logger.warning('Broker routes could not be warmed credential=%s', credential_id, exc_info=True)
     finally:
         close_old_connections()
 
@@ -99,34 +122,44 @@ def broker_call(dispatch: BrokerDispatch, *, cancel: bool = False):
     """Submit or cancel only from a committed owner transition."""
     from brokers.models import BrokerCredential
     from brokers.services import BrokerService
+    from live_trading.models import LiveOrder
     close_old_connections()
     order_id = dispatch.order_pk
     credential_id = dispatch.credential_id
     broker_order_id = dispatch.broker_order_id
     request_id = dispatch.request_id
     try:
-        credential = BrokerCredential.objects.get(pk=credential_id)
+        if cancel:
+            if broker_order_id:
+                credential = BrokerCredential.objects.get(pk=credential_id)
+                response = BrokerService.cancel_order(credential, broker_order_id)
+                if not response['accepted']:
+                    logger.warning('Broker cancellation not accepted order=%s: %s', order_id, response['message'])
+            return
+        # Read the committed order's credential and current routing terms in one trip.
+        record = LiveOrder.objects.select_related('broker_credential', 'instrument').only(
+            'broker_credential', 'instrument__sym_ticker', 'instrument__is_tradeable',
+            'instrument__exchange', 'instrument__segment', 'instrument__exchange_token',
+            'instrument__expiry_date', 'instrument__isin', 'instrument__lot_size', 'instrument__qty_multiplier',
+        ).get(pk=order_id, broker_credential_id=credential_id, instrument_id=dispatch.instrument_id)
+        credential, instrument = record.broker_credential, record.instrument
         order_payload = {
-            'instrument': dispatch.symbol,
+            'instrument': instrument,
             'side': dispatch.side,
             'quantity': dispatch.quantity,
             'order_type': dispatch.order_type,
             'product_type': dispatch.product_type,
             'order_tag': f'QN{order_id}',
+            'local_order_id': order_id,
         }
         if dispatch.limit_price is not None:
             order_payload['limit_price'] = dispatch.limit_price
         if dispatch.trigger_price is not None:
             order_payload['trigger_price'] = dispatch.trigger_price
-        if cancel:
-            if broker_order_id:
-                response = BrokerService.cancel_order(credential, broker_order_id)
-                if not response['accepted']:
-                    logger.warning('Broker cancellation not accepted order=%s: %s', order_id, response['message'])
-            return
         try:
-            session = BrokerService.ensure_session(credential)
-            result = BrokerService.place_order(credential, order_payload, broker_session=session)
+            if instrument.sym_ticker != dispatch.symbol:
+                raise ValueError('The instrument symbol changed after order admission.')
+            result = BrokerService.place_order(credential, order_payload)
         except ValueError as exc:
             enqueue(Mode.LIVE, credential_id, Kind.BROKER, {
                 'identity': request_id, 'broker_id': '', 'status': 'REJECTED',
@@ -232,6 +265,16 @@ class Controller:
         from .snapshots import decode
         touched = set()
         desired = set(configuration['programs'])
+        if account.key[0] == Mode.LIVE:
+            trade_ids = {
+                contract_id
+                for program in configuration['programs'].values()
+                for contract_id in (program.candidates or (program.binding[1],))
+            }
+            contracts = configuration['contracts']
+            markets = {(contracts[identity].exchange, contracts[identity].segment) for identity in trade_ids}
+            if markets:
+                self.pool.submit(prepare_broker_routes, account.key[1], markets)
         self.remove_units(self.installed_units.get(account.key, set()) - desired)
         self.installed_units[account.key] = desired
         # Load all rule checkpoints once; restore only the matching version and
@@ -401,6 +444,7 @@ class Controller:
                     order_pk=record.pk,
                     credential_id=result.account[1],
                     request_id=order.identity,
+                    instrument_id=order.contract.instrument_id,
                     symbol=order.contract.symbol,
                     side=order.side,
                     quantity=order.quantity,
@@ -409,7 +453,6 @@ class Controller:
                     broker_order_id=order.broker_id,
                     limit_price=order.price,
                     trigger_price=order.trigger,
-                    urgent=urgent,
                 )
                 if created and not order.broker_id and order.status == 'UNKNOWN' and not order.cancel_requested:
                     pool = self.urgent_exit_pool if urgent else self.entry_pool

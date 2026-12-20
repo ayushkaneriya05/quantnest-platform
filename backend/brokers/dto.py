@@ -19,6 +19,7 @@ class BrokerCapabilities:
     supports_ws_order_stream: bool = True
     supports_positions_sync: bool = True
     supports_tradebook_sync: bool = True
+    requires_order_catalog: bool = False
     auth_type: str = "INDIVIDUAL_APP"
     callback_code_param: str = "auth_code"
     enabled: bool = True

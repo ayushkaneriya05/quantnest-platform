@@ -283,10 +283,30 @@ One strategy can have Live deployments on different broker accounts, but cannot
 create duplicate deployments on the same broker account. Reconnect expired
 sessions from Broker Integration. Do not change saved App ID/Secret while active
 sessions/orders/positions still depend on them; settle and review them first.
-Only FYERS is currently enabled; other broker cards are not implementations.
-
 References: [FYERS apps](https://fyers.in/api-docs/v3/getting-started/create-an-app/individual-app/)
 and [permissions](https://fyers.in/api-docs/v3/getting-started/create-an-app/permission-templates/).
+
+### Kotak Neo live execution
+
+Use the existing Live services and deployment scope. Kotak Neo uses per-account
+Trade API credentials entered in the workspace. It needs no callback URL or
+additional deployment secret. Keep the existing FYERS market-data connection.
+Allow outbound HTTPS to Kotak Neo for session validation, order routing and
+scrip-master downloads, and secure WebSockets for broker order events.
+
+In Neo, open **More → Trade API** and add the server's public static egress IP.
+For an eligible client-direct installation on OCI, confirm with Kotak that your
+hosting arrangement qualifies and verify that the API and execution services use
+the same approved public egress IP. Kotak binds the login session to that IP.
+Customer-facing fintech deployments have a separate broker onboarding path.
+Kotak lists exchange empanelment and broker-hosting requirements for these
+deployments. Confirm the QuantNest deployment model with Kotak before offering
+live access to customers. Configure the UCC, registered
+mobile and API token in **Broker Integration → Connections**, then sign in
+with an authenticator code and MPIN. Apply migrations `brokers.0018` and
+`live_trading.0037` before starting services with the updated code.
+[Kotak Neo static IP and fintech requirements](https://github.com/Kotak-Neo/Kotak-Neo/blob/main/docs/static-ip-whitelisting.md)
+and [NSE guidance](https://archives.nseindia.com/content/circulars/INSP77559.pdf).
 
 ## 10. Razorpay: optional Public checkout activation
 

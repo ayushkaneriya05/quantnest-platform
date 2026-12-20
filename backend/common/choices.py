@@ -21,7 +21,7 @@ PAGE_SIZE = 20
 def get_choice_sources() -> dict[str, dict[str, Any]]:
     from brokers.registry import broker_catalog_metadata
 
-    enabled_brokers = [name for name, cfg in broker_catalog_metadata().items() if cfg.get("enabled")]
+    enabled_brokers = {code: cfg["display_name"] for code, cfg in broker_catalog_metadata().items() if cfg.get("enabled")}
     return {
         "terminal-watchlists": {
             "model": apps.get_model("trading", "Watchlist"),
@@ -65,7 +65,7 @@ def get_choice_sources() -> dict[str, dict[str, Any]]:
             "search": ("broker_name", "label", "client_id"),
             "filters": ("is_active", "is_verified"),
             "scope": {"broker_name__in": enabled_brokers},
-            "label": lambda row: f"{row['broker_name']} · {row['label'] or row['client_id']}",
+            "label": lambda row: f"{enabled_brokers[row['broker_name']]} · {row['label'] or row['client_id']}",
         },
         "paper-accounts": {
             "model": apps.get_model("paper_trading", "PaperAccount"),

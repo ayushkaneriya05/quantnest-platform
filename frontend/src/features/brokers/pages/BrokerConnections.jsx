@@ -3,7 +3,7 @@ import { GlobalLoader, LoaderMark } from '@/shared/components/ui/global-loader';
 import { formatDateTime } from "@/shared/utils/formatters";
 import { getApiErrorMessage } from "@/shared/utils/apiErrors";
 import { useEffect, useMemo, useState, useCallback } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import {
   Building2,
   Radio,
@@ -24,13 +24,14 @@ import {
 } from "@/shared/components/ui/card";
 import { useNotifications } from "@/shared/hooks/useNotifications";
 import { useSetPageActions } from "@/shared/hooks/useSetPageActions";
-import { brokersApi } from "@/shared/services/brokersApi";
+import { brokersApi, startBrokerConnection } from "@/shared/services/brokersApi";
 import FyersAppDialog from "@/features/brokers/components/FyersAppDialog.jsx";
+import KotakNeoDialog from "@/features/brokers/components/KotakNeoDialog.jsx";
 import { BrokerDetailsModal } from "@/features/brokers/components/BrokerDetailsModal.jsx";
 import { customConfirm } from "@/shared/components/ui/custom-dialog";
 
 
-const brokerSetupDialogs = { FYERS: FyersAppDialog };
+const brokerSetupDialogs = { FYERS: FyersAppDialog, KOTAK_NEO: KotakNeoDialog };
 
 const providerTheme = {
   FYERS: {
@@ -95,9 +96,11 @@ function getExpiryMeta(provider) {
 
 export default function BrokerConnections() {
   const { notify } = useNotifications();
+  const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const [catalog, setCatalog] = useState([]);
   const [appProvider, setAppProvider] = useState(null);
+  const [signInOnly, setSignInOnly] = useState(false);
   const [profileMap, setProfileMap] = useState({});
   const [fundsMap, setFundsMap] = useState({});
   const [loading, setLoading] = useState(true);
@@ -168,9 +171,22 @@ export default function BrokerConnections() {
     setSearchParams({}, { replace: true });
   }, [notify, searchParams, setSearchParams]);
 
-  const startConnection = async (credentialId) => {
-    const { data } = await brokersApi.connectBroker(credentialId);
-    window.location.assign(data.auth_url);
+  useEffect(() => {
+    const requestedId = searchParams.get("connect");
+    if (!requestedId || loading) return;
+    const provider = catalog.find((item) => String(item.credential_id) === requestedId && item.auth_type === "TOTP_MPIN");
+    if (provider) {
+      setSignInOnly(provider.configured);
+      setAppProvider(provider);
+    }
+    setSearchParams({}, { replace: true });
+  }, [catalog, loading, searchParams, setSearchParams]);
+
+  const startConnection = (credentialId) => startBrokerConnection(credentialId, navigate);
+
+  const openSetup = (provider) => {
+    setSignInOnly(false);
+    setAppProvider(provider);
   };
 
   const connectBroker = async (provider) => {
@@ -178,7 +194,8 @@ export default function BrokerConnections() {
       notify.error("This broker integration is not available yet.");
       return;
     }
-    if (!provider.configured) {
+    if (!provider.configured || provider.auth_type === "TOTP_MPIN") {
+      setSignInOnly(provider.configured);
       setAppProvider(provider);
       return;
     }
@@ -307,7 +324,7 @@ export default function BrokerConnections() {
                         Details
                       </Button>
 
-                      <Button variant="outline" onClick={() => setAppProvider(provider)} disabled={isBusy || !brokerSetupDialogs[provider.broker_name]}>
+                      <Button variant="outline" onClick={() => openSetup(provider)} disabled={isBusy || !brokerSetupDialogs[provider.broker_name]}>
                         <Settings2 className="mr-2 h-4 w-4" />Connection settings
                       </Button>
 
@@ -403,7 +420,12 @@ export default function BrokerConnections() {
       </section>
 
       {SetupDialog && (
-        <SetupDialog provider={appProvider} onClose={() => setAppProvider(null)} onConnect={startConnection} />
+        <SetupDialog provider={appProvider} onClose={() => setAppProvider(null)} onConnect={startConnection}
+          signInOnly={signInOnly} onConnected={async () => {
+            setAppProvider(null);
+            window.dispatchEvent(new Event("broker-connection-changed"));
+            await loadBrokerState();
+          }} />
       )}
 
       <BrokerDetailsModal

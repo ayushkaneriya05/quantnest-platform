@@ -19,7 +19,7 @@ from rest_framework.decorators import api_view, authentication_classes, permissi
 from rest_framework.permissions import IsAdminUser
 
 from backend.middleware.api_responses import api_json_error
-from brokers.fyers import FyersAuth
+from brokers.adapters.fyers import FyersAuth
 from users.authentication import SafeJWTAuthentication
 from .models import MarketDataToken
 

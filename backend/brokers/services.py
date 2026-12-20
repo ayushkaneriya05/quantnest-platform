@@ -4,12 +4,13 @@ import logging
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
 from django.db import transaction
+from django.db.models import Prefetch
 from django.utils import timezone
 
 from common.enums import NotificationType
 from notifications.services import NotificationService
 from .base import BROKER_SESSION_EXPIRED_CACHE_KEY, BaseBrokerAdapter
-from .models import BrokerCredential, BrokerFundsSnapshot
+from .models import BrokerCredential, BrokerFundsSnapshot, BrokerSession
 from .registry import broker_catalog_metadata, get_broker_adapter_class, list_brokers
 
 logger = logging.getLogger(__name__)
@@ -38,10 +39,9 @@ class BrokerService:
         return BrokerService.get_adapter(credential).get_tradebook()
 
     @staticmethod
-    def place_order(credential, payload, broker_session=None):
-        broker_session = broker_session or BrokerService.ensure_session(credential)
+    def place_order(credential, payload):
         adapter = BrokerService.get_adapter(credential)
-        return adapter.place_order(payload, session=broker_session)
+        return adapter.place_order(payload, session=adapter.get_session())
 
 
     @staticmethod
@@ -69,7 +69,9 @@ class BrokerService:
     def get_broker_catalog(user):
         credentials = {
             item.broker_name: item
-            for item in BrokerCredential.objects.filter(user=user).prefetch_related("sessions").order_by("updated_at", "pk")
+            for item in BrokerCredential.objects.filter(user=user).prefetch_related(Prefetch(
+                "sessions", queryset=BrokerSession.objects.only("credential_id", "created_at", "is_valid", "token_expiry"),
+            )).order_by("updated_at", "pk")
         }
         catalog_meta = broker_catalog_metadata()
         regs = list_brokers()
@@ -86,12 +88,18 @@ class BrokerService:
                 latest_session = next((s for s in sessions if s.is_valid and s.token_expiry > now), None)
             reg = regs.get(broker_name)
             adapter_cls = reg.adapter_class if reg is not None else None
+            details = {}
+            if adapter_cls is not None:
+                try:
+                    details = adapter_cls.connection_details()
+                except ValueError as exc:
+                    details = {"configuration_error": str(exc)}
             catalog.append(
                 {
                     **config,
                     "configured": bool(credential and credential.client_id and credential.api_secret),
                     "client_id": credential.client_id if credential else "",
-                    "connection": adapter_cls.connection_details() if adapter_cls is not None else {},
+                    "connection": details,
                     "credential_id": credential.id if credential else None,
                     "label": credential.label if credential else config["display_name"],
                     "account_name": (
@@ -113,9 +121,7 @@ class BrokerService:
                     ),
                     "session_valid": bool(latest_session and latest_session.token_expiry > now),
                     "session_expired": bool(
-                        latest_session_any
-                        and latest_session_any.token_expiry
-                        and latest_session_any.token_expiry <= now
+                        credential and credential.is_active and latest_session_any and latest_session is None
                     ),
                     "session_expires_at": (
                         latest_session.token_expiry.isoformat()
@@ -134,9 +140,14 @@ class BrokerService:
 
     @staticmethod
     @transaction.atomic
-    def configure_connection(user, broker_name: str, client_id: str, api_secret: str, *, credential_id: int | None = None):
+    def configure_connection(
+        user, broker_name: str, client_id: str, api_secret: str, *,
+        encrypted_config: dict | None = None, credential_id: int | None = None,
+    ):
         """Save the owner's app. Supports multiple credentials per broker via client_id/credential_id."""
         adapter_class = get_broker_adapter_class(broker_name)
+        secret_label = getattr(adapter_class, "credential_input_label", "App Secret")
+        config = encrypted_config or {}
         get_user_model().objects.select_for_update().get(pk=user.pk)
         qs = BrokerCredential.objects.select_for_update().filter(user=user, broker_name=broker_name)
         credential = (
@@ -148,27 +159,33 @@ class BrokerService:
             if credential_id is not None:
                 raise ValueError("The selected broker connection is unavailable.")
             if not api_secret:
-                raise ValueError("Enter the App Secret for your individual broker app.")
+                raise ValueError(f"Enter the {secret_label} for your individual broker app.")
             return BrokerCredential.objects.create(
                 user=user, broker_name=broker_name, client_id=client_id, api_secret=api_secret,
-                label=f"{adapter_class.display_name} Account", is_active=False, is_verified=False,
+                encrypted_config=config, label=f"{adapter_class.display_name} Account",
+                is_active=False, is_verified=False,
             )
         changed_app = credential.client_id != client_id
+        if changed_app and adapter_class.capabilities.auth_type == "TOTP_MPIN" and credential.permissions.get("account_reference"):
+            raise ValueError("Use the linked Kotak Neo client code for this connection.")
         if changed_app and not api_secret:
-            raise ValueError("Enter the App Secret belonging to the new App ID.")
-        changed = changed_app or (bool(api_secret) and credential.api_secret != api_secret)
+            raise ValueError(f"Enter the {secret_label} belonging to the new account.")
+        config = {**credential.encrypted_config, **config}
+        changed = changed_app or (bool(api_secret) and credential.api_secret != api_secret) or config != credential.encrypted_config
         if changed:
             if credential.client_id:
                 BrokerService.require_idle_connection(credential)
             credential.sessions.filter(is_valid=True).update(is_valid=False)
             credential.client_id = client_id
-            credential.api_secret = api_secret
+            credential.api_secret = api_secret or credential.api_secret
+            credential.encrypted_config = config
             credential.is_active = credential.is_verified = False
             credential.last_verified_at = None
-            credential._audit_sensitive_fields = ("client_id", "api_secret")
-            credential.save(update_fields=["client_id", "api_secret", "is_active", "is_verified", "last_verified_at", "updated_at"])
+            credential._audit_sensitive_fields = ("client_id", "api_secret", "encrypted_config")
+            credential.save(update_fields=["client_id", "api_secret", "encrypted_config",
+                                           "is_active", "is_verified", "last_verified_at", "updated_at"])
         if not credential.api_secret:
-            raise ValueError("Enter the App Secret for your individual broker app.")
+            raise ValueError(f"Enter the {secret_label} for your individual broker app.")
         return credential
 
     @staticmethod
@@ -221,7 +238,15 @@ class BrokerService:
     def exchange_auth_callback(credential, params):
         """Perform vendor HTTP token exchange & profile check outside DB row locks, then activate atomically."""
         adapter = BrokerService.get_adapter(credential)
-        session = adapter.exchange_auth_callback(params)
+        return BrokerService._activate_session(credential, adapter, adapter.exchange_auth_callback(params))
+
+    @staticmethod
+    def connect_with_otp(credential, params):
+        adapter = BrokerService.get_adapter(credential)
+        return BrokerService._activate_session(credential, adapter, adapter.exchange_otp(params))
+
+    @staticmethod
+    def _activate_session(credential, adapter, session):
         if session.pk is not None or session.credential_id != credential.pk:
             raise ValueError("Broker sign-in did not return a new session for this connection.")
         profile = adapter.get_profile(session=session)
@@ -258,7 +283,7 @@ class BrokerService:
                 user=current.user,
                 type=NotificationType.INFO,
                 title=f"Broker connected: {current.broker_name}",
-                message=f"{current.label or current.client_id} authenticated successfully and is ready for live trading.",
+                message=f"{current.label or current.client_id} authenticated successfully.",
                 data={"broker_credential_id": str(current.id), "broker_name": current.broker_name, "module": "broker"},
                 dedupe_key=f"broker-connected:{current.id}:{session.pk}",
             ), robust=True)

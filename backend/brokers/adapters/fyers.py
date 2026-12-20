@@ -15,9 +15,9 @@ from fyers_apiv3 import fyersModel
 from rest_framework import serializers
 
 from common.enums import BrokerName, OrderStatus, OrderType, Side
-from .base import BaseBrokerAdapter
-from .dto import BrokerCapabilities, BrokerPosition, BrokerTrade
-from .models import BrokerSession
+from ..base import BaseBrokerAdapter
+from ..dto import BrokerCapabilities, BrokerPosition, BrokerTrade
+from ..models import BrokerSession
 
 FYERS_API_URL = "https://api-t1.fyers.in/api/v3"
 logger = logging.getLogger(__name__)
@@ -118,12 +118,6 @@ class FyersAdapter(BaseBrokerAdapter):
             cls._http_session = session
         return cls._http_session
 
-    def _invalidate_session(self, session) -> None:
-        if session and session.pk and BrokerSession.objects.filter(pk=session.pk, is_valid=True).update(is_valid=False):
-            session.is_valid = False
-            from .base import notify_broker_session_expired
-            notify_broker_session_expired(self.credential)
-
     @staticmethod
     def connection_details() -> dict:
         uri = settings.BROKER_FYERS_REDIRECT_URI
@@ -151,7 +145,7 @@ class FyersAdapter(BaseBrokerAdapter):
                 timeout=(3, 8), allow_redirects=False,
             )
             if response.status_code in (401, 403):
-                self._invalidate_session(session)
+                self.invalidate_session(session)
                 raise ValueError("Broker session expired or revoked. Reconnect this broker account.")
             if response.status_code == 429:
                 return {"s": "error", "code": 429, "message": "Broker rate limit exceeded; retry shortly."}
@@ -163,7 +157,7 @@ class FyersAdapter(BaseBrokerAdapter):
             if not isinstance(payload, dict):
                 raise requests.RequestException("Invalid broker response.")
             if payload.get("s") == "error" and payload.get("code") in self._AUTH_ERROR_CODES:
-                self._invalidate_session(session)
+                self.invalidate_session(session)
             return payload
         except requests.RequestException as exc:
             if method == "GET":
@@ -304,7 +298,7 @@ class FyersAdapter(BaseBrokerAdapter):
             raise ValueError("FYERS order tags must contain 1 to 30 letters or digits.")
         fyers_type = self._FYERS_ORDER_TYPE_MAP[payload["order_type"]]
         request = {
-            "symbol": payload["instrument"],
+            "symbol": payload["instrument"].sym_ticker,
             "qty": payload["quantity"],
             "type": fyers_type,
             "side": 1 if payload["side"] == Side.BUY else -1,
@@ -351,5 +345,5 @@ class FyersAdapter(BaseBrokerAdapter):
                 "message": response["message"]}
 
     def create_order_stream(self):
-        from .websocket.fyers_websocket import FyersOrderWebSocket
+        from .fyers_websocket import FyersOrderWebSocket
         return FyersOrderWebSocket(self)

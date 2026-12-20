@@ -7,8 +7,8 @@ order: 14
 ## Availability and purpose
 
 Broker Integration is included with [QuantNest Private](/docs/private/).
-FYERS is currently implemented. Public research, backtesting, Terminal simulation
-and Paper do not require you to connect a personal trading account.
+Live execution supports FYERS and Kotak Neo. Public research, backtesting,
+Terminal simulation and Paper work without a personal trading account.
 
 A connection belongs to its account owner. Authorizing it does not deploy a
 strategy or place an order. Real execution begins only after you explicitly
@@ -25,26 +25,37 @@ QuantNest manages the shared data connection; trading authorization alone does
 not establish that every required history/tick subscription is ready.
 
 Keep app secrets and authentication codes out of support messages, AI research,
-screenshots and shared strategy links. Enter the app settings in the connection
-dialog; complete authentication on the broker's own sign-in page.
+screenshots and shared strategy links. Enter credentials only in the FYERS
+sign-in page or the secure Kotak Neo connection dialog in your Private workspace.
 
 ## Connect step by step
 
 1. Open **Broker Integration → Connections** in your Private workspace.
-2. Choose the available broker and configure its app settings. For FYERS these
-   are its App ID and App Secret. Existing secrets are not displayed back to you.
-3. Start authorization and complete the broker's sign-in/verification flow.
+2. For **FYERS**, save the App ID and App Secret, then complete the redirect sign-in.
+   Register the exact callback URL displayed in QuantNest.
+3. For **Kotak Neo**, open **More → Trade API** in Neo. Create the API application
+   if needed, add the QuantNest server's public static IP, and register TOTP using
+   the broker's instructions. In QuantNest, enter the UCC, the registered mobile
+   number and Trade API access token. Enter a fresh authenticator code and your
+   six-digit MPIN when prompted. The session and order requests must use the same
+   approved IP. [Kotak authentication](https://github.com/Kotak-Neo/Kotak-Neo/blob/main/docs/authentication.md)
+   and [Static IP setup](https://github.com/Kotak-Neo/Kotak-Neo/blob/main/docs/static-ip-whitelisting.md).
 4. Return to the workspace and check the connected account's identity and status.
 5. Inspect the latest funds snapshot and its observation time. Confirm that this
    is the account you intend to use before choosing it for Live deployment.
 
-If authorization fails, review the app, callback and account settings and begin
-a new sign-in. Do not repeatedly submit an expired authentication code.
+Kotak Neo converts retail-algo market requests to protected limit orders, which
+can remain open or fill partially. Kotak Neo's current order API excludes
+currency derivatives. [Kotak order protection rules](https://github.com/Kotak-Neo/Kotak-Neo/blob/main/docs/static-ip-whitelisting.md#order-type-guidance)
+and [supported order segments](https://github.com/Kotak-Neo/kotak-neo-python/blob/main/docs/functions/orders/place_order.md).
+
+If authorization fails, verify the app and account details and start a fresh sign-in.
 
 ## Authorization and daily operation
 
 Broker authorization expires independently of your QuantNest login. Complete
-reauthorization when required; FYERS trading sessions require daily sign-in.
+reauthorization when required. Use the FYERS redirect or enter a fresh
+authenticator code and MPIN for Kotak Neo.
 Changing a QuantNest password or renewing a Private agreement does not renew
 the broker's authorization.
 
@@ -81,11 +92,12 @@ the local response was delayed.
 
 | Symptom | Check |
 | --- | --- |
-| Authorization failed | Correct app/account, callback and a newly started sign-in |
+| Authorization failed | Correct app and account details. Check the FYERS callback URL or the Kotak Neo authenticator code and MPIN. |
 | Connection expired | Reauthorize the trading account; workspace login is separate |
 | Funds unavailable or old | Connection readiness and the latest funds observation |
 | Live menu unavailable | The workspace must have Live execution scope enabled |
 | Orders rejected | Broker message, supported product, funds, whole lots, price increments and market session |
+| Kotak Neo reports an IP error | Confirm the static public IP on the Trade API application. Login and order submission must leave the same approved IP. Reconnect after changing the IP. |
 | Local and broker records differ | Owned order IDs, pending reconciliation and any external activity |
 
 Contact Support with the affected account/session/order identifier and error

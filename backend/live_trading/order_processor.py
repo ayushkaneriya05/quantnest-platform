@@ -28,13 +28,18 @@ def find_owned_order(credential, data):
                 return None
     if not order or not order.session_id or not order.allocation_id:
         return None
-    if data.get("symbol") and data["symbol"] != order.instrument.sym_ticker:
+    if "instrument_match" in data:
+        from brokers.services import BrokerService
+        known_order = bool(broker_id and order.broker_order_id == broker_id)
+        if not BrokerService.get_adapter(credential).matches_order_instrument(order.instrument, data, known_order=known_order):
+            return None
+    elif data.get("symbol") and data["symbol"] != order.instrument.sym_ticker:
         return None
     if data.get("side") and data["side"] != order.side:
         return None
     if data.get("product_type") and data["product_type"] != order.product_type:
         return None
-    if data.get("quantity") is not None and int(data["quantity"]) != order.quantity:
+    if data.get("quantity") is not None and int(data["quantity"]) != (order.broker_quantity or order.quantity):
         return None
     return order
 
@@ -49,6 +54,10 @@ def apply_order_observation(credential, data):
         return None
     terminal_statuses = {OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.REJECTED, OrderStatus.EXPIRED}
     incoming_qty = int(data["filled_quantity"])
+    if order.broker_quantity is not None:
+        incoming_qty, remainder = divmod(incoming_qty * order.quantity, order.broker_quantity)
+        if remainder:
+            raise ValueError("Broker fill quantity cannot be converted to whole local order units.")
     if (
         order.status in terminal_statuses
         and order.status == data["status"]

@@ -42,10 +42,9 @@ the operator's separate instance, not a public customer Live offering.
 | Market data/history and exchange/segment calendar | Correct prices, warmup, bar clocks and session availability |
 | Execution, market-data, broker-events, API and supporting stores | Each handles a separate part of the lifecycle |
 
-FYERS is the current broker adapter. Broker-specific authentication, request keys,
-response normalization and order-stream formats belong to that adapter. The common
-service consumes normalized contracts so a new broker does not require changes to
-the numerical rule engine.
+FYERS and Kotak Neo are supported. Each adapter owns its authentication, request
+format, report normalization and order stream. Both use the same strategy engine,
+owned-order correlation and reconciliation.
 
 Broker approval, account/API eligibility, network access and any applicable use
 requirements must be established independently. An enabled Live screen or passing
@@ -65,6 +64,35 @@ local fixtures is not proof of a qualified real broker deployment.
    A trading broker session and the platform's market-data authorization are
    separate boundaries even when both use FYERS.
 6. Run the required runtime services before expecting the deployment to execute.
+
+For Kotak Neo, whitelist the server's static public egress IP from **More → Trade API**
+and register TOTP. Enter your UCC, registered mobile number and Trade API access
+token in Broker Integration. Supply a fresh TOTP and MPIN to connect or reconnect.
+The API process and the process placing orders must use the same approved public
+egress IP. [Kotak Neo setup](https://github.com/Kotak-Neo/Kotak-Neo/blob/main/docs/getting-started.md)
+and [Static IP requirements](https://github.com/Kotak-Neo/Kotak-Neo/blob/main/docs/static-ip-whitelisting.md).
+
+QuantNest passes the selected instrument's database ID to the broker dispatcher.
+For Kotak Neo, the dispatcher matches the exchange and segment and looks up the
+exchange-assigned token from FYERS (`exToken`) in Kotak's scrip master (`pSymbol`).
+The matched record supplies Kotak's order symbol (`pTrdSymbol`) and lot size.
+Fixed contracts are checked before deployment. For automatic routes, the strategy
+selects the concrete contract before the Kotak lookup. Kotak Neo echoes the
+QuantNest order tag as `GuiOrdId`. A missing acknowledgement stays pending
+reconciliation.
+For MCX, QuantNest verifies the value of a lot against both contract catalogs,
+sends the broker's order units, and saves that quantity before submitting.
+Fill reconciliation converts it back to QuantNest's quantity, including after
+a restart. The adapter rejects discrepancies in contract terms before submission.
+
+Kotak Neo's current order interface supports NSE and BSE cash and equity F&O,
+NSE commodities and MCX F&O. Currency derivatives listed in the instrument master
+are unavailable for Kotak order placement. Kotak converts retail-algo market
+requests to protected limit orders, which can fill partially or remain open.
+QuantNest uses Kotak's confirmed fills to update its ledger. The funds screen uses
+the broker's `Net` as available margin and derives allocation equity as `Net + MarginUsed`.
+[Kotak order API](https://github.com/Kotak-Neo/kotak-neo-python/blob/main/docs/functions/orders/place_order.md)
+and [Kotak order protection rules](https://github.com/Kotak-Neo/Kotak-Neo/blob/main/docs/static-ip-whitelisting.md#order-type-guidance).
 
 `BrokerService` is the common facade. `ensure_session()` retrieves a usable broker
 session; adapter methods handle the actual profile, funds, orderbook, placement,

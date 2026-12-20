@@ -79,9 +79,10 @@ class LiveExecutionService:
             raise ValueError("Select your own active user account, strategy and broker account.")
         if version.strategy_id != strategy.pk:
             raise ValueError("Select a saved version of this strategy.")
-        StrategyDeploymentService.validate_snapshot(version.config_snapshot, "live")
+        adapter = BrokerService.get_adapter(broker_credential)
+        StrategyDeploymentService.validate_snapshot(version.config_snapshot, "live", broker_adapter=adapter)
         # Perform external broker session check & funds sync BEFORE acquiring DB row locks.
-        BrokerService.ensure_session(broker_credential)
+        adapter.prepare_strategy(version.config_snapshot, adapter.get_session())
         funds = LiveExecutionService.sync_funds(broker_credential)
         with transaction.atomic():
             broker_credential = BrokerCredential.objects.select_for_update().get(pk=broker_credential.pk)
@@ -148,7 +149,11 @@ class LiveExecutionService:
         require_execution_scope(ExecutionScope.LIVE)
         # Perform external broker session verification & funds sync BEFORE acquiring DB row locks.
         credential = BrokerCredential.objects.get(pk=session.broker_credential_id)
-        BrokerService.ensure_session(credential)
+        adapter = BrokerService.get_adapter(credential)
+        candidate_version = getattr(session.allocation, "deployed_version", None)
+        broker_session = adapter.get_session()
+        if candidate_version:
+            adapter.prepare_strategy(candidate_version.config_snapshot, broker_session)
         LiveExecutionService.sync_funds(credential)
         with transaction.atomic():
             # Serialize resume with disconnect/reconfiguration after external HTTP completes.
@@ -162,7 +167,7 @@ class LiveExecutionService:
             allocation = session.allocation
             if allocation is None or allocation.deployed_version is None:
                 raise ValueError('Select a saved strategy version before resuming this deployment.')
-            StrategyDeploymentService.validate_snapshot(allocation.deployed_version.config_snapshot, 'live')
+            StrategyDeploymentService.validate_snapshot(allocation.deployed_version.config_snapshot, 'live', broker_adapter=adapter)
             if session.strategy.status != 'ACTIVE' or not session.strategy.live_trading_enabled:
                 raise ValueError('Activate the strategy and enable live trading before resuming this session.')
             was_stopped = session.status == "STOPPED"

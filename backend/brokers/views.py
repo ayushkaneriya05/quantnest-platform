@@ -13,12 +13,14 @@ from django.core.cache import cache
 from django.utils.crypto import salted_hmac
 from django.http import HttpResponseRedirect
 from django.views.decorators.http import require_GET
+from django.views.decorators.debug import sensitive_variables
 from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import IsAuthenticated
 from common.pagination import StandardPagination
 from rest_framework.response import Response
+from rest_framework.throttling import UserRateThrottle
 
 from common.enums import NotificationType
 from notifications.services import NotificationService
@@ -65,6 +67,11 @@ OAUTH_COOKIE = "quantnest-broker-oauth"
 OAUTH_SECONDS = 900
 
 
+class BrokerSignInThrottle(UserRateThrottle):
+    scope = "broker-sign-in"
+    rate = "12/minute"
+
+
 def _connection_version(credential):
     return salted_hmac("broker-app-version", f"{credential.client_id}:{credential.api_secret}:{credential.updated_at.isoformat()}").hexdigest()
 
@@ -85,12 +92,14 @@ class BrokerCredentialViewSet(viewsets.ReadOnlyModelViewSet):
         return BrokerCredential.objects.filter(user=self.request.user).prefetch_related("sessions")
 
     @action(detail=False, methods=["post"])
+    @sensitive_variables()
     def configure(self, request):
         serializer = BrokerConfigurationSerializer(data=request.data)
         data = validate_data(serializer)
         try:
             credential = BrokerService.configure_connection(
                 request.user, data["broker_name"], data["client_id"], data.get("api_secret", ""),
+                encrypted_config=data.get("encrypted_config"),
             )
         except ValueError as exc:
             return _oauth_response(broker_error_response(exc))
@@ -154,11 +163,21 @@ class BrokerCredentialViewSet(viewsets.ReadOnlyModelViewSet):
     def catalog(self, request):
         return broker_json_response(BrokerService.get_broker_catalog(request.user))
 
-    @action(detail=True, methods=["post"])
+    @action(detail=True, methods=["post"], throttle_classes=[BrokerSignInThrottle])
+    @sensitive_variables()
     def connect(self, request, pk=None):
         credential = self.get_object()
         try:
-            details = BrokerService.get_adapter(credential).connection_details()
+            adapter = BrokerService.get_adapter(credential)
+            if adapter.capabilities.auth_type == "TOTP_MPIN":
+                if not request.data:
+                    return _oauth_response(broker_json_response({"auth_type": "TOTP_MPIN"}))
+                data = validate_data(adapter.otp_serializer(data=request.data))
+                session = BrokerService.connect_with_otp(credential, data)
+                return _oauth_response(broker_json_response({
+                    "connected": True, "session_expires_at": session.token_expiry,
+                }))
+            details = adapter.connection_details()
             state = signing.dumps({
                 "credential_id": credential.pk, "user_id": request.user.pk,
                 "nonce": secrets.token_urlsafe(24), "version": _connection_version(credential),
@@ -171,7 +190,7 @@ class BrokerCredentialViewSet(viewsets.ReadOnlyModelViewSet):
             )
             return _oauth_response(response)
         except ValueError as exc:
-            return broker_error_response(exc)
+            return _oauth_response(broker_error_response(exc))
 
 
 class BrokerSessionViewSet(viewsets.ReadOnlyModelViewSet):

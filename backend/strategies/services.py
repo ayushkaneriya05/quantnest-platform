@@ -108,7 +108,7 @@ class StrategyLifecycleService:
 
 class StrategyDeploymentService:
     @staticmethod
-    def validate_snapshot(snapshot, mode='paper'):
+    def validate_snapshot(snapshot, mode='paper', *, broker_adapter=None):
         """Validate the immutable configuration that execution will actually use."""
         from instruments.services import InstrumentResolver
         from rest_framework.exceptions import ValidationError
@@ -133,6 +133,11 @@ class StrategyDeploymentService:
             if mode != 'backtest':
                 from execution.preparation import contract_from_instrument
                 compiled = compile_markets(snapshot, 0)
+                if broker_adapter:
+                    broker_adapter.validate_strategy_markets({
+                        (compiled.instruments[identity].exchange, compiled.instruments[identity].segment)
+                        for identity in compiled.trade_ids
+                    })
                 if any(not item.is_active for item in compiled.instruments.values()):
                     raise ValueError('Signal and traded instruments must be active before deployment.')
                 # Validate every tradable candidate once before admission. Index
@@ -161,13 +166,16 @@ class StrategyDeploymentService:
         from django.contrib.auth import get_user_model
         from execution.lifecycle import request_session_refresh
         get_user_model().objects.select_for_update().get(pk=user.pk)
+        broker_adapter = None
         if scope == 'live':
             from brokers.models import BrokerCredential
+            from brokers.services import BrokerService
             from execution.lifecycle import require_execution_scope
             from common.enums import ExecutionScope
             from live_trading.models import LiveStrategyAllocation, LiveOrder, LivePosition, TradingSession
             require_execution_scope(ExecutionScope.LIVE)
-            BrokerCredential.objects.select_for_update().get(pk=allocation.broker_credential_id)
+            credential = BrokerCredential.objects.select_for_update().get(pk=allocation.broker_credential_id)
+            broker_adapter = BrokerService.get_adapter(credential)
             allocation = LiveStrategyAllocation.objects.select_for_update().get(pk=allocation.pk, user=user)
             positions = LivePosition.objects.filter(allocation=allocation, quantity__gt=0)
             orders = LiveOrder.objects.filter(allocation=allocation)
@@ -189,7 +197,7 @@ class StrategyDeploymentService:
                 strategy_id=allocation.strategy_id, deployed_version=version
             ).exclude(pk=allocation.pk).exists():
                 raise ValueError("This strategy version already has a Paper deployment. Choose another version.")
-        StrategyDeploymentService.validate_snapshot(version.config_snapshot, scope)
+        StrategyDeploymentService.validate_snapshot(version.config_snapshot, scope, broker_adapter=broker_adapter)
         from instruments.services import InstrumentResolver
         previous_version: StrategyVersion | None = allocation.deployed_version
         if previous_version is None:

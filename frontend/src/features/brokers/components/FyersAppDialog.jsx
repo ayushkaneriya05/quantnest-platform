@@ -17,6 +17,7 @@ export default function FyersAppDialog({ provider, onClose, onConnect }) {
   const [savedClientId, setSavedClientId] = useState(provider.configured ? provider.client_id : null);
   const [saving, setSaving] = useState(false);
   const needsSecret = clientId.trim() !== savedClientId;
+  const configurationError = provider.connection.configuration_error;
 
   const submit = async (event) => {
     event.preventDefault();
@@ -51,6 +52,7 @@ export default function FyersAppDialog({ provider, onClose, onConnect }) {
           <DialogTitle className="flex items-center gap-2"><KeyRound className="h-5 w-5 text-primary" />Your {provider.display_name} app</DialogTitle>
           <DialogDescription>Connect your own account using the individual app you created in FYERS.</DialogDescription>
         </DialogHeader>
+        {configurationError && <p role="alert" className="text-sm text-loss">{configurationError}</p>}
         <div className="rounded-xl border bg-muted/30 p-3 text-sm">
           <ol className="list-decimal space-y-2 pl-4 text-muted-foreground">
             <li>Create an individual app in the FYERS API dashboard.</li>
@@ -62,8 +64,8 @@ export default function FyersAppDialog({ provider, onClose, onConnect }) {
         <div className="space-y-2">
           <Label htmlFor="broker-callback">Callback URL</Label>
           <div className="flex gap-2">
-            <Input id="broker-callback" readOnly value={provider.connection.redirect_uri} className="min-w-0 font-mono text-xs" />
-            <Button type="button" variant="outline" size="icon" aria-label="Copy callback URL" onClick={copyCallback}><Copy className="h-4 w-4" /></Button>
+            <Input id="broker-callback" readOnly value={provider.connection.redirect_uri || ""} className="min-w-0 font-mono text-xs" />
+            <Button type="button" variant="outline" size="icon" aria-label="Copy callback URL" onClick={copyCallback} disabled={Boolean(configurationError)}><Copy className="h-4 w-4" /></Button>
           </div>
         </div>
         <form onSubmit={submit} className="space-y-3">
@@ -81,7 +83,7 @@ export default function FyersAppDialog({ provider, onClose, onConnect }) {
           <p className="text-xs text-muted-foreground">Changing app credentials requires stopped live sessions, no open positions and settled orders. Your next sign-in must belong to the same linked trading account.</p>
           <div className="flex justify-end gap-2 border-t pt-4">
             <Button type="button" variant="outline" onClick={onClose} disabled={saving}>Cancel</Button>
-            <Button type="submit" disabled={saving}>{saving && <LoaderMark className="mr-2 h-4 w-4" />}Save and connect</Button>
+            <Button type="submit" disabled={saving || Boolean(configurationError)}>{saving && <LoaderMark className="mr-2 h-4 w-4" />}Save and connect</Button>
           </div>
         </form>
       </DialogContent>

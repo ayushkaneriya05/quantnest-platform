@@ -15,7 +15,7 @@ from .dto import BrokerCapabilities, BrokerPosition, BrokerTrade
 from .models import BrokerSession
 
 if TYPE_CHECKING:
-    from .websocket.base_websocket import BaseBrokerWebSocket
+    from .base_websocket import BaseBrokerWebSocket
 
 
 BROKER_SESSION_EXPIRED_CACHE_KEY = "broker_session_expired_notification_{credential_id}"
@@ -43,6 +43,7 @@ class BaseBrokerAdapter(ABC):
     broker_name: str
     display_name: str
     configuration_serializer: type
+    otp_serializer: type
     capabilities: BrokerCapabilities = BrokerCapabilities()
 
     def __init__(self, credential):
@@ -72,6 +73,11 @@ class BaseBrokerAdapter(ABC):
             status_code=status_code,
             error_message=error_message,
         )
+
+    def invalidate_session(self, session):
+        if session.pk and BrokerSession.objects.filter(pk=session.pk, is_valid=True).update(is_valid=False):
+            session.is_valid = False
+            notify_broker_session_expired(self.credential)
 
     def get_session(self) -> BrokerSession:
         now = timezone.now()
@@ -110,6 +116,22 @@ class BaseBrokerAdapter(ABC):
             raise ValueError(f"{self.display_name} sign-in did not return '{code_param}'. Start Connect again.")
         return self.exchange_auth_code(auth_code)
 
+    def prepare_strategy(self, snapshot: dict, session: BrokerSession) -> None:
+        """Prepare any provider-specific order routes before admitting live execution."""
+        return None
+
+    def validate_strategy_markets(self, markets) -> None:
+        """Verify exchange and segment support without calling the broker."""
+        return None
+
+    def warm_order_routes(self, markets, session: BrokerSession) -> None:
+        """Load provider routing data outside the order path when available."""
+        return None
+
+    def matches_order_instrument(self, instrument, observation, *, known_order: bool) -> bool:
+        symbol = observation.get("symbol")
+        return not symbol or symbol == instrument.sym_ticker
+
     def get_positions(self) -> list[BrokerPosition]:
         """Return current broker net positions for drift reconciliation."""
         return []
@@ -121,17 +143,19 @@ class BaseBrokerAdapter(ABC):
     def modify_order(self, broker_order_id: str, changes: dict) -> dict:
         raise NotImplementedError(f"{self.display_name} does not support live order modification.")
 
-    @abstractmethod
-    def generate_auth_url(self, state: str) -> str: ...
+    def generate_auth_url(self, state: str) -> str:
+        raise ValueError(f"{self.display_name} does not use a redirect to sign in.")
+
+    def exchange_otp(self, params: Mapping[str, str]) -> BrokerSession:
+        raise ValueError(f"{self.display_name} does not use in-app sign-in.")
 
     @staticmethod
     @abstractmethod
     def connection_details() -> dict: ...
 
-    @abstractmethod
     def exchange_auth_code(self, auth_code: str) -> BrokerSession:
         """Return an unsaved candidate. Only the service may activate it after verification."""
-        ...
+        raise ValueError(f"{self.display_name} does not use an authorization code.")
 
     @abstractmethod
     def get_profile(self, *, session: BrokerSession | None = None) -> dict: ...

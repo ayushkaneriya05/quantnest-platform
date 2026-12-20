@@ -231,7 +231,12 @@ Customers reply through workspace Support; staff reply in Admin. Brevo SMTP send
 
 [Gemini processing/pricing](https://ai.google.dev/gemini-api/docs/pricing), [combined thinking/output ceiling](https://ai.google.dev/gemini-api/docs/thought-signatures).
 
-## 9. Existing FYERS data and qualified broker execution
+## 9. FYERS data and broker execution
+
+Live deployments support FYERS and Kotak Neo. The FYERS market-data connection
+supplies both. See the [Live trading guide](live-trading.md#connect-the-broker-and-prepare-funds)
+for the Kotak Neo connection flow and [infrastructure setup](../infra/shared/INTEGRATIONS.md#kotak-neo-live-execution)
+for static egress IP and migration requirements.
 
 ### Market-data source
 
@@ -359,9 +364,12 @@ another order is sent for that request.
 | --- | --- |
 | `backend/brokers/base.py` | Broker-neutral interface, local session validity, verification, JSON conversion, API log storage |
 | `backend/brokers/services.py` | One adapter registry; customer connection, activation, account metadata, session and funds-snapshot orchestration |
-| `backend/brokers/fyers.py` | `FyersAuth` for individual-app OAuth; `FyersAdapter` uses each credentialâ€™s App ID/Secret for trading REST and streams |
-| `backend/brokers/websocket/base_websocket.py` | Common connection state and normalized order callbacks |
-| `backend/brokers/websocket/fyers_websocket.py` | FYERS SDK connection, `OnOrders` subscription and SDK mapper extension |
+| `backend/brokers/base_websocket.py` | Common connection state and normalized order callbacks |
+| `backend/brokers/adapters/fyers.py` | FYERS individual-app OAuth and broker REST operations |
+| `backend/brokers/adapters/fyers_websocket.py` | FYERS SDK connection, `OnOrders` subscription and order normalization |
+| `backend/brokers/adapters/kotak_neo.py` | Kotak Neo TOTP and MPIN sign-in and broker REST operations |
+| `backend/brokers/adapters/kotak_instruments.py` | Maps exchange tokens to Kotak Neo trading symbols and validates contract quantities |
+| `backend/brokers/adapters/kotak_websocket.py` | Kotak Neo order WebSocket and order-event normalization |
 | `backend/marketdata/providers.py` | Select the configured market-data provider |
 | `backend/marketdata/fyers.py` | FYERS quote/history/status APIs and market socket transport/normalization |
 | `backend/marketdata/live_feed.py` | Provider-neutral subscriptions, history preparation, memory buffers and UI publication |
@@ -389,12 +397,12 @@ Every broker adapter returns these common shapes:
 
 To integrate another broker:
 
-1. Add its class in `backend/brokers/<broker>.py`, subclassing
+1. Add its class in `backend/brokers/adapters/<broker>.py`, subclassing
    `BaseBrokerAdapter`. Implement its authentication, profile, funds, submission,
    cancellation, orderbook and stream factory. Keep its SDK, key mappings,
    timestamps, product/status codes and request limits inside that integration.
-2. Implement its stream adapter in `backend/brokers/websocket/`; normalize events
-   before emitting them. Subscription names and SDK callbacks belong there.
+2. Implement its stream adapter beside the REST adapter in `backend/brokers/adapters/`.
+   Keep subscription names and SDK callbacks in the stream adapter and normalize events before emitting them.
 3. Register the class and its public metadata with `register_broker` from
    `brokers.registry`. Load the registration at startup in every process.
    Configure the broker's own callback. Return an unsaved `BrokerSession` from

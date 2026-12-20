@@ -113,7 +113,7 @@ export default function StrategyList() {
   const [deployingId, setDeployingId] = useState(null);
   const [liveDeployOpen, setLiveDeployOpen] = useState(false);
   const [liveDeployStrategy, setLiveDeployStrategy] = useState(null);
-  const [selectedBroker, setSelectedBroker] = useState("");
+  const [selectedBroker, setSelectedBroker] = useState(null);
   const [allocationAmount, setAllocationAmount] = useState("");
 
   const [versions, setVersions] = useState([]);
@@ -160,7 +160,7 @@ export default function StrategyList() {
     const active = await api.get("/common/choices/", { params: { ...params, is_active: true } });
     const choices = active.data.results.length ? active.data.results :
       (await api.get("/common/choices/", { params })).data.results;
-    setSelectedBroker(choices[0]?.value || "");
+    setSelectedBroker(choices[0] || null);
     return choices;
   };
 
@@ -244,7 +244,7 @@ export default function StrategyList() {
       await strategyApi.deployLive(
         liveDeployStrategy.id,
         {
-          brokerCredential: selectedBroker ? Number(selectedBroker) : null,
+          brokerCredential: selectedBroker ? Number(selectedBroker.value) : null,
           allocationAmount,
           versionId: selectedVersion || undefined,
         },
@@ -615,12 +615,17 @@ export default function StrategyList() {
             </div>
             <div className="space-y-2">
               <Label className="text-foreground">Connected Broker</Label>
-              <Select resource="broker-accounts" filters={{ is_verified: true }} value={selectedBroker} onValueChange={setSelectedBroker}>
+              <Select resource="broker-accounts" filters={{ is_verified: true }} value={selectedBroker?.value || ""} onValueChange={(_, option) => setSelectedBroker(option)}>
                 <SelectTrigger className="bg-card border-border text-foreground">
                   <SelectValue placeholder="Select broker account" />
                 </SelectTrigger>
                 <SelectContent className="bg-card border-border text-foreground" />
               </Select>
+              {selectedBroker?.broker_name === "KOTAK_NEO" && (
+                <p className="text-xs text-muted-foreground">
+                  Kotak Neo converts market requests to protected limit orders. Orders can remain open or fill partially.
+                </p>
+              )}
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <div className="space-y-2">

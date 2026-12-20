@@ -6,7 +6,7 @@ from typing import cast
 from django.conf import settings
 from fyers_apiv3.FyersWebsocket import order_ws
 
-from .base_websocket import BaseBrokerWebSocket
+from ..base_websocket import BaseBrokerWebSocket
 
 logger = logging.getLogger(__name__)
 
