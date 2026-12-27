@@ -1,8 +1,8 @@
 import numpy as np
+from common.enums import BacktestStatus
 from django.db import transaction
 from django.utils import timezone
 
-from common.enums import BacktestStatus
 from .models import BacktestTrade, MonteCarloResult, MonteCarloRun
 from .services import publish_monte_carlo_update
 

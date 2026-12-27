@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useLiveTradingWebSocket } from "@/shared/hooks/useLiveTradingWebSocket";
-import { subscribePaperUpdates, usePaperTradingWebSocket } from "@/shared/hooks/usePaperTradingWebSocket";
+import { useExecutionStream } from "@/shared/hooks/useExecutionStream";
 import { subscribeTerminalUpdates } from "@/shared/hooks/useWebSocket";
 import { executionReportsApi } from "@/shared/services/executionReportsApi";
 import { getApiErrorMessage } from "@/shared/utils/apiErrors";
@@ -18,8 +17,8 @@ export function useOverviewSnapshot({ enabled, paperEnabled, liveEnabled }) {
     if (ledgerEvents.has(event?.event_type)) schedule.current?.();
   }, []);
 
-  usePaperTradingWebSocket({ enabled: enabled && paperEnabled });
-  useLiveTradingWebSocket(onLedgerUpdate, { enabled: enabled && liveEnabled });
+  useExecutionStream("paper", onLedgerUpdate, enabled && paperEnabled);
+  useExecutionStream("live", onLedgerUpdate, enabled && liveEnabled);
 
   useEffect(() => {
     if (!enabled) return;
@@ -59,7 +58,6 @@ export function useOverviewSnapshot({ enabled, paperEnabled, liveEnabled }) {
     request.current = load;
     schedule.current = scheduleRefresh;
     const unsubscribeTerminal = subscribeTerminalUpdates(onLedgerUpdate);
-    const unsubscribePaper = paperEnabled ? subscribePaperUpdates(onLedgerUpdate) : undefined;
     const periodic = window.setInterval(load, statusRefreshInterval);
     const onVisibility = () => {
       if (document.hidden) {
@@ -76,7 +74,6 @@ export function useOverviewSnapshot({ enabled, paperEnabled, liveEnabled }) {
       window.clearTimeout(timer);
       window.clearInterval(periodic);
       unsubscribeTerminal();
-      unsubscribePaper?.();
       document.removeEventListener("visibilitychange", onVisibility);
       request.current = null;
       schedule.current = null;

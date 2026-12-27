@@ -2,7 +2,7 @@
 from io import BytesIO
 from pathlib import PurePath
 
-from django.http import FileResponse
+from django.http import HttpResponse
 from PIL import Image, UnidentifiedImageError
 from rest_framework.exceptions import NotFound
 from rest_framework.permissions import IsAuthenticated
@@ -28,14 +28,12 @@ class AvatarView(APIView):
             with Image.open(BytesIO(content)) as parsed:
                 content_type = _SAFE_MIME.get((parsed.format or "").upper())
         except (FileNotFoundError, OSError, UnidentifiedImageError):
-            raise NotFound("This avatar image is unavailable.")
+            raise NotFound("This avatar image is unavailable.") from None
         if not content_type:
             raise NotFound("This avatar image is unavailable.")
-        response = FileResponse(
-            BytesIO(content),
-            filename=PurePath(user.avatar.name).name,
-            content_type=content_type,
-        )
+        filename = PurePath(user.avatar.name).name.replace('"', "").replace("\r", "").replace("\n", "")
+        response = HttpResponse(content, content_type=content_type)
+        response["Content-Disposition"] = f'inline; filename="{filename}"'
         response["Content-Length"] = len(content)
         response["Cache-Control"] = "private, max-age=300"
         response["X-Content-Type-Options"] = "nosniff"

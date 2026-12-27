@@ -12,21 +12,21 @@ from datetime import datetime, time, timedelta
 from decimal import Decimal
 from heapq import merge
 from itertools import groupby
-from uuid import NAMESPACE_URL, uuid5
 from typing import cast
+from uuid import NAMESPACE_URL, uuid5
 
 from common.enums import CandleTimeframe, ExecutionMode, ExecutionSessionStatus, OrderIntent, OrderType, RuleType, Side
 from instruments.services import InstrumentResolver
 from marketdata.calendar import ObservedSessions
 from marketdata.contracts import interval_minutes
 
-from .compiler import FeatureGraph, compile_strategy
+from .compiler import FeatureGraph, route_compiler
 from .engine import EvaluationUnit
 from .ledger import accept_intent, acknowledge, apply_fill, position_view, reject_order
 from .matching import match_order
 from .preparation import PreparedMarket
 from .settlements import SettlementPrice
-from .types import Account, ClosedTrade, Contract, DAILY_SQUARE_OFF, Intent, Tick, UnitKey, ZERO, route_key
+from .types import DAILY_SQUARE_OFF, ZERO, Account, ClosedTrade, Contract, Intent, Tick, UnitKey, key_text, route_key
 
 
 def observation_timeframe(schedule: dict) -> str:
@@ -77,6 +77,7 @@ class Replay:
         self.selection_days = {}
         self.base_timeframe = observation_timeframe(config['time_rule'])
         self.entry_side = config['entry_order_config']['entry_side']
+        bind = route_compiler(config, version)
         for watch in config['watchlist_instruments']:
             instrument = watch['instrument_id']
             sizing = InstrumentResolver.sizing_for(watch, config['position_sizing_rule'])
@@ -93,10 +94,8 @@ class Replay:
             if self.markets[instrument].contract is None:
                 raise ValueError('The traded instrument needs qualified financial contract terms.')
             key = route_key(ExecutionMode.BACKTEST, identity, watch)
-            program = compile_strategy(config, version, calendar=self.markets[instrument].calendar,
-                signal_calendar=self.markets[binding['signal']].calendar)
-            program = replace(program, binding=(binding['signal'], instrument), selection=selection,
-                              candidates=candidates, historical=True)
+            program = bind(self.markets[instrument].calendar, self.markets[binding['signal']].calendar,
+                           (binding['signal'], instrument), selection=selection, candidates=candidates, historical=True)
             self.units[key] = EvaluationUnit(key, self.account.key, program)
             self.bindings[key] = binding
             sources = binding if selection is None else {'signal': binding['signal'], **{str(key): key for key in candidates}}
@@ -226,25 +225,23 @@ class Replay:
             position.mark_excursion(intent.reference_price)
         return transition.fill is not None
 
-    def _observe(self, instrument: int, at: datetime, price: float) -> None:
-        self.sequence += 1
+    def _observe(self, instrument: int, tick: Tick) -> None:
+        at = tick.event_time
         market = self.markets[instrument]
-        tick = Tick(market.symbol, self.sequence, at, price)
-        self.last[instrument] = tick
-        observed_price = Decimal(str(price))
-        for position in self.account.positions.values():
-            if position.contract.instrument_id == instrument:
-                position.mark_excursion(observed_price)
+        observed_price = None
         for target in self.listeners.get(instrument, ()):
             unit, binding = self.units[target], self.bindings[target]
             position = self.account.positions.get(target)
-            if (position is not None and position.contract.instrument_id == instrument and
-                    unit.program.square_off_due(at, since=position.opened_at, calendar=market.calendar)):
-                sessions = self.sessions[instrument]
-                if sessions.session_day(position.opened_at) < sessions.session_day(at):
-                    self.diagnostics['daily_square_off_carried'] += 1
-                self._close_position(target, DAILY_SQUARE_OFF)
-                continue
+            if position is not None and position.contract.instrument_id == instrument:
+                if observed_price is None:
+                    observed_price = Decimal(str(tick.price))
+                position.mark_excursion(observed_price)
+                if unit.program.square_off_due(at, since=position.opened_at, calendar=market.calendar):
+                    sessions = self.sessions[instrument]
+                    if sessions.session_day(position.opened_at) < sessions.session_day(at):
+                        self.diagnostics['daily_square_off_carried'] += 1
+                    self._close_position(target, DAILY_SQUARE_OFF)
+                    continue
             stamp = None
             if position is None and target in self.candle_entries:
                 clocks, requirements = self.candle_entries[target]
@@ -281,24 +278,27 @@ class Replay:
                     raise RuntimeError(f'A traded market ({binding["trade"]}) requires its contract specification.')
                 self._execute(intent, contract)
 
-    def _stage_quotes(self, observations: list[tuple]) -> None:
+    def _stage_quotes(self, observations: list[tuple]) -> list[tuple[int, Tick, bool]]:
         """Publish one simultaneous price snapshot before evaluating any route.
 
         An underlying high and option high at the same replay phase are both
         available. Instrument ID ordering must not fill an option at the prior
         phase's low. No later clock or next-bar opening is exposed here.
         """
-        for offset, (at, _, instrument, _, payload) in enumerate(observations, 1):
-            tick = Tick(self.markets[instrument].symbol, self.sequence + offset, at, payload[0])
+        staged = []
+        for at, _, instrument, _, (price, closed) in observations:
+            self.sequence += 1
+            tick = Tick(self.markets[instrument].symbol, self.sequence, at, price)
+            staged.append((instrument, tick, closed))
             self.last[instrument] = tick
             for key in self.listeners.get(instrument, ()):
                 unit, binding = self.units[key], self.bindings[key]
                 if unit.program.selection is not None:
                     unit.route_quotes[tick.symbol] = tick
                 elif binding['signal'] != binding['trade']:
-                    for role, source in binding.items():
-                        if source == instrument:
-                            unit.source_quotes[role] = tick
+                    role = 'signal' if binding['signal'] == instrument else 'trade'
+                    unit.source_quotes[role] = tick
+        return staged
 
     def record_equity(self, at: datetime) -> None:
         value = self.account.balance + sum((position.unsettled_pnl(
@@ -368,12 +368,9 @@ class Replay:
                 continue
             if at < self.start:
                 continue
-            self._stage_quotes(batch)
-            for _, _, instrument, _, payload in batch:
-                observed_price, closed = cast(tuple[float, bool], payload)
-                self._observe(instrument, at, observed_price)
-                if closed:
-                    equity_due = True
+            for instrument, tick, closed in self._stage_quotes(batch):
+                self._observe(instrument, tick)
+                equity_due |= closed
         if equity_due and last_time is not None:
             self.record_equity(last_time)
         self.finish()
@@ -398,7 +395,7 @@ class Replay:
         tick = self.last[position.contract.instrument_id]
         if at is not None:
             tick = replace(tick, event_time=at)
-        identity = str(uuid5(NAMESPACE_URL, f'quantnest:backtest:{self.identity}:{key}:{reason}:{tick.event_time}'))
+        identity = str(uuid5(NAMESPACE_URL, f'quantnest:backtest:{self.identity}:{key_text(key)}:{reason}:{tick.event_time}'))
         intent = Intent(identity, self.account.key, key, unit.program.version, position.revision,
             tick.sequence, tick.event_time, Side.SELL if position.quantity > 0 else Side.BUY,
             reason, Decimal(str(tick.price)), intent=OrderIntent.EXIT, binding=position.binding)

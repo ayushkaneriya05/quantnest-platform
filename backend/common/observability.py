@@ -1,12 +1,12 @@
 """Structured JSON logging with correlation IDs and lightweight Prometheus metrics."""
 from __future__ import annotations
 
-from contextvars import ContextVar
-from datetime import datetime, timezone
 import json
 import logging
 import threading
 import time
+from contextvars import ContextVar
+from datetime import UTC, datetime
 from typing import Any
 
 _REQUEST_ID: ContextVar[str] = ContextVar("quantnest_request_id", default="")
@@ -20,12 +20,24 @@ def get_request_id() -> str:
     return _REQUEST_ID.get()
 
 
+class RedactBrokerCallbackQuery(logging.Filter):
+    """Keep one-time broker tokens and signed state out of local Uvicorn access logs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) == 5 and isinstance(args[2], str):
+            path, _, _ = args[2].partition("?")
+            if path.startswith("/api/v1/brokers/credentials/") and path.endswith("/callback/"):
+                record.args = (*args[:2], path, *args[3:])
+        return True
+
+
 class StructuredJSONFormatter(logging.Formatter):
     """Single-line JSON log formatter for production container log aggregation."""
 
     def format(self, record: logging.LogRecord) -> str:
         payload: dict[str, Any] = {
-            "ts": datetime.fromtimestamp(record.created, tz=timezone.utc).isoformat(),
+            "ts": datetime.fromtimestamp(record.created, tz=UTC).isoformat(),
             "level": record.levelname,
             "logger": record.name,
             "module": record.module,

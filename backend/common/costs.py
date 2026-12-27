@@ -5,13 +5,13 @@ brokerage, STT, exchange charges, SEBI fees, stamp duty, and GST.
 Used by backtesting, paper trading and the simulated Terminal.
 """
 from copy import deepcopy
-from decimal import Decimal, ROUND_HALF_UP
-from typing import Dict
 from datetime import datetime
+from decimal import ROUND_HALF_UP, Decimal
 from zoneinfo import ZoneInfo
 
-from common.enums import Exchange, FyersSegment, ProductType, Side, InstrumentType, Timezone
 from brokers.charge_rates import resolve_charge_rates
+
+from common.enums import Exchange, FyersSegment, InstrumentType, ProductType, Side, Timezone
 
 DEFAULT_EXCHANGE_ZONE = ZoneInfo(Timezone.ASIA_KOLKATA)
 
@@ -72,7 +72,7 @@ def get_charges_breakdown(charge_records):
 
 class TradingCostCalculator:
     """Calculates realistic trading costs for Indian markets.
-    
+
     Uses an immutable charge-profile snapshot dictionary to compute all components:
     - Brokerage (lower of flat and percentage, capped; options flat)
     - STT / configured commodity CTT, selected by segment
@@ -82,7 +82,7 @@ class TradingCostCalculator:
     - Clearing fees and IPFT
     - GST on brokerage + exchange + clearing + SEBI + IPFT
     """
-    
+
     @staticmethod
     def get_tax_classification(
         entry_time: datetime,
@@ -95,7 +95,7 @@ class TradingCostCalculator:
         entry_date = entry_time.astimezone(zone).date() if entry_time.tzinfo else entry_time.date()
         exit_date = exit_time.astimezone(zone).date() if exit_time.tzinfo else exit_time.date()
         return ProductType.INTRADAY if entry_date == exit_date else ProductType.CNC
-    
+
     @staticmethod
     def calculate_brokerage(
         turnover: Decimal,
@@ -122,7 +122,7 @@ class TradingCostCalculator:
             brokerage = min(brokerage, cap)
 
         return brokerage.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-    
+
     @staticmethod
     def calculate_stt(
         turnover: Decimal,
@@ -160,9 +160,9 @@ class TradingCostCalculator:
                 return Decimal('0')
         else:
             return Decimal('0')
-        
+
         return (turnover * pct / Decimal('100')).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-    
+
     @staticmethod
     def calculate_exchange_charges(
         turnover: Decimal,
@@ -171,13 +171,13 @@ class TradingCostCalculator:
         """Use the already resolved exchange/segment/contract rate."""
         pct = Decimal(profile['exchange_txn_pct'])
         return (turnover * pct / Decimal('100')).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-    
+
     @staticmethod
     def calculate_sebi_fee(turnover: Decimal, profile: dict) -> Decimal:
         """Calculate SEBI turnover fee."""
         pct = Decimal(profile['sebi_turnover_pct'])
         return (turnover * pct / Decimal('100')).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-    
+
     @staticmethod
     def calculate_stamp_duty(
         turnover: Decimal,
@@ -189,7 +189,7 @@ class TradingCostCalculator:
             return Decimal('0')
         pct = Decimal(profile['stamp_duty_pct'])
         return (turnover * pct / Decimal('100')).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-    
+
     @staticmethod
     def calculate_gst(
         brokerage: Decimal,
@@ -202,7 +202,7 @@ class TradingCostCalculator:
         taxable = brokerage + exchange_charges + sebi_fee + clearing_charges + ipft
         gst_pct = Decimal(profile['gst_pct'])
         return (taxable * gst_pct / Decimal('100')).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-    
+
     @classmethod
     def calculate_charges(
         cls,
@@ -214,9 +214,9 @@ class TradingCostCalculator:
         include_charges: bool = True,
         *, segment: int = FyersSegment.CAPITAL_MARKET,
         exchange: str = Exchange.NSE, symbol: str = '',
-    ) -> Dict:
+    ) -> dict:
         """Calculate all charges for a single order leg.
-        
+
         Args:
             turnover: Total turnover (price * quantity).
             instrument_type: InstrumentType
@@ -224,7 +224,7 @@ class TradingCostCalculator:
             side: BUY or SELL.
             profile: Saved charge-profile dictionary; decimal rates are strings.
             include_charges: If False, returns zero charges.
-        
+
         Returns:
             Dict with itemized charges and total.
         """
@@ -240,10 +240,10 @@ class TradingCostCalculator:
                 'gst': 0,
                 'total': 0,
             }
-        
+
         turnover = Decimal(str(turnover))
         profile = resolve_charge_rates(profile, instrument_type, tax_classification, segment, exchange, symbol)
-        
+
         brokerage = cls.calculate_brokerage(
             turnover, Decimal(profile['brokerage_per_order']),
             Decimal(profile['brokerage_pct']), Decimal(profile['brokerage_cap']),
@@ -258,9 +258,9 @@ class TradingCostCalculator:
         stamp_duty = cls.calculate_stamp_duty(turnover, side, profile)
         gst = cls.calculate_gst(brokerage, exchange_charges, sebi_fee, profile,
                                 clearing_charges=clearing_charges, ipft=ipft)
-        
+
         total = brokerage + stt + exchange_charges + clearing_charges + ipft + sebi_fee + stamp_duty + gst
-        
+
         return {
             'brokerage': float(brokerage),
             'stt': float(stt),
@@ -272,7 +272,7 @@ class TradingCostCalculator:
             'gst': float(gst),
             'total': float(total),
         }
-    
+
     @classmethod
     def calculate_trade_charges(
         cls,
@@ -289,16 +289,16 @@ class TradingCostCalculator:
         exchange: str = Exchange.NSE, symbol: str = '',
         multiplier: Decimal = Decimal('1'),
         exchange_zone: ZoneInfo | None = None,
-    ) -> Dict:
+    ) -> dict:
         """Calculate complete charges for a round-trip trade (entry + exit)."""
         mult = Decimal(str(multiplier))
         entry_turnover = Decimal(str(entry_price)) * Decimal(str(quantity)) * mult
         exit_turnover = Decimal(str(exit_price)) * Decimal(str(quantity)) * mult
-        
+
         exit_side = Side.BUY if side == Side.SELL else Side.SELL
-        
+
         tax_classification = cls.get_tax_classification(entry_time, exit_time, exchange_zone=exchange_zone)
-        
+
         entry_charges = cls.calculate_charges(
             entry_turnover, instrument_type, tax_classification, side, profile, include_charges,
             segment=segment, exchange=exchange, symbol=symbol,
@@ -307,9 +307,9 @@ class TradingCostCalculator:
             exit_turnover, instrument_type, tax_classification, exit_side, profile, include_charges,
             segment=segment, exchange=exchange, symbol=symbol,
         )
-        
+
         total_charges = entry_charges['total'] + exit_charges['total']
-        
+
         return {
             'entry_charges': entry_charges,
             'exit_charges': exit_charges,

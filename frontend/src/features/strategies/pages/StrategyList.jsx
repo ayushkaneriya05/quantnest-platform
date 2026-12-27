@@ -1,3 +1,4 @@
+import { BrokerLabel } from "@/shared/components/BrokerLogo";
 import RefreshButton from "@/shared/components/RefreshButton";
 import WorkspaceState from "@/shared/components/WorkspaceState";
 import Pagination from "@/shared/components/Pagination";
@@ -615,15 +616,20 @@ export default function StrategyList() {
             </div>
             <div className="space-y-2">
               <Label className="text-foreground">Connected Broker</Label>
-              <Select resource="broker-accounts" filters={{ is_verified: true }} value={selectedBroker?.value || ""} onValueChange={(_, option) => setSelectedBroker(option)}>
+              <Select renderOption={(option) => <BrokerLabel broker={option.broker_name}>{option.label}</BrokerLabel>} resource="broker-accounts" filters={{ is_verified: true }} value={selectedBroker?.value || ""} onValueChange={(_, option) => setSelectedBroker(option)}>
                 <SelectTrigger className="bg-card border-border text-foreground">
                   <SelectValue placeholder="Select broker account" />
                 </SelectTrigger>
                 <SelectContent className="bg-card border-border text-foreground" />
               </Select>
-              {selectedBroker?.broker_name === "KOTAK_NEO" && (
+              {["KOTAK_NEO", "ANGEL"].includes(selectedBroker?.broker_name) && (
                 <p className="text-xs text-muted-foreground">
-                  Kotak Neo converts market requests to protected limit orders. Orders can remain open or fill partially.
+                  {selectedBroker.broker_name === "ANGEL" ? "Angel One" : "Kotak Neo"} converts market requests to protected limit orders. Orders can remain open or fill partially.
+                </p>
+              )}
+              {selectedBroker?.broker_name === "ZERODHA" && (
+                <p className="text-xs text-muted-foreground">
+                  Zerodha applies automatic market protection. Kite may restrict some option orders to limit orders.
                 </p>
               )}
             </div>

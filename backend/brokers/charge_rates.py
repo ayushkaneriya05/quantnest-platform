@@ -20,10 +20,8 @@ groups and exempt agricultural contracts require a tailored profile.
 from copy import deepcopy
 from decimal import Decimal, InvalidOperation
 
-from django.core.exceptions import ValidationError
-
 from common.enums import Exchange, FyersSegment, InstrumentType, ProductType
-
+from django.core.exceptions import ValidationError
 
 RATE_LABELS = {
     'brokerage_per_order': 'Brokerage per order (₹)',

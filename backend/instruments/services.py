@@ -30,8 +30,9 @@ class InstrumentResolver:
         for item in watchlist:
             instrument = instruments[item['instrument_id']]
             if 'contract_selection' in item:
-                from .selection import SelectionPolicy
                 from common.enums import Exchange
+
+                from .selection import SelectionPolicy
                 SelectionPolicy.parse(item['contract_selection'])
                 if instrument.instrument_type not in (InstrumentType.STOCK, InstrumentType.INDEX) or instrument.exchange not in (Exchange.NSE, Exchange.BSE):
                     raise ValueError('Select an NSE/BSE stock or index underlying.')
@@ -52,5 +53,6 @@ class InstrumentResolver:
         """Read the validated route override or the strategy's shared sizing."""
         overrides = watch.get('execution_routes', [])
         if overrides and overrides[0]['override_sizing']:
-            return {key: overrides[0][key] for key in ('sizing_method', 'fixed_quantity', 'capital_percentage', 'quantity_unit')}
+            return {key: overrides[0].get(key) for key in (
+                'sizing_method', 'fixed_quantity', 'capital_percentage', 'risk_percentage', 'quantity_unit')}
         return default_sizing

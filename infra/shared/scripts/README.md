@@ -106,7 +106,28 @@ containers, Django checks, execution-worker readiness and whether both Celery
 workers respond and consume their configured queues. Nonzero exit means a
 required check failed. It does not publish metrics to an external service.
 The plain `ps` and bounded `logs` commands help identify which process failed.
-The management command checks database/runtime Redis and the reported worker count.
+The report includes dependency checks and Docker restart counts for the current
+containers. Capture the starting counts and compare them over the session. Container
+recreation resets the counters.
+
+Use the staged deployment command when changing the runtime Redis address. It stops
+application services before switching them to the new coordination store. Avoid
+rolling individual owners across different Redis addresses.
+
+After signing in to the market provider, run `python manage.py deployment_health
+--workers --require-connected-feed` in the API container. Add `--broker-events` in
+Private or Development with Live enabled. `--metrics` prints connectivity,
+subscription status and oldest unapplied execution command age as JSON.
+It also reports p50, p95 and p99 for the latest 256 samples per execution stage
+since the controller started. The stages cover the worker-to-controller queue,
+durable writes, the live submission queue and the broker request round trip.
+An empty sample means the stage has had no activity in the current process.
+Compare samples under similar order loads. Measure exchange quote delay and
+full signal-to-fill timing separately during a market-session drill.
+
+Docker diagnostics also shows delayed AOF fsync counts for the Celery queue store
+and memory use and eviction policy for the runtime store. Record the start and
+end values when investigating a restart.
 
 To stop all application processes while retaining data services:
 

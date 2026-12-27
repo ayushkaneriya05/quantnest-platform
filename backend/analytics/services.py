@@ -1,103 +1,34 @@
 """On-demand reports over execution records. No duplicate financial ledger."""
-from common.validation import validate_data
-from datetime import datetime, time, timedelta
 from decimal import Decimal
 
-from django.db.models import Avg, Count, DecimalField, DurationField, ExpressionWrapper, F, Q, Sum, Value
-from django.db.models.functions import Coalesce, NullIf, TruncDate
+from common.validation import validate_data
+from django.db.models import Avg, Count, Q, Sum
+from django.db.models.functions import TruncDate
 from django.utils import timezone
 from rest_framework import serializers
-
-from live_trading.models import LiveTrade
-from paper_trading.models import PaperTrade
-from trading.models import ClosedPositionLog
-
-
-SOURCES = {
-    "TERMINAL": {"model": ClosedPositionLog, "owner": "account__user", "pnl": "realized_pnl",
-                 "account": "account_id", "review": "terminal_trade", "basis": "Net of recorded charges · manual simulation"},
-    "PAPER": {"model": PaperTrade, "owner": "account__user", "pnl": "net_pnl",
-              "account": "account_id", "review": "paper_trade", "basis": "Net of recorded simulated charges"},
-    "LIVE": {"model": LiveTrade, "owner": "user", "pnl": "realized_pnl",
-             "account": "broker_credential_id", "review": "live_trade", "basis": "Before fees · recorded live closes"},
-}
+from trade_journal.models import JournalEntry
+from trade_journal.serializers import JournalEntrySerializer, TradeFiltersSerializer
+from trade_journal.services import SOURCES, SUGGESTED_TAGS, filter_instruments, trade_queryset
 
 
-class TradeFiltersSerializer(serializers.Serializer):
-    source = serializers.ChoiceField(choices=tuple(SOURCES), default="TERMINAL")
-    date_from = serializers.DateField(required=False)
-    date_to = serializers.DateField(required=False)
-    account_id = serializers.IntegerField(required=False, min_value=1)
-    strategy_id = serializers.IntegerField(required=False, min_value=1)
-    instrument_id = serializers.IntegerField(required=False, min_value=1)
-    search = serializers.CharField(required=False, allow_blank=True, max_length=100)
-    reviewed = serializers.ChoiceField(choices=["all", "reviewed", "unreviewed"], default="all")
-
-    def validate(self, attrs):
-        today = timezone.localdate()
-        attrs.setdefault("date_to", today)
-        attrs.setdefault("date_from", attrs["date_to"] - timedelta(days=29))
-        if attrs["date_from"] > attrs["date_to"]:
-            raise serializers.ValidationError("The start date must be before the end date.")
-        if (attrs["date_to"] - attrs["date_from"]).days > 3660:
-            raise serializers.ValidationError("Select a date range of at most ten years.")
-        if attrs["source"] == "TERMINAL" and "strategy_id" in attrs:
-            raise serializers.ValidationError("Terminal trades do not have a strategy.")
-        return attrs
-
-
-def trade_queryset(user, filters):
-    source = SOURCES[filters["source"]]
-    qs = source["model"].objects.filter(**{source["owner"]: user})
-    zone = timezone.get_current_timezone()
-    start = timezone.make_aware(datetime.combine(filters["date_from"], time.min), zone)
-    end = timezone.make_aware(datetime.combine(filters["date_to"] + timedelta(days=1), time.min), zone)
-    qs = qs.filter(exit_time__gte=start, exit_time__lt=end)
-    for key in ("account_id", "strategy_id", "instrument_id"):
-        if key in filters:
-            qs = qs.filter(**{source["account"] if key == "account_id" else key: filters[key]})
-    if filters.get("search"):
-        qs = qs.filter(
-            Q(instrument__symbol__icontains=filters["search"])
-            | Q(instrument__sym_ticker__icontains=filters["search"])
-            | Q(instrument__name__icontains=filters["search"])
-        )
-    if filters.get("reviewed", "all") != "all":
-        qs = qs.filter(journal_entry__isnull=filters["reviewed"] == "unreviewed")
-    money = DecimalField(max_digits=20, decimal_places=2)
-    annotations = {"pnl": F(source["pnl"]), "symbol": F("instrument__sym_ticker"),
-                   "account_key": F(source["account"]),
-                   "duration": ExpressionWrapper(F("exit_time") - F("entry_time"), output_field=DurationField())}
-    if filters["source"] == "TERMINAL":
-        from django.db.models import IntegerField
-        annotations.update(strategy_key=Value(None, output_field=IntegerField()), strategy_name=Value("Manual terminal"),
-                           account_name=Value("Terminal account"), charges=F('recorded_charges'))
-    else:
-        annotations.update(strategy_key=F("strategy_id"), strategy_name=F("strategy__name"))
-        if filters["source"] == "PAPER":
-            annotations.update(account_name=F("account__name"),
-                               charges=ExpressionWrapper(F("brokerage") + F("taxes"), output_field=money))
-        else:
-            annotations.update(account_name=Coalesce(NullIf("broker_credential__label", Value("")), "broker_credential__broker_name", Value("Deleted broker account")),
-                               charges=Value(None, output_field=money))
-    return qs.annotate(**annotations)
-
-
-def trade_rows(queryset, source, user):
-    """Serialize only a page of closes; fetch its saved reviews in one query."""
-    from trade_journal.models import JournalEntry
-    from trade_journal.serializers import JournalEntrySerializer
+def trade_values(queryset):
     fields = ("id", "instrument_id", "symbol", "side", "quantity", "entry_price", "exit_price",
               "entry_time", "exit_time", "exit_reason", "pnl", "charges", "duration",
               "account_key", "account_name", "strategy_key", "strategy_name")
-    rows = list(queryset.values(*fields))
-    relation = SOURCES[source]["review"]
-    reviews = JournalEntry.objects.filter(user=user, **{f"{relation}_id__in": [r["id"] for r in rows]})
-    by_trade = {getattr(review, f"{relation}_id"): JournalEntrySerializer(review).data for review in reviews}
+    return queryset.values(*fields)
+
+
+def trade_rows(values, source, user=None):
+    rows = list(values)
+    if user is not None:
+        relation = SOURCES[source]["review"]
+        reviews = JournalEntry.objects.filter(user=user, **{f"{relation}_id__in": [r["id"] for r in rows]})
+        by_trade = {getattr(review, f"{relation}_id"): JournalEntrySerializer(review).data for review in reviews}
+        for row in rows:
+            row["review"] = by_trade.get(row["id"])
     for row in rows:
         row["duration_seconds"] = max(0, int(row.pop("duration").total_seconds()))
         row["source"] = source
-        row["review"] = by_trade.get(row["id"])
     return rows
 
 
@@ -134,7 +65,6 @@ def execution_report(user, filters):
     for row in daily:
         cumulative += row["realized_pnl"]
         row["cumulative_pnl"] = cumulative
-    from trade_journal.services import SUGGESTED_TAGS
     return {"source": source, "filters": filters, "observed_at": timezone.now(), "pnl_basis": SOURCES[source]["basis"],
             "counting_unit": "Recorded closes; broker partial fills and manual reductions count separately.", "summary": totals,
             "daily": daily, "instruments": breakdown(("instrument_id", "symbol")),
@@ -147,23 +77,15 @@ def execution_report(user, filters):
 
 def current_position_marks(user, filters):
     """Read cached quotes on demand, never request broker prices or update positions."""
+    from common.valuation import position_totals
     from live_trading.models import LivePosition
     from paper_trading.models import PaperPosition
     from trading.models import Position
-    from common.valuation import position_totals
 
     source = filters["source"]
     model = {"TERMINAL": Position, "PAPER": PaperPosition, "LIVE": LivePosition}[source]
     qs = model.objects.filter(**{SOURCES[source]["owner"]: user}).exclude(quantity=0)
-    for key in ("account_id", "strategy_id", "instrument_id"):
-        if key in filters:
-            qs = qs.filter(**{SOURCES[source]["account"] if key == "account_id" else key: filters[key]})
-    if filters.get("search"):
-        qs = qs.filter(
-            Q(instrument__symbol__icontains=filters["search"])
-            | Q(instrument__sym_ticker__icontains=filters["search"])
-            | Q(instrument__name__icontains=filters["search"])
-        )
+    qs = filter_instruments(qs, filters)
     valuation = position_totals(qs, include_history=True)
     return {"positions": valuation['count'], "valuation_positions": valuation['valuation_positions'],
             "unrealized_pnl": None if valuation['unpriced_positions'] else valuation['unrealized_pnl'],
@@ -186,7 +108,6 @@ def execution_review_context(user, settings):
     """Freeze owned, calculated evidence; saved notes require explicit consent."""
     from django.shortcuts import get_object_or_404
     from research.validation import json_data
-    from trade_journal.models import JournalEntry
 
     serializer = ExecutionReviewSerializer(data=settings)
     values = validate_data(serializer)
@@ -199,16 +120,14 @@ def execution_review_context(user, settings):
     if values.get("trade_id"):
         trade = get_object_or_404(qs, pk=values["trade_id"])
         qs = qs.filter(pk=trade.pk)
-        closes = trade_rows(qs, source, user)
+        closes = trade_rows(trade_values(qs), source)
         report["scope"] = "Selected close; period summary is separate context."
     else:
         # Actual extremes, not an arbitrary latest page presented as a full ledger.
         ids = list(qs.order_by("pnl", "id").values_list("id", flat=True)[:5])
         ids += list(qs.order_by("-pnl", "id").values_list("id", flat=True)[:5])
-        closes = trade_rows(qs.filter(pk__in=ids).order_by("pnl", "id"), source, user)
+        closes = trade_rows(trade_values(qs.filter(pk__in=ids).order_by("pnl", "id")), source)
         report["scope"] = "Period summary with at most five strongest and five weakest recorded closes."
-    for close in closes:
-        close.pop("review", None)
     relation = SOURCES[source]["review"]
     notes = []
     if values["include_notes"]:

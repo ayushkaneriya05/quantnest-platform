@@ -1,24 +1,26 @@
 from copy import deepcopy
-from functools import partial
 from decimal import Decimal
+from functools import partial
 from typing import Any, cast
+
 from celery.app.task import Task
+from common.admin import ImmutableAdmin
 from django import forms
 from django.contrib import admin, messages
 from django.db import transaction
 from django.utils import timezone
-from common.admin import ImmutableAdmin
+
+from . import models
 from .catalog import (
-    LIMIT_LABELS,
-    LIMIT_DIVISORS,
-    PLANS,
     FEATURES,
+    LIMIT_DIVISORS,
+    LIMIT_LABELS,
+    PLANS,
     PRIVATE_OFFER,
-    publish_catalog,
     get_catalog_specification,
+    publish_catalog,
     validate_catalog_specification,
 )
-from . import models
 
 
 class CatalogForm(forms.ModelForm):
@@ -200,7 +202,7 @@ class PriceMappingForm(forms.ModelForm):
         if values is None or self.errors:
             return values
         from .billing import validate_provider_id
-        from .provider import request_razorpay, ProviderUnavailable
+        from .provider import ProviderUnavailable, request_razorpay
         try:
             plan_id = validate_provider_id(values["provider_plan_id"], "plan")
             plan = request_razorpay("GET", "plans/" + plan_id)

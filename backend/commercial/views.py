@@ -6,14 +6,14 @@ from typing import Any, cast
 from django.conf import settings
 from django.core.cache import cache
 from django.shortcuts import get_object_or_404
-from rest_framework.decorators import api_view, permission_classes, authentication_classes
+from rest_framework.decorators import api_view, authentication_classes, permission_classes
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.throttling import UserRateThrottle
 from rest_framework.views import APIView
 
 from . import billing
-from .models import PaymentAttempt, Invoice, PriceMapping
+from .models import Invoice, PaymentAttempt, PriceMapping
 from .provider import ProviderUnavailable
 from .usage import get_account_policy, get_account_usage, reject_request
 
@@ -29,9 +29,10 @@ class BillingMutationThrottle(UserRateThrottle):
 @permission_classes([AllowAny])
 @authentication_classes([])
 def get_public_catalog(request):
-    from .catalog import LIMIT_LABELS, LIMIT_DIVISORS, LIMIT_KINDS, PLANS, get_active_catalog
     from brokers.registry import broker_catalog_metadata
     from customer_support.catalog import get_support_specification
+
+    from .catalog import LIMIT_DIVISORS, LIMIT_KINDS, LIMIT_LABELS, PLANS, get_active_catalog
     data = deepcopy(get_active_catalog().specification)
     data["features"] = [{key: feature[key] for key in ("code", "name", "documentation", "description", "included_in")}
                         for feature in data["features"]]

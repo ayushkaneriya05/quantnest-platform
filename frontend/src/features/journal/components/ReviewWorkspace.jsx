@@ -1,3 +1,4 @@
+import { BrokerLabel } from "@/shared/components/BrokerLogo";
 import Pagination from "@/shared/components/Pagination";
 import { GlobalLoader } from '@/shared/components/ui/global-loader';
 import PropTypes from "prop-types";
@@ -28,7 +29,7 @@ export function ReviewFilters({ filters, onChange, journal = false }) {
   const columns = filters.source === "TERMINAL" ? (journal ? "xl:grid-cols-4" : "xl:grid-cols-3") : (journal ? "xl:grid-cols-6" : "xl:grid-cols-5");
   return <section aria-label="Execution filters" className={`grid gap-2 sm:grid-cols-2 ${columns}`}>
     <div className="relative"><Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" /><Input aria-label="Search instruments" placeholder="Search instrument…" value={filters.search || ""} onChange={(event) => onChange({ search: event.target.value })} className="pl-9" /></div>
-    {filters.source !== "TERMINAL" && <Select resource={filters.source === "PAPER" ? "paper-accounts" : "broker-accounts"} value={filters.account_id || "all"} onValueChange={(value) => onChange({ account_id: value === "all" ? "" : value })}>
+    {filters.source !== "TERMINAL" && <Select renderOption={filters.source === "LIVE" ? (option) => <BrokerLabel broker={option.broker_name}>{option.label}</BrokerLabel> : undefined} resource={filters.source === "PAPER" ? "paper-accounts" : "broker-accounts"} value={filters.account_id || "all"} onValueChange={(value) => onChange({ account_id: value === "all" ? "" : value })}>
       <SelectTrigger aria-label="Account"><SelectValue placeholder="All accounts" /></SelectTrigger><SelectContent><SelectItem persistent value="all">All accounts</SelectItem></SelectContent>
     </Select>}
     {filters.source !== "TERMINAL" && <Select resource="strategies" value={filters.strategy_id || "all"} onValueChange={(value) => onChange({ strategy_id: value === "all" ? "" : value })}>

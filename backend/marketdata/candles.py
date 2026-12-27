@@ -1,14 +1,14 @@
 """Shared historical reads and pure candle aggregation, including live observations."""
+import hashlib
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-import hashlib
 from typing import Protocol, cast
 
 import numpy as np
 import pandas as pd
 
-from .contracts import CandleRequest, HistoryRequest, OHLCV, interval_minutes, source_timeframe
+from .contracts import OHLCV, CandleRequest, HistoryRequest, interval_minutes, source_timeframe
 
 
 class ChartRow(Protocol):
@@ -23,9 +23,15 @@ class ChartRow(Protocol):
     is_final: bool
 
 
-def candle_frame(rows: list[dict]) -> pd.DataFrame:
-    """Transport/buffer rows use epoch seconds; analytical indices use UTC openings."""
-    frame = pd.DataFrame(rows, columns=["time", *OHLCV])
+def candle_frame(rows: np.ndarray, *, start: datetime | None = None, end: datetime | None = None) -> pd.DataFrame:
+    """Decode the shared OHLCV + epoch buffer once for charts and execution."""
+    stamps = rows[:, 5]
+    valid = (rows[:, 0] > 0) & (stamps > 0)
+    if start is not None:
+        valid &= stamps >= start.timestamp()
+    if end is not None:
+        valid &= stamps < end.timestamp()
+    frame = pd.DataFrame(rows[valid], columns=[*OHLCV, "time"])
     frame.index = pd.to_datetime(frame.pop("time"), unit="s", utc=True)
     return frame.loc[~frame.index.duplicated(keep="last")].sort_index()
 
@@ -48,6 +54,11 @@ def observed_bucket_start(instant: datetime, timeframe: str, zone) -> datetime:
     return midnight.replace(day=1) if timeframe == "1M" else midnight
 
 
+def _local_days(index, zone):
+    """Group by exchange wall date before applying timezone-aware bucket boundaries."""
+    return index.tz_convert(zone).tz_localize(None).normalize()
+
+
 def observed_candles(data: pd.DataFrame, timeframe: str, zone, as_of: datetime, *,
                      source: str = "1m", include_open: bool = False) -> pd.DataFrame:
     """Group stored observations by local date and fixed interval boundaries."""
@@ -55,8 +66,7 @@ def observed_candles(data: pd.DataFrame, timeframe: str, zone, as_of: datetime, 
     if data.empty:
         return pd.DataFrame(columns=columns, index=pd.DatetimeIndex([], tz="UTC"))
     index = cast(pd.DatetimeIndex, data.index)
-    local = index.tz_convert(zone).tz_localize(None)
-    day = local.normalize()
+    day = _local_days(index, zone)
     minutes = interval_minutes(timeframe)
     if minutes:
         step = pd.Timedelta(minutes=minutes)
@@ -64,15 +74,15 @@ def observed_candles(data: pd.DataFrame, timeframe: str, zone, as_of: datetime, 
         next_midnight = (day + pd.Timedelta(days=1)).tz_localize(zone, ambiguous=True, nonexistent="shift_forward").tz_convert("UTC")
         dated_bucket = midnight + ((index - midnight) // step) * step
         dated_close = (dated_bucket + step).where(dated_bucket + step <= next_midnight, next_midnight)
-    elif timeframe == "1W":
-        bucket = day - pd.to_timedelta(day.dayofweek, unit="D")
-        close = bucket + pd.Timedelta(days=7)
-    elif timeframe == "1M":
-        bucket = day - pd.to_timedelta(day.day - 1, unit="D")
-        close = bucket + pd.offsets.MonthBegin()
     else:
-        bucket, close = day, day + pd.Timedelta(days=1)
-    if not minutes:
+        if timeframe == "1W":
+            bucket = day - pd.to_timedelta(day.dayofweek, unit="D")
+            close = bucket + pd.Timedelta(days=7)
+        elif timeframe == "1M":
+            bucket = day - pd.to_timedelta(day.day - 1, unit="D")
+            close = bucket + pd.offsets.MonthBegin()
+        else:
+            bucket, close = day, day + pd.Timedelta(days=1)
         dated_bucket = bucket.tz_localize(zone, ambiguous=True, nonexistent="shift_forward").tz_convert("UTC")
         dated_close = close.tz_localize(zone, ambiguous=True, nonexistent="shift_forward").tz_convert("UTC")
     source_end = index + pd.Timedelta(minutes=1) if source == "1m" else (
@@ -164,6 +174,7 @@ def read_source_data(request: HistoryRequest) -> tuple[pd.DataFrame, float]:
     statistics are separate so live chart preparation does not calculate them.
     """
     from django.conf import settings
+
     from .models import Candle
 
     queryset = Candle.objects.filter(
@@ -175,7 +186,7 @@ def read_source_data(request: HistoryRequest) -> tuple[pd.DataFrame, float]:
     updated_at = frame["updated_at"].max().timestamp() if not frame.empty else 0
     frame.index = pd.DatetimeIndex(pd.to_datetime(frame.pop("time"), utc=True), name="time")
     if request.timeframe == "1D":
-        local_dates = frame.index.tz_convert(request.calendar.zone).normalize()
+        local_dates = _local_days(frame.index, request.calendar.zone)
         frame = (frame.assign(local_date=local_dates).sort_values("updated_at", kind="stable")
                  .drop_duplicates("local_date", keep="last").drop(columns="local_date").sort_index())
     frame = frame.drop(columns="updated_at")
@@ -185,7 +196,7 @@ def read_source_data(request: HistoryRequest) -> tuple[pd.DataFrame, float]:
 
 def read_source(request: HistoryRequest) -> CandleBatch:
     """Read source rows with acquisition coverage for historical/analytical callers."""
-    from .history import completed_request, missing_history, data_revision
+    from .history import completed_request, data_revision, missing_history
 
     request = completed_request(request)
     frame, updated_at = read_source_data(request)
@@ -194,9 +205,9 @@ def read_source(request: HistoryRequest) -> CandleBatch:
     quality = {
         "source_timeframe": request.timeframe, "complete": not gaps,
         "available_count": len(frame),
-        "observed_days": index.tz_convert(request.calendar.zone).normalize().nunique(),
-        "first_candle": index[0].isoformat() if len(index) else None,
-        "last_candle": index[-1].isoformat() if len(index) else None,
+        "observed_days": _local_days(index, request.calendar.zone).nunique(),
+        "first_candle": cast(datetime, index[0]).isoformat() if len(index) else None,
+        "last_candle": cast(datetime, index[-1]).isoformat() if len(index) else None,
         "pending_ranges": [[left.isoformat(), right.isoformat()] for left, right in gaps],
         "revision": data_revision(request.instrument.sym_ticker), "updated_at": updated_at, "empty": frame.empty,
     }
@@ -208,6 +219,7 @@ def read_candles(request: CandleRequest) -> CandleBatch:
     from django.conf import settings
     from django.core.cache import cache
     from django.utils import timezone as django_timezone
+
     from .history import data_revision
 
     calendar = request.calendar
@@ -237,12 +249,13 @@ def prepare_frames(instrument, timeframes: frozenset[str], windows: dict, calend
                    on_progress: Callable[[float, str], None] | None = None,
                    skip_acquire: bool = False):
     """Prepare each source once; callers supply requirements rather than rule JSON."""
-    from .history import ensure_history
     from django.utils import timezone as django_timezone
+
+    from .history import ensure_history
 
     sources, quality = {}, {}
     for index, (source, (start, end)) in enumerate(sorted(windows.items())):
-        def report(fraction, message):
+        def report(fraction, message, *, index=index):
             if on_progress:
                 on_progress((index + 0.8 * fraction) / len(windows), message)
 

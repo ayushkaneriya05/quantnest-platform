@@ -2,14 +2,20 @@
 import argparse
 import json
 import os
-from pathlib import Path, PurePosixPath
 import shutil
-import subprocess
 import tarfile
 import tempfile
+from pathlib import Path, PurePosixPath
 
 from backup import file_hash
-from compose_config import DATA_SERVICES, DEPLOYMENT_MODES, compose_command, compose_configuration, running_application_services
+from compose_config import (
+    DATA_SERVICES,
+    DEPLOYMENT_MODES,
+    compose_command,
+    compose_configuration,
+    run_tool,
+    running_application_services,
+)
 
 
 def safe_extract(archive, folder):
@@ -52,13 +58,13 @@ def restore(root, mode, backup, identity):
     data_services = [svc for svc in DATA_SERVICES if svc in all_services]
 
     def compose(*arguments, **kwargs):
-        return subprocess.run([*command, *arguments], cwd=root, check=True, **kwargs)
+        return run_tool([*command, *arguments], cwd=root, check=True, **kwargs)
 
     with tempfile.TemporaryDirectory(prefix='qn-restore-') as temporary:
         folder = Path(temporary)
         os.chmod(folder, 0o700)
         archive = folder / 'archive.tar'
-        subprocess.run(['age', '--decrypt', '--identity', str(identity), '--output', str(archive), str(backup)], check=True)
+        run_tool(['age', '--decrypt', '--identity', str(identity), '--output', str(archive), str(backup)], check=True)
         safe_extract(archive, folder)
         manifest = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))
         backup_type = manifest.get('backup_type') if manifest.get('format') == 4 else 'logical'

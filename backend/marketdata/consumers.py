@@ -4,16 +4,25 @@ import time
 
 from asgiref.sync import sync_to_async
 from channels.db import database_sync_to_async
-from channels.generic.websocket import AsyncWebsocketConsumer
-
 from common.redis import runtime_redis
 from users.websocket import AuthSessionConsumerMixin
+
+try:
+    from uvicorn.protocols.utils import ClientDisconnected
+except ImportError:  # pragma: no cover - non-uvicorn ASGI server
+    ClientDisconnected = ()
+
+try:
+    from websockets.exceptions import ConnectionClosed
+except ImportError:  # pragma: no cover
+    ConnectionClosed = ()
+
+_WS_DISCONNECT_ERRORS = (ConnectionClosed, ClientDisconnected)
 
 from .contracts import interval_minutes, normalize_symbol
 from .live_feed import LiveMarketDataRegistry
 from .quotes import read_quote
 from .streaming import MarketDataStreamer
-
 
 logger = logging.getLogger(__name__)
 MAX_SYMBOL_SUBSCRIPTIONS = 200
@@ -26,7 +35,7 @@ zrem_chart_subscriptions = sync_to_async(runtime_redis().zrem, thread_sensitive=
 get_display_quote = database_sync_to_async(read_quote, thread_sensitive=False)
 
 
-class MarketDataConsumer(AuthSessionConsumerMixin, AsyncWebsocketConsumer):
+class MarketDataConsumer(AuthSessionConsumerMixin):
     """Route browser subscriptions, live prices, chart candles and Terminal updates."""
 
     async def connect(self):
@@ -155,6 +164,8 @@ class MarketDataConsumer(AuthSessionConsumerMixin, AsyncWebsocketConsumer):
                 if cached_quote['available']:
                     await self.send(json.dumps({"type": "tick", "data": cached_quote}))
             return
+        except _WS_DISCONNECT_ERRORS:
+            return
         except json.JSONDecodeError:
             message = "Invalid JSON."
         except ValueError as exc:
@@ -162,9 +173,15 @@ class MarketDataConsumer(AuthSessionConsumerMixin, AsyncWebsocketConsumer):
         except Exception:
             logger.exception("Market-data WebSocket request failed")
             message = "The market-data request could not be completed."
-        await self.send(json.dumps({"type": "request.error", "message": message}))
+        try:
+            await self.send(json.dumps({"type": "request.error", "message": message}))
+        except _WS_DISCONNECT_ERRORS:
+            return
 
     async def marketdata_message(self, event):
-        await self.send(json.dumps(event["message"]))
+        try:
+            await self.send(json.dumps(event["message"]))
+        except _WS_DISCONNECT_ERRORS:
+            return
 
     trading_update = marketdata_message

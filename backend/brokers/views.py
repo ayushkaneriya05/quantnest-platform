@@ -1,36 +1,35 @@
-from common.validation import validate_data, validate_value
-from typing import Any, cast
-from rest_framework.request import Request
 import hmac
 import logging
 import secrets
+from typing import Any, cast
 from urllib.parse import urlencode, urlsplit
 
+from common.enums import NotificationType
+from common.pagination import StandardPagination
+from common.validation import validate_data, validate_value
 from django.conf import settings
-from django.db.models.deletion import ProtectedError
 from django.core import signing
 from django.core.cache import cache
-from django.utils.crypto import salted_hmac
+from django.db.models.deletion import ProtectedError
 from django.http import HttpResponseRedirect
-from django.views.decorators.http import require_GET
+from django.utils.crypto import salted_hmac
 from django.views.decorators.debug import sensitive_variables
+from django.views.decorators.http import require_GET
+from notifications.services import NotificationService
 from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import IsAuthenticated
-from common.pagination import StandardPagination
+from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.throttling import UserRateThrottle
-
-from common.enums import NotificationType
-from notifications.services import NotificationService
 
 from .models import BrokerAPILog, BrokerChargeProfile, BrokerCredential, BrokerSession
 from .serializers import (
     BrokerAPILogSerializer,
     BrokerChargeProfileSerializer,
-    BrokerCredentialSerializer,
     BrokerConfigurationSerializer,
+    BrokerCredentialSerializer,
     BrokerFundsSnapshotSerializer,
     BrokerSessionSerializer,
 )
@@ -239,9 +238,9 @@ class BrokerAPILogViewSet(viewsets.ReadOnlyModelViewSet):
 
 
 @require_GET
-def broker_oauth_callback(request, broker_name: str = "FYERS"):
+def broker_oauth_callback(request, broker_name: str):
     """Broker-neutral OAuth callback dispatching to any registered broker adapter without holding DB locks across HTTP."""
-    canonical = (broker_name or "FYERS").strip().upper()
+    canonical = broker_name.strip().upper()
     redirect_url = f"{settings.FRONTEND_URL.rstrip('/')}/brokers"
     credential = None
     try:
@@ -272,9 +271,6 @@ def broker_oauth_callback(request, broker_name: str = "FYERS"):
     return _oauth_response(HttpResponseRedirect(f"{redirect_url}?{urlencode(params)}"), clear_cookie=True)
 
 
-fyers_broker_callback = broker_oauth_callback
-
-
 class BrokerChargeProfileViewSet(viewsets.ModelViewSet):
     """User-owned simulation charge profiles with a set-default action."""
     serializer_class = BrokerChargeProfileSerializer
@@ -291,7 +287,6 @@ class BrokerChargeProfileViewSet(viewsets.ModelViewSet):
             'profile': self.get_serializer(BrokerChargeProfile(name='')).data,
             'labels': RATE_LABELS,
             'markets': MARKET_LABELS,
-            'basis': 'FYERS Standard · verified 25 November 2026',
         })
 
     def perform_destroy(self, instance):

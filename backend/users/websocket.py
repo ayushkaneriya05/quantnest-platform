@@ -1,16 +1,21 @@
 """Session revocation and token expiry apply to every authenticated stream."""
 import asyncio
 import json
+import logging
 import time
 from typing import Any, TypedDict, cast
+
 from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncWebsocketConsumer
+from common.observability import METRICS
 from django.core.cache import cache
 from rest_framework.exceptions import AuthenticationFailed
 from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.tokens import Token
-from common.observability import METRICS
+
 from .authentication import SafeJWTAuthentication
+
+logger = logging.getLogger(__name__)
 
 
 WS_SESSION_CACHE_PREFIX = "ws:session:valid:"
@@ -24,7 +29,7 @@ def invalidate_ws_session_cache(session_ids) -> None:
     try:
         cache.delete_many(keys)
     except Exception:
-        pass
+        logger.warning("Session cache invalidation failed", exc_info=True)
 
 
 class SessionScope(TypedDict):
@@ -88,17 +93,15 @@ class AuthSessionConsumerMixin(AsyncWebsocketConsumer):
         try:
             SafeJWTAuthentication().get_user(token)
         except (AuthenticationFailed, TokenError):
-            try:
-                cache.set(cache_key, False, timeout=WS_SESSION_CACHE_TTL_SECONDS)
-            except Exception:
-                pass
-            return False
+            valid = False
+        else:
+            valid = True
+        remaining = max(1, int(self.session_scope["auth_expires_at"] - time.time()))
         try:
-            remaining = max(1, int(self.session_scope["auth_expires_at"] - time.time()))
-            cache.set(cache_key, True, timeout=min(WS_SESSION_CACHE_TTL_SECONDS, remaining))
+            cache.set(cache_key, valid, timeout=min(WS_SESSION_CACHE_TTL_SECONDS, remaining))
         except Exception:
-            pass
-        return True
+            logger.debug("Session cache write failed", exc_info=True)
+        return valid
 
     async def _close_on_expiry(self):
         await asyncio.sleep(max(0, self.session_scope["auth_expires_at"] - time.time()))

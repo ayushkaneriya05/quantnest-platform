@@ -1,10 +1,11 @@
 """
 URL configuration for the strategies app.
 """
-from django.urls import path, include
+from django.urls import include, path
 from rest_framework.routers import DefaultRouter
-from .views import StrategyViewSet, StrategyTagViewSet
+
 from .public_views import SharedStrategyCloneView, SharedStrategyView
+from .views import StrategyTagViewSet, StrategyViewSet
 
 # Standard router
 router = DefaultRouter()

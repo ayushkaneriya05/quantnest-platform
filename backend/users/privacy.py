@@ -1,10 +1,10 @@
 """Owned, bounded exports and safe account shutdown preconditions."""
+from commercial.usage import reject_request
 from django.core.serializers.json import DjangoJSONEncoder
 from django.http import HttpResponse
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.throttling import UserRateThrottle
 from rest_framework.views import APIView
-from commercial.usage import reject_request
 
 
 def encode_account_export(account, collections):
@@ -33,17 +33,18 @@ def encode_account_export(account, collections):
 
 def shutdown_account(user, *, erase=False):
     """Freeze account admission under the same locks as execution; never force exits."""
-    from users.models import User
-    from django.db import transaction
-    from django.utils import timezone
-    from brokers.models import BrokerCredential, BrokerSession
-    from paper_trading.models import PaperAccount, PaperTradingSession
-    from live_trading.models import TradingSession
-    from trading.models import Account
     from backtesting.models import BacktestRun, MonteCarloRun
-    from execution.lifecycle import request_session_refresh
+    from brokers.models import BrokerCredential, BrokerSession
     from commercial.models import UsageReservation
     from commercial.usage import settle_usage
+    from django.db import transaction
+    from django.utils import timezone
+    from execution.lifecycle import request_session_refresh
+    from live_trading.models import TradingSession
+    from paper_trading.models import PaperAccount, PaperTradingSession
+    from trading.models import Account
+
+    from users.models import User
     from users.sessions import revoke_sessions
     with transaction.atomic():
         user = User.objects.select_for_update().get(pk=user.pk)
@@ -73,10 +74,11 @@ def shutdown_account(user, *, erase=False):
         if erase:
             from allauth.account.models import EmailAddress
             from allauth.socialaccount.models import SocialAccount
-            from django_otp import devices_for_user
-            from users.models import BackupCode
-            from strategies.models import Strategy
             from customer_support.models import ErasureRequest
+            from django_otp import devices_for_user
+            from strategies.models import Strategy
+
+            from users.models import BackupCode
             ErasureRequest.objects.get_or_create(user=user)
             EmailAddress.objects.filter(user=user).delete()
             SocialAccount.objects.filter(user=user).delete()
@@ -100,9 +102,9 @@ def shutdown_account(user, *, erase=False):
 
 
 def get_account_exposure(user):
-    from live_trading.models import LivePosition, LiveOrder
-    from paper_trading.models import PaperPosition, PaperOrder
-    from trading.models import Position, Order
+    from live_trading.models import LiveOrder, LivePosition
+    from paper_trading.models import PaperOrder, PaperPosition
+    from trading.models import Order, Position
     return {
         "live_positions": LivePosition.objects.filter(user=user, quantity__gt=0).count(),
         "live_orders": LiveOrder.objects.filter(user=user, status__in=["PENDING", "PLACED", "PARTIAL_FILL", "UNKNOWN"]).count(),
@@ -129,17 +131,16 @@ class AccountExportView(APIView):
     permission_classes = [IsAuthenticated]
     throttle_classes = [ExportThrottle]
     def post(self, request):
-        from strategies.models import Strategy
-        from strategies.services import StrategySnapshotService
-        from research.models import ResearchRun
-        from trade_journal.models import JournalEntry
+        from backtesting.models import BacktestRun, BacktestTrade, MonteCarloResult, MonteCarloRun
         from commercial.models import Invoice, RefundRequest
         from customer_support.models import Ticket
-        from backtesting.models import BacktestRun, BacktestTrade, MonteCarloRun, MonteCarloResult
-        from strategies.models import StrategyVersion
-        from trading.models import Order, Position, ClosedPositionLog
-        from paper_trading.models import PaperOrder, PaperPosition, PaperTrade
         from live_trading.models import LiveOrder, LivePosition, LiveTrade
+        from paper_trading.models import PaperOrder, PaperPosition, PaperTrade
+        from research.models import ResearchRun
+        from strategies.models import Strategy, StrategyVersion
+        from strategies.services import StrategySnapshotService
+        from trade_journal.models import JournalEntry
+        from trading.models import ClosedPositionLog, Order, Position
         user = request.user
         queries = {
             "research": ResearchRun.objects.filter(user=user).values("id", "session_id", "prompt", "request", "result", "evidence", "status", "as_of"),

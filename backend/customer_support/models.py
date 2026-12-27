@@ -1,8 +1,8 @@
-from uuid import UUID
 import uuid
+from uuid import UUID
+
 from django.conf import settings
 from django.db import models
-
 
 from .catalog import REQUEST_TYPES, TICKET_STATUS_LABELS
 

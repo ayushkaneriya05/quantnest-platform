@@ -1,10 +1,11 @@
+from copy import copy
 from decimal import Decimal
 
+from common.channels import publish_channel_message
+from common.enums import ExecutionSessionStatus, NotificationType, OrderStatus
+from django.db import transaction
 from django.db.models.signals import post_save, pre_save
 from django.dispatch import receiver
-from common.channels import publish_channel_message
-
-from common.enums import NotificationType, OrderStatus
 
 from .models import Notification
 from .serializers import NotificationSerializer
@@ -19,50 +20,40 @@ def broadcast_notification(notification):
 @receiver(post_save, sender=Notification)
 def broadcast_after_commit(sender, instance, created, **kwargs):
     if created:
-        from django.db import transaction
         transaction.on_commit(lambda: broadcast_notification(instance), robust=True)
 
 
-def _capture_previous_status(sender, instance, **kwargs):
-    if not instance.pk:
+ORDER_NOTICES = {
+    OrderStatus.PLACED: ("submitted", NotificationType.INFO),
+    OrderStatus.PARTIAL_FILL: ("partially filled", NotificationType.INFO),
+    OrderStatus.FILLED: ("filled", NotificationType.INFO),
+    OrderStatus.REJECTED: ("rejected", NotificationType.WARNING),
+    OrderStatus.CANCELLED: ("cancelled", NotificationType.INFO),
+    OrderStatus.EXPIRED: ("expired", NotificationType.WARNING),
+}
+
+
+@receiver(pre_save, sender="live_trading.LiveOrder")
+@receiver(pre_save, sender="paper_trading.PaperOrder")
+def capture_order_status(sender, instance, update_fields, **kwargs):
+    if update_fields is not None and not {"status", "filled_quantity"}.intersection(update_fields):
+        instance._notification_previous_status = (instance.status, instance.filled_quantity)
+    elif instance.pk and instance.status in ORDER_NOTICES:
+        instance._notification_previous_status = sender.objects.filter(pk=instance.pk).values_list(
+            "status", "filled_quantity"
+        ).first()
+    else:
         instance._notification_previous_status = None
-        return
-    instance._notification_previous_status = sender.objects.filter(pk=instance.pk).values_list("status", "filled_quantity").first()
 
 
 def _order_status_notification(instance, *, user_id, module, account_name=None, broker_name=None):
     status = instance.status
-    if status not in {
-        OrderStatus.PLACED,
-        OrderStatus.PARTIAL_FILL,
-        OrderStatus.FILLED,
-        OrderStatus.REJECTED,
-        OrderStatus.CANCELLED,
-        OrderStatus.EXPIRED,
-    }:
-        return
-
+    status_title, notification_type = ORDER_NOTICES[status]
     symbol = instance.instrument.symbol
-    side = getattr(instance, "side", "")
+    side = instance.side
     quantity = instance.quantity
-    filled = getattr(instance, "filled_quantity", 0)
-    price = getattr(instance, "avg_fill_price", None)
-    status_title = {
-        OrderStatus.PLACED: "submitted",
-        OrderStatus.PARTIAL_FILL: "partially filled",
-        OrderStatus.FILLED: "filled",
-        OrderStatus.REJECTED: "rejected",
-        OrderStatus.CANCELLED: "cancelled",
-        OrderStatus.EXPIRED: "expired",
-    }[status]
-    type_by_status = {
-        OrderStatus.PLACED: NotificationType.INFO,
-        OrderStatus.PARTIAL_FILL: NotificationType.INFO,
-        OrderStatus.FILLED: NotificationType.INFO,
-        OrderStatus.REJECTED: NotificationType.WARNING,
-        OrderStatus.CANCELLED: NotificationType.INFO,
-        OrderStatus.EXPIRED: NotificationType.WARNING,
-    }
+    filled = instance.filled_quantity
+    price = instance.avg_fill_price
     title = f"{module.title()} order {status_title}: {side} {symbol}"
     details = [f"Order {instance.pk}", f"filled {filled}/{quantity}"]
     if price is not None:
@@ -99,7 +90,7 @@ def _order_status_notification(instance, *, user_id, module, account_name=None, 
     }
     NotificationService.notify(
         user_id=user_id,
-        type=type_by_status[status],
+        type=notification_type,
         title=title,
         message=" · ".join(details),
         data=data,
@@ -107,106 +98,64 @@ def _order_status_notification(instance, *, user_id, module, account_name=None, 
     )
 
 
-@receiver(pre_save, sender="live_trading.LiveOrder")
-def capture_live_order_status(sender, instance, **kwargs):
-    _capture_previous_status(sender, instance)
-
-
 @receiver(post_save, sender="live_trading.LiveOrder")
-def notify_live_order_status(sender, instance, created, **kwargs):
-    previous = getattr(instance, "_notification_previous_status", None)
-    if not created and previous == (instance.status, instance.filled_quantity):
-        return
-    from django.db import transaction
-
-    def _dispatch():
-        credential = getattr(instance, "broker_credential", None)
-        _order_status_notification(
-            instance,
-            user_id=instance.user_id,
-            module="live",
-            account_name=getattr(credential, "label", None),
-            broker_name=getattr(credential, "broker_name", None),
-        )
-
-    transaction.on_commit(_dispatch, robust=True)
-
-
-@receiver(pre_save, sender="paper_trading.PaperOrder")
-def capture_paper_order_status(sender, instance, **kwargs):
-    _capture_previous_status(sender, instance)
-
-
 @receiver(post_save, sender="paper_trading.PaperOrder")
-def notify_paper_order_status(sender, instance, created, **kwargs):
+def notify_order_status(sender, instance, created, **kwargs):
     previous = getattr(instance, "_notification_previous_status", None)
-    if not created and previous == (instance.status, instance.filled_quantity):
+    if instance.status not in ORDER_NOTICES or (not created and previous == (instance.status, instance.filled_quantity)):
         return
-    from django.db import transaction
 
-    def _dispatch():
-        account = instance.account
-        _order_status_notification(
-            instance,
-            user_id=account.user_id,
-            module="paper",
-            account_name=getattr(account, "name", None),
-        )
+    # Multiple saves can reuse this model instance before the transaction commits.
+    instance = copy(instance)
 
-    transaction.on_commit(_dispatch, robust=True)
+    def dispatch():
+        if sender._meta.app_label == "paper_trading":
+            account = instance.account
+            _order_status_notification(instance, user_id=account.user_id, module="paper", account_name=account.name)
+        else:
+            credential = instance.broker_credential
+            _order_status_notification(
+                instance, user_id=instance.user_id, module="live",
+                account_name=getattr(credential, "label", None), broker_name=getattr(credential, "broker_name", None),
+            )
 
-
-@receiver(post_save, sender="live_trading.TradingSession")
-def notify_live_session_error(sender, instance, created, **kwargs):
-    previous = getattr(instance, "_notification_previous_status", None)
-    if instance.status != "ERROR" or (not created and previous == "ERROR"):
-        return
-    NotificationService.notify(
-        user=instance.user,
-        type=NotificationType.CRITICAL,
-        title=f"Live strategy error: {instance.strategy.name}",
-        message=instance.error_message or "The live session entered an error state.",
-        data={"session_id": str(instance.pk), "strategy_id": str(instance.strategy_id), "strategy_name": instance.strategy.name, "module": "live"},
-        dedupe_key=f"live-session-error:{instance.pk}:{instance.updated_at.isoformat()}",
-    )
-
-
-@receiver(post_save, sender="paper_trading.PaperTradingSession")
-def notify_paper_session_error(sender, instance, created, **kwargs):
-    previous = getattr(instance, "_notification_previous_status", None)
-    if instance.status != "ERROR" or (not created and previous == "ERROR"):
-        return
-    NotificationService.notify(
-        user=instance.user,
-        type=NotificationType.CRITICAL,
-        title=f"Paper strategy error: {instance.strategy.name}",
-        message=instance.error_message or "The paper session entered an error state.",
-        data={"session_id": str(instance.pk), "strategy_id": str(instance.strategy_id), "strategy_name": instance.strategy.name, "module": "paper"},
-        dedupe_key=f"paper-session-error:{instance.pk}:{instance.updated_at.isoformat()}",
-    )
+    transaction.on_commit(dispatch, robust=True)
 
 
 @receiver(pre_save, sender="live_trading.TradingSession")
-def capture_live_session_status(sender, instance, **kwargs):
-    if not instance.pk:
-        instance._notification_previous_status = None
-        return
-    instance._notification_previous_status = sender.objects.filter(pk=instance.pk).values_list("status", flat=True).first()
-
-
 @receiver(pre_save, sender="paper_trading.PaperTradingSession")
-def capture_paper_session_status(sender, instance, **kwargs):
-    if not instance.pk:
+@receiver(pre_save, sender="strategies.Strategy")
+def capture_status(sender, instance, update_fields, **kwargs):
+    if update_fields is not None and "status" not in update_fields:
+        instance._notification_previous_status = instance.status
+    elif instance.pk:
+        instance._notification_previous_status = sender.objects.filter(pk=instance.pk).values_list("status", flat=True).first()
+    else:
         instance._notification_previous_status = None
+
+
+@receiver(post_save, sender="live_trading.TradingSession")
+@receiver(post_save, sender="paper_trading.PaperTradingSession")
+def notify_session_error(sender, instance, created, **kwargs):
+    previous = getattr(instance, "_notification_previous_status", None)
+    if instance.status != ExecutionSessionStatus.ERROR or (not created and previous == instance.status):
         return
-    instance._notification_previous_status = sender.objects.filter(pk=instance.pk).values_list("status", flat=True).first()
+    module = "live" if sender._meta.app_label == "live_trading" else "paper"
+    NotificationService.notify(
+        user=instance.user,
+        type=NotificationType.CRITICAL,
+        title=f"{module.title()} strategy error: {instance.strategy.name}",
+        message=instance.error_message or f"The {module} session entered an error state.",
+        data={"session_id": str(instance.pk), "strategy_id": str(instance.strategy_id),
+              "strategy_name": instance.strategy.name, "module": module},
+        dedupe_key=f"{module}-session-error:{instance.pk}:{instance.updated_at.isoformat()}",
+    )
 
 
 @receiver(post_save, sender="paper_trading.PaperAccount")
 def notify_paper_low_margin(sender, instance, created, **kwargs):
     if instance.initial_balance <= 0:
         return
-    from django.db import transaction
 
     def _check_and_notify():
         available = instance.margin_available
@@ -222,14 +171,6 @@ def notify_paper_low_margin(sender, instance, created, **kwargs):
         )
 
     transaction.on_commit(_check_and_notify, robust=True)
-
-
-@receiver(pre_save, sender="strategies.Strategy")
-def capture_strategy_status(sender, instance, **kwargs):
-    if not instance.pk:
-        instance._notification_previous_status = None
-        return
-    instance._notification_previous_status = sender.objects.filter(pk=instance.pk).values_list("status", flat=True).first()
 
 
 @receiver(post_save, sender="strategies.Strategy")

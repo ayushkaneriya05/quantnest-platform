@@ -1,8 +1,6 @@
 from django.contrib import admin
-from .models import (
-    BacktestRun, BacktestTrade, BacktestMetrics, EquityCurvePoint,
-    MonteCarloRun, MonteCarloResult
-)
+
+from .models import BacktestMetrics, BacktestRun, BacktestTrade, EquityCurvePoint, MonteCarloResult, MonteCarloRun
 
 
 @admin.register(BacktestRun)

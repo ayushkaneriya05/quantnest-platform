@@ -11,7 +11,6 @@ from math import isfinite
 
 import pandas as pd
 from common.enums import ComparisonOperator, ExecutionMode, OperandType
-from strategies.specification.operands import operand_types
 from django.conf import settings
 from django.core.cache import caches
 from django.db.models import Exists, OuterRef
@@ -26,6 +25,7 @@ from marketdata.history import data_revision
 from marketdata.models import Candle as StoredCandle
 from marketdata.quotes import read_quote
 from rest_framework.exceptions import ValidationError
+from strategies.specification.operands import operand_types
 
 from .models import ACTIVE_RUN_STATUSES, ResearchRun
 from .validation import json_data

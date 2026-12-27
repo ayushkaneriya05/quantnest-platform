@@ -1,3 +1,4 @@
+import { BrokerLabel } from "@/shared/components/BrokerLogo";
 import PropTypes from "prop-types";
 import { useMemo } from "react";
 import { Activity, X } from "lucide-react";
@@ -6,7 +7,7 @@ import { Badge } from "@/shared/components/ui/badge";
 import { Button } from "@/shared/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/shared/components/ui/table";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/components/ui/select";
-import { formatNumber, formatBrokerAccount, formatDateTime, formatCurrency } from "@/shared/utils/formatters";
+import { formatNumber, formatDateTime, formatCurrency } from "@/shared/utils/formatters";
 import Pagination from "@/shared/components/Pagination";
 
 const ACTIVE = new Set(["PENDING", "PLACED", "PARTIAL_FILL", "UNKNOWN"]);
@@ -61,7 +62,7 @@ export default function LiveOrdersAnalysis({
               <TableBody>{orders.map((order) => <TableRow key={order.id} className="border-border">
                 <TableCell className="font-mono text-xs text-muted-foreground">#{order.id}</TableCell>
                 <TableCell><div className="font-medium text-foreground">{order.instrument_symbol || "—"}</div><div className="text-xs text-muted-foreground">{order.broker_order_id || "Broker ID pending"}</div></TableCell>
-                <TableCell><div className="text-foreground">{order.strategy_name || "—"}</div><div className="text-xs text-muted-foreground">{formatBrokerAccount(order.broker_name, order.broker_label)}</div></TableCell>
+                <TableCell><div className="text-foreground">{order.strategy_name || "—"}</div><div className="text-xs text-muted-foreground"><BrokerLabel broker={order.broker_name} account={order.broker_label} /></div></TableCell>
                 <TableCell><Badge variant="outline" className={order.side === "BUY" ? "border-success/30 text-success" : "border-loss/30 text-loss"}>{order.side || "—"}</Badge><div className="mt-1 text-xs text-muted-foreground">{order.order_type} · {order.product_type}</div></TableCell>
                 <TableCell className="text-right text-foreground">{formatNumber(order.quantity, { maximumFractionDigits: 0 })}</TableCell>
                 <TableCell className="text-right text-foreground">{formatNumber(order.filled_quantity, { maximumFractionDigits: 0 })} / {formatNumber(order.quantity, { maximumFractionDigits: 0 })}</TableCell>

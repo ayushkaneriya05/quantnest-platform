@@ -92,6 +92,7 @@ def service_payload(run):
     """Send recent context within the transport budget; older turns stay searchable."""
     from django.conf import settings
     from django.core import signing
+
     from .tool_registry import compact_evidence, tool_definitions
 
     history, size = [], 0

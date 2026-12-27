@@ -190,25 +190,33 @@ export function useWebSocket() {
     const missing = normalized.filter((symbol) => !fetchingPrices.has(symbol));
     for (let start = 0; start < missing.length; start += 1000) {
       const batch = missing.slice(start, start + 1000);
-      const request = api.post("/market/quotes/", { symbols: batch }).then(({ data }) => {
-        quoteStore.updateQuotes(data, { immediate: true });
-        batch.forEach((symbol) => {
-          const tick = quoteStore.getQuote(symbol);
-          if (tick) notifySymbolSubscribers(symbol, tick);
+      const request = api
+        .post("/market/quotes/", { symbols: batch })
+        .then(({ data }) => {
+          quoteStore.updateQuotes(data, { immediate: true });
+          batch.forEach((symbol) => {
+            const tick = quoteStore.getQuote(symbol);
+            if (tick) notifySymbolSubscribers(symbol, tick);
+          });
+          return quoteStore.getAllQuotes();
+        })
+        .finally(() => {
+          batch.forEach((symbol) => {
+            if (fetchingPrices.get(symbol) === request) fetchingPrices.delete(symbol);
+          });
         });
-        return quoteStore.getAllQuotes();
-      });
-      batch.forEach((symbol) =>
-        fetchingPrices.set(
-          symbol,
-          request
-            .then((quotes) => quotes[symbol] ?? null)
-            .finally(() => fetchingPrices.delete(symbol)),
-        ),
-      );
+      // Prevent unhandledrejection if a batch fails while no consumer awaits every symbol.
+      request.catch(() => {});
+      batch.forEach((symbol) => fetchingPrices.set(symbol, request));
     }
+    const pending = normalized.map((symbol) => [symbol, fetchingPrices.get(symbol)]);
     return Object.fromEntries(
-      await Promise.all(normalized.map(async (symbol) => [symbol, await fetchingPrices.get(symbol)])),
+      await Promise.all(
+        pending.map(async ([symbol, promise]) => {
+          const quotes = promise ? await promise : quoteStore.getAllQuotes();
+          return [symbol, quotes?.[symbol] ?? null];
+        }),
+      ),
     );
   }, []);
 

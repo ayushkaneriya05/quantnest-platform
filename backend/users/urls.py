@@ -1,17 +1,27 @@
 from django.urls import path
 
 from .auth_views import (
-    ActiveSessionsView, BackupCodeVerifyView, ConfirmEmailAPIView, CSRFTokenView,
-    CustomLogoutView, CustomPasswordChangeView, CustomPasswordResetConfirmView,
-    CustomPasswordResetView, CustomRegisterView, CustomTokenRefreshView,
-    LogoutAllView, RevokeSessionView, TwoFactorVerifyView, TwoStepLoginView,
+    ActiveSessionsView,
+    BackupCodeVerifyView,
+    ConfirmEmailAPIView,
+    CSRFTokenView,
+    CustomLogoutView,
+    CustomPasswordChangeView,
+    CustomPasswordResetConfirmView,
+    CustomPasswordResetView,
+    CustomRegisterView,
+    CustomTokenRefreshView,
+    LogoutAllView,
+    RevokeSessionView,
+    TwoFactorVerifyView,
+    TwoStepLoginView,
 )
-from .google_auth import GoogleCallbackView, GoogleCompleteView, GoogleStartView
 from .avatar import AvatarView
+from .google_auth import GoogleCallbackView, GoogleCompleteView, GoogleStartView
 from .views import (
-    AccountPreflightView,
     AccountDeactivateView,
     AccountDeleteView,
+    AccountPreflightView,
     BackupCodesListView,
     BackupCodesRegenerateView,
     DeleteAvatarView,

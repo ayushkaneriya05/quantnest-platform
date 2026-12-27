@@ -4,7 +4,6 @@ import { Link } from "react-router-dom";
 import { Card, CardContent } from "@/shared/components/ui/card";
 import { Badge } from "@/shared/components/ui/badge";
 import { Button } from "@/shared/components/ui/button";
-import { usePaperTradingUpdate } from "@/shared/hooks/usePaperTradingWebSocket";
 import { useNotifications } from "@/shared/hooks/useNotifications";
 import { paperApi } from "@/shared/services/paperApi";
 import { formatCurrency, formatNumber } from "@/shared/utils/formatters";
@@ -16,7 +15,6 @@ export default function PaperPortfolioOverview({ account, refreshKey = 0 }) {
   const [snapshot, setSummary] = useState(null);
   const summary = useLivePositionSummary(snapshot?.accountId === account?.id ? snapshot?.data : null);
   const { notify } = useNotifications();
-  const lastMessage = usePaperTradingUpdate();
   useEffect(() => {
     const controller = new AbortController();
     if (!account?.id) return undefined;
@@ -24,9 +22,9 @@ export default function PaperPortfolioOverview({ account, refreshKey = 0 }) {
       paperApi.getPositionsSummary({ account_id: account.id }, controller.signal)
         .then(response => { if (!controller.signal.aborted) setSummary({ accountId: account.id, data: response.data }); })
         .catch(error => { if (!controller.signal.aborted) notify.error(getApiErrorMessage(error, "Failed to load Paper positions")); });
-    }, lastMessage ? 150 : 0);
+    }, 0);
     return () => { clearTimeout(timer); controller.abort(); };
-  }, [account?.id, refreshKey, lastMessage, notify]);
+  }, [account?.id, refreshKey, notify]);
   if (!account) return <Card><CardContent className="space-y-3 py-12 text-center">
     <p>No Paper deployments yet</p><p className="text-sm text-muted-foreground">Start a session from My Strategies after funding your Paper wallet.</p>
     <Button asChild><Link to="/strategies">Go to My Strategies</Link></Button>

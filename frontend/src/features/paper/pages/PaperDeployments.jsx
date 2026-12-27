@@ -17,7 +17,7 @@ import { useStableCallback } from "@/shared/hooks/useStableCallback";
 import { useNotifications } from "@/shared/hooks/useNotifications";
 import { useSetPageActions } from "@/shared/hooks/useSetPageActions";
 import { usePageTitle } from "@/shared/hooks/use-page-title";
-import { usePaperTradingUpdate, usePaperTradingWebSocket } from "@/shared/hooks/usePaperTradingWebSocket";
+import { usePaperRefresh } from "@/shared/hooks/useExecutionStream";
 import { paperApi } from "@/shared/services/paperApi";
 import { formatCurrency, formatDateTime } from "@/shared/utils/formatters";
 import { getApiErrorMessage } from "@/shared/utils/apiErrors";
@@ -44,9 +44,6 @@ export default function PaperDeployments() {
   const [versionSession, setVersionSession] = useState(null);
   const [costSession, setCostSession] = useState(null);
   usePageTitle({ title: "Paper deployments", subtitle: "Manage strategy sessions, capital and deployed versions" });
-  const wsState = usePaperTradingWebSocket();
-  const isPaperConnected = Boolean(wsState?.isConnected ?? true);
-  const lastMessage = usePaperTradingUpdate();
   const { page, pageSize, setPage, setPageSize, accept } = usePagination(status, "deployments");
 
   const loadData = useStableCallback(async () => {
@@ -67,11 +64,7 @@ export default function PaperDeployments() {
     }
   });
   useEffect(() => { loadData(); const guard = request; return () => { guard.current++; }; }, [loadData, page, pageSize, status]);
-  useEffect(() => {
-    if (!lastMessage) return undefined;
-    const timer = setTimeout(loadData, 150);
-    return () => clearTimeout(timer);
-  }, [lastMessage, loadData]);
+  const { isConnected: isPaperConnected } = usePaperRefresh(loadData);
 
   const refresh = useStableCallback(async () => {
     await loadData();

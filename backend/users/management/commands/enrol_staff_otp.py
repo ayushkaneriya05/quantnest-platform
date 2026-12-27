@@ -1,6 +1,7 @@
-from users.models import User
 from django.core.management.base import BaseCommand, CommandError
 from django_otp.plugins.otp_totp.models import TOTPDevice
+
+from users.models import User
 
 
 class Command(BaseCommand):

@@ -1,3 +1,4 @@
+import { BrokerLabel } from "@/shared/components/BrokerLogo";
 import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { AlertTriangle, RefreshCw, X } from "lucide-react";
@@ -6,7 +7,6 @@ import { brokersApi, startBrokerConnection } from "@/shared/services/brokersApi"
 import { usePlatform } from "@/shared/context/platform";
 import { useNotifications } from "@/shared/hooks/useNotifications";
 import { getApiErrorMessage } from "@/shared/utils/apiErrors";
-import { formatBrokerAccount } from "@/shared/utils/formatters";
 
 export default function BrokerAuthBanner() {
   const { executionScopes, loading: platformLoading } = usePlatform();
@@ -65,7 +65,7 @@ export default function BrokerAuthBanner() {
       <div className="flex items-center gap-2">
         <AlertTriangle className="h-4 w-4 shrink-0 text-warning" />
         <span>
-          <strong>{formatBrokerAccount(primary.broker_name, primary.label)}</strong>
+          <strong><BrokerLabel broker={primary.broker_name} account={primary.label} /></strong>
           {expiredBrokers.length > 1 ? ` (+${expiredBrokers.length - 1} more)` : ""} session expired — reconnect to resume live orders.
         </span>
       </div>

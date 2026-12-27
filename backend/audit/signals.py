@@ -1,6 +1,11 @@
 """Watch configuration fields only. Order, position and tick updates are excluded."""
-from django.db.models.signals import pre_save, post_save, pre_delete, post_delete
-from .services import AuditService, SAFE_FIELDS
+from brokers.models import BrokerCredential
+from django.db.models.signals import post_delete, post_save, pre_delete, pre_save
+from live_trading.models import LiveStrategyAllocation, TradingSession
+from paper_trading.models import CapitalAllocation, PaperAccount, PaperTradingSession
+from strategies.models import Strategy
+
+from .services import SAFE_FIELDS, AuditService
 
 
 def before_save(sender, instance, update_fields=None, raw=False, **kwargs):
@@ -53,11 +58,6 @@ def after_delete(sender, instance, **kwargs):
     action = "DEALLOCATE" if sender.__name__ in {"CapitalAllocation", "LiveStrategyAllocation"} else "DELETE"
     AuditService.log_action(owner, action, instance, old_value=AuditService.snapshot_instance(instance))
 
-
-from brokers.models import BrokerCredential
-from strategies.models import Strategy
-from paper_trading.models import CapitalAllocation, PaperAccount, PaperTradingSession
-from live_trading.models import LiveStrategyAllocation, TradingSession
 
 for model in (Strategy, BrokerCredential, CapitalAllocation, PaperAccount, PaperTradingSession, LiveStrategyAllocation, TradingSession):
     pre_save.connect(before_save, sender=model, dispatch_uid=f"audit:{model._meta.label}:before")

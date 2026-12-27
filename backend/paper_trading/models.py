@@ -3,21 +3,19 @@ Paper Trading Models
 
 Simulates live trading with virtual money for strategy testing.
 """
-from django.db import models
-from django.db.models.functions import Coalesce, Greatest
-from django.conf import settings
-from django.utils import timezone
-from common.list_filters import day_bounds
-from common.models import BaseTimestampModel
-from common.enums import (
-    Side, OrderType, OrderStatus, ProductType,
-    TransactionType, ExecutionSessionStatus
-)
+import uuid
 from decimal import Decimal
 from typing import Any, ClassVar
-from execution.order_reports import ACTIVE
+
+from common.enums import ExecutionSessionStatus, OrderStatus, OrderType, ProductType, Side, TransactionType
+from common.list_filters import day_bounds
+from common.models import BaseTimestampModel
+from django.conf import settings
+from django.db import models
+from django.db.models.functions import Coalesce, Greatest
+from django.utils import timezone
 from execution.models import RouteOwnership
-import uuid
+from execution.order_reports import ACTIVE
 
 
 class Portfolio(BaseTimestampModel):
@@ -31,9 +29,9 @@ class Portfolio(BaseTimestampModel):
         on_delete=models.CASCADE,
         related_name='portfolio'
     )
-    
+
     name = models.CharField(max_length=100, default='Primary Portfolio')
-    
+
     # Capital
     initial_capital = models.DecimalField(
         max_digits=15, decimal_places=2, default=Decimal('0'),
@@ -44,7 +42,7 @@ class Portfolio(BaseTimestampModel):
         help_text="Current available capital"
     )
     is_active = models.BooleanField(default=True)
-    
+
     class Meta:
         db_table = 'portfolio'
         verbose_name = 'Portfolio'
@@ -56,9 +54,8 @@ class Portfolio(BaseTimestampModel):
     def summary_metrics(self) -> dict[str, Decimal | int]:
         """Compute all portfolio summary metrics in minimal consolidated queries."""
         today_start, today_end = day_bounds(timezone.localdate())
-        account_balance = (
-            self.user.paper_accounts.aggregate(total=models.Sum("current_balance"))["total"] or Decimal("0")
-        )
+        accounts = PaperAccount.objects.filter(user_id=self.user_id)
+        account_balance = accounts.aggregate(total=models.Sum("current_balance"))["total"] or Decimal("0")
         allocated = (
             self.allocations.aggregate(total=models.Sum("allocated_amount"))["total"] or Decimal("0")
         )
@@ -78,13 +75,13 @@ class Portfolio(BaseTimestampModel):
                 filter=models.Q(exit_time__gte=today_start, exit_time__lt=today_end),
             ),
         )
-        from execution.models import SettlementPosting
         from common.enums import ExecutionMode, SettlementKind
+        from execution.models import SettlementPosting
 
         mtm = (
             SettlementPosting.objects.filter(
                 mode=ExecutionMode.PAPER,
-                account_id__in=self.user.paper_accounts.values("pk"),
+                account_id__in=accounts.values("pk"),
                 price__kind=SettlementKind.DAILY,
                 price__effective_at__gte=today_start,
                 price__effective_at__lt=today_end,
@@ -139,8 +136,8 @@ class Portfolio(BaseTimestampModel):
             exit_time__gte=today_start,
             exit_time__lt=today_end,
         ).aggregate(total=models.Sum(models.F('net_pnl') - models.F('settled_pnl')))['total'] or Decimal('0')
-        from execution.models import SettlementPosting
         from common.enums import ExecutionMode, SettlementKind
+        from execution.models import SettlementPosting
         mtm = SettlementPosting.objects.filter(
             mode=ExecutionMode.PAPER,
             account_id__in=self.user.paper_accounts.values('pk'),
@@ -185,7 +182,7 @@ class CapitalAllocation(BaseTimestampModel):
         related_name='paper_allocations',
         help_text='Pinned strategy version for this paper allocation'
     )
-    
+
     allocated_amount = models.DecimalField(
         max_digits=15, decimal_places=2, default=Decimal('0'),
         help_text="Capital assigned to this deployment"
@@ -210,21 +207,21 @@ class FundTransaction(BaseTimestampModel):
         on_delete=models.CASCADE,
         related_name='transactions'
     )
-    
+
     transaction_type = models.CharField(
         max_length=20,
         choices=TransactionType.choices
     )
-    
+
     amount = models.DecimalField(max_digits=15, decimal_places=2)
-    
+
     # Balance tracking
     balance_before = models.DecimalField(max_digits=15, decimal_places=2)
     balance_after = models.DecimalField(max_digits=15, decimal_places=2)
-    
+
     # Reference
     notes = models.TextField(blank=True)
-    
+
     class Meta:
         db_table = 'portfolio_transaction'
         verbose_name = 'Fund Transaction'
@@ -291,22 +288,22 @@ class PaperAccount(BaseTimestampModel):
         on_delete=models.CASCADE,
         related_name='paper_accounts'
     )
-    
+
     allocation = models.OneToOneField(
         'CapitalAllocation',
         on_delete=models.CASCADE,
         related_name='paper_account',
         help_text="Capital allocation this paper account was created from"
     )
-    
+
     objects: ClassVar[PaperAccountManager] = PaperAccountManager()  # pyright: ignore[reportIncompatibleVariableOverride]
 
     name = models.CharField(max_length=100, default='Paper Account')
-    
+
     # Capital
     initial_balance = models.DecimalField(max_digits=15, decimal_places=2, default=Decimal('100000'))
     current_balance = models.DecimalField(max_digits=15, decimal_places=2, default=Decimal('100000'))
-    
+
     class Meta:
         db_table = 'paper_account'
         verbose_name = 'Paper Account'
@@ -336,8 +333,8 @@ class PaperAccount(BaseTimestampModel):
             exit_time__gte=today_start,
             exit_time__lt=today_end,
         ).aggregate(value=models.Sum(models.F("net_pnl") - models.F("settled_pnl")))["value"] or Decimal("0")
-        from execution.models import SettlementPosting
         from common.enums import ExecutionMode, SettlementKind
+        from execution.models import SettlementPosting
         mtm = SettlementPosting.objects.filter(
             mode=ExecutionMode.PAPER,
             account_id=self.pk,
@@ -388,25 +385,25 @@ class PaperPosition(BaseTimestampModel, RouteOwnership):
         on_delete=models.CASCADE,
         related_name='paper_positions'
     )
-    
+
     # Position details
     side = models.CharField(max_length=10, choices=Side.choices)
     quantity = models.PositiveIntegerField()
     avg_price = models.DecimalField(max_digits=12, decimal_places=4)
     settled_pnl = models.DecimalField(max_digits=24, decimal_places=8, default=Decimal('0'))
-    
+
     # Current values
     current_price = models.DecimalField(max_digits=12, decimal_places=4, default=Decimal('0'))
     unrealized_pnl = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0'))
-    
-    
+
+
     # Margin
     margin_blocked = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0'))
-    
+
     # Timestamps
     opened_at = models.DateTimeField(default=timezone.now)
     last_updated = models.DateTimeField(auto_now=True)
-    
+
     class Meta:
         db_table = 'paper_position'
         verbose_name = 'Paper Position'
@@ -451,34 +448,34 @@ class PaperOrder(BaseTimestampModel, RouteOwnership):
     )
     reason = models.CharField(max_length=255, blank=True)
     request_id = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
-    
+
     # Order details
     order_type = models.CharField(max_length=20, choices=OrderType.choices, default=OrderType.MARKET)
     product_type = models.CharField(max_length=10, choices=ProductType.choices, default=ProductType.INTRADAY)
     side = models.CharField(max_length=10, choices=Side.choices)
-    
+
     # Quantity & Price
     quantity = models.PositiveIntegerField()
     price = models.DecimalField(max_digits=12, decimal_places=4, null=True, blank=True)
     trigger_price = models.DecimalField(max_digits=12, decimal_places=4, null=True, blank=True)
-    
+
     # Execution
     filled_quantity = models.PositiveIntegerField(default=0)
     avg_fill_price = models.DecimalField(max_digits=12, decimal_places=4, null=True, blank=True)
     slippage_pct_applied = models.DecimalField(max_digits=7, decimal_places=4, default=Decimal('0'))
     slippage_amount = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0'))
-    
+
     # Status
     status = models.CharField(max_length=20, choices=OrderStatus.choices, default=OrderStatus.PENDING)
     rejection_reason = models.TextField(blank=True)
-    
+
     # Timestamps
     placed_at = models.DateTimeField(auto_now_add=True)
     executed_at = models.DateTimeField(null=True, blank=True)
-    
+
     # Reference
     order_tag = models.CharField(max_length=50, blank=True)
-    
+
     class Meta:
         db_table = 'paper_order'
         verbose_name = 'Paper Order'
@@ -526,11 +523,11 @@ class PaperTrade(BaseTimestampModel, RouteOwnership):
         on_delete=models.CASCADE,
         related_name='paper_trades'
     )
-    
+
     # Trade details
     side = models.CharField(max_length=10, choices=Side.choices)
     quantity = models.PositiveIntegerField()
-    
+
     # Entry
     entry_price = models.DecimalField(max_digits=12, decimal_places=4)
     entry_time = models.DateTimeField()
@@ -540,7 +537,7 @@ class PaperTrade(BaseTimestampModel, RouteOwnership):
         null=True,
         related_name='entry_trades'
     )
-    
+
     # Exit
     exit_price = models.DecimalField(max_digits=12, decimal_places=4)
     exit_time = models.DateTimeField()
@@ -551,7 +548,7 @@ class PaperTrade(BaseTimestampModel, RouteOwnership):
         related_name='exit_trades'
     )
     exit_reason = models.TextField(blank=True)
-    
+
     # P&L
     gross_pnl = models.DecimalField(max_digits=12, decimal_places=2)
     net_pnl = models.DecimalField(max_digits=12, decimal_places=2)
@@ -560,10 +557,10 @@ class PaperTrade(BaseTimestampModel, RouteOwnership):
     brokerage = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0'))
     taxes = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0'))
     charges_json = models.JSONField(default=dict, blank=True)
-    
+
     # Duration
     holding_duration_seconds = models.PositiveIntegerField(default=0)
-    
+
     class Meta:
         db_table = 'paper_trade'
         verbose_name = 'Paper Trade'

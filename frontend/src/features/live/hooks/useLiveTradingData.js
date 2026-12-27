@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useLiveTradingWebSocket } from "@/shared/hooks/useLiveTradingWebSocket";
+import { useExecutionStream } from "@/shared/hooks/useExecutionStream";
 import { useStableCallback } from "@/shared/hooks/useStableCallback";
 import { usePagination, useQueryState } from "@/shared/hooks/usePagination";
 import { liveTradingApi } from "@/shared/services/liveTradingApi";
@@ -95,7 +95,7 @@ export function useLiveTradingData({ includePortfolio = false, activeTab = "port
     return () => pending[kind]?.abort();
   }, [fetchPage, activeTab, sessionStatus, includePortfolio, positionPages.page, positionPages.pageSize, orderPages.page, orderPages.pageSize, tradePages.page, tradePages.pageSize, sessionPages.page, sessionPages.pageSize, positionAllocation, orderAllocation, orderStatus, tradeAllocation]);
   const liveUpdate = useCallback(() => { clearTimeout(timer.current); timer.current = setTimeout(() => loadData(false), 200); }, [loadData]);
-  const { isConnected } = useLiveTradingWebSocket(liveUpdate);
+  const { isConnected } = useExecutionStream("live", liveUpdate);
   const refresh = useCallback(() => { setRefreshing(true); return loadData(false); }, [loadData]);
   return {
     summary: { ...liveSummary, day_pnl: Number(summary.realized_today || 0) + Number(liveSummary.unrealized_pnl || 0),

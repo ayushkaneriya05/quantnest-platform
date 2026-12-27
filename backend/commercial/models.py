@@ -1,4 +1,5 @@
 import uuid
+
 from django.conf import settings
 from django.db import models
 from django.db.models import Q
@@ -20,6 +21,7 @@ class CatalogRevision(models.Model):
 
     def clean(self):
         from django.core.exceptions import ValidationError
+
         from .catalog import validate_catalog_specification
         validate_catalog_specification(self.specification, self.revision)
         if self.pk:

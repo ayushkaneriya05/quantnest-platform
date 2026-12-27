@@ -1,16 +1,15 @@
 """Back up PostgreSQL (logical pg_dump or online physical pg_basebackup) and media to an encrypted archive."""
 import argparse
-from datetime import datetime, timezone
 import hashlib
 import json
 import os
-from pathlib import Path
 import shutil
-import subprocess
 import tarfile
 import tempfile
+from datetime import UTC, datetime
+from pathlib import Path
 
-from compose_config import DEPLOYMENT_MODES, compose_command, running_application_services
+from compose_config import DEPLOYMENT_MODES, compose_command, run_tool, running_application_services
 
 
 def file_hash(path):
@@ -28,7 +27,7 @@ def create(root, directory, recipients, mode, *, backup_type='logical'):
                 f'Stop application services before logical backup (or pass --backup-type basebackup for online backup): {", ".join(running)}'
             )
     directory.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
+    stamp = datetime.now(UTC).strftime('%Y%m%dT%H%M%S%fZ')
     destination = directory / f'quantnest-{mode}-{backup_type}-{stamp}.tar.age'
     with tempfile.TemporaryDirectory(prefix='qn-backup-', dir=directory) as temporary:
         folder = Path(temporary)
@@ -47,12 +46,12 @@ def create(root, directory, recipients, mode, *, backup_type='logical'):
                 'exec pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --format=custom --no-owner --no-privileges',
             )
         with db_artifact.open('wb') as stream:
-            subprocess.run(command, cwd=root, stdout=stream, check=True)
+            run_tool(command, cwd=root, stdout=stream, check=True)
         # A one-shot container mounts media without starting the API server.
         command = compose_command(root, mode, 'run', '--rm', '--no-deps', '-T', 'api',
             'tar', '-C', '/opt/quantnest/backend/media', '-cf', '-', '.')
         with media.open('wb') as stream:
-            subprocess.run(command, cwd=root, stdout=stream, check=True)
+            run_tool(command, cwd=root, stdout=stream, check=True)
         manifest = {
             'format': 4,
             'mode': mode,
@@ -71,7 +70,7 @@ def create(root, directory, recipients, mode, *, backup_type='logical'):
         for recipient in recipients:
             command += ['--recipient', recipient]
         command.append(str(archive))
-        subprocess.run(command, check=True)
+        run_tool(command, check=True)
         os.chmod(partial, 0o600)
         os.replace(partial, destination)
     destination.with_suffix('.age.sha256').write_text(file_hash(destination) + '\n', encoding='ascii')

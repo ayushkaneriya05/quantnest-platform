@@ -11,11 +11,11 @@ import os
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Protocol, TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 if TYPE_CHECKING:
-    from google.genai.interactions import Interaction, InteractionSSEEvent
     from google.genai._gaos.utils.eventstreaming import AsyncStream
+    from google.genai.interactions import Interaction, InteractionSSEEvent
 
 import httpx
 

@@ -7,9 +7,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from decimal import Decimal, ROUND_DOWN
+from decimal import ROUND_DOWN, Decimal
 
 from common.enums import ExecutionMode, InstrumentType, OrderIntent, OrderStatus, OrderType, ProductType, Side
+
 from execution.order_reports import ACTIVE as ACTIVE_STATUSES
 
 ZERO = Decimal('0')
@@ -17,6 +18,12 @@ MONEY = Decimal('0.01')
 DAILY_SQUARE_OFF = 'Daily square-off'
 UnitKey = tuple[str, int, str, str]  # mode, session, stable route, stable leg
 AccountKey = tuple[str, int]  # mode, paper/terminal account or broker credential
+
+
+def key_text(key: AccountKey | UnitKey) -> str:
+    """Keep routing and generated order IDs stable across a JSON checkpoint round trip."""
+    # TextChoices compare equal to their database strings but have a different repr.
+    return repr((str(key[0]), *key[1:]))
 
 
 def route_key(mode: str, session: int, watch: dict) -> UnitKey:

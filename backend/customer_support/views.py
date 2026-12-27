@@ -1,5 +1,8 @@
 import logging
 from typing import Any, cast
+
+from commercial.usage import reject_request
+from common.pagination import StandardPagination
 from django.db import transaction
 from rest_framework import viewsets
 from rest_framework.decorators import action
@@ -7,12 +10,11 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.throttling import AnonRateThrottle, UserRateThrottle
 from rest_framework.views import APIView
-from common.pagination import StandardPagination
-from commercial.usage import reject_request
-from .models import Ticket, Reply
-from .serializers import TicketSerializer, ReplyInput
-from .services import queue_ticket_acknowledgement
+
 from .integrations import require_form_verification
+from .models import Reply, Ticket
+from .serializers import ReplyInput, TicketSerializer
+from .services import queue_ticket_acknowledgement
 
 
 class EnquiryView(APIView):

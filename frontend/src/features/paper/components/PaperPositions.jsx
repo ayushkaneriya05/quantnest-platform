@@ -13,8 +13,6 @@ import { getApiErrorMessage } from "@/shared/utils/apiErrors";
 import { useNotifications } from "@/shared/hooks/useNotifications";
 import { formatCurrency, formatNumber } from "@/shared/utils/formatters";
 import { useLivePositionSummary, usePaperPositionsPnL } from "@/shared/hooks/useLivePositionsPnL";
-import { usePaperTradingUpdate } from "@/shared/hooks/usePaperTradingWebSocket";
-
 
 export default function PaperPositions({ selectedAccountId, refreshKey = 0 }) {
   const fetchPositions = useStableCallback(async () => {
@@ -33,7 +31,6 @@ export default function PaperPositions({ selectedAccountId, refreshKey = 0 }) {
   });
 
   const { notify } = useNotifications();
-  const lastMessage = usePaperTradingUpdate();
   const [positions, setPositions] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -46,9 +43,6 @@ export default function PaperPositions({ selectedAccountId, refreshKey = 0 }) {
     setPositions([]); setSummary({});
     const guard = request; return () => { guard.current++; };
   }, [selectedAccountId]);
-  const refreshTimerRef = useRef(null);
-
-
 
   useEffect(() => {
     fetchPositions();
@@ -57,15 +51,8 @@ export default function PaperPositions({ selectedAccountId, refreshKey = 0 }) {
     return () => {
       guard.current++;
       clearInterval(interval);
-      if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
     };
   }, [fetchPositions, page, pageSize, selectedAccountId, refreshKey]);
-
-  useEffect(() => {
-    if (!lastMessage || !["POSITION_UPDATE", "RECONNECTED"].includes(lastMessage.event_type)) return;
-    if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
-    refreshTimerRef.current = setTimeout(fetchPositions, 150);
-  }, [lastMessage, fetchPositions]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -73,7 +60,7 @@ export default function PaperPositions({ selectedAccountId, refreshKey = 0 }) {
       .then(response => { if (!controller.signal.aborted) setSummary(response.data); })
       .catch(error => { if (!controller.signal.aborted) notify.error(getApiErrorMessage(error, "Could not load summary.")); });
     return () => controller.abort();
-  }, [selectedAccountId, refreshKey, lastMessage, notify]);
+  }, [selectedAccountId, refreshKey, notify]);
   const { livePnLByPositionId } = usePaperPositionsPnL(positions);
   const totalValue = Number(summary.current_value || 0);
   const totalUnrealizedPnl = Number(summary.unrealized_pnl || 0);

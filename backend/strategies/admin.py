@@ -1,5 +1,6 @@
 from django.contrib import admin
-from .models import Strategy, StrategyVersion, StrategyTag
+
+from .models import Strategy, StrategyTag, StrategyVersion
 
 
 @admin.register(StrategyTag)

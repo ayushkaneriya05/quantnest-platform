@@ -73,11 +73,11 @@ signed Private distribution/installers and their host dependency lockfiles have
 been removed. This edits repository tooling only; it does not delete existing cloud
 resources, operator Terraform state or backups.
 
-Two Redis services remain. `redis` is persistent and does not evict queue/coordination
-data. `redis-cache` holds disposable research data and may evict it. The old separate
-`redis-runtime` service and synchronous fsync policy are removed: financial execution
-recovery is backed by PostgreSQL. See [shared components](shared/README.md) for each
-service, network, mount, memory limit and command option.
+Three Redis services separate Celery persistence, runtime coordination and disposable
+caches. `redis-runtime` uses no disk persistence or eviction. This keeps queue
+persistence and cache evictions out of lease renewal. PostgreSQL stores durable
+commands, financial state and recovery checkpoints. See [shared components](shared/README.md)
+for each service, network, mount, memory limit and command option.
 
 ## Prerequisites
 

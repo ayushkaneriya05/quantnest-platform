@@ -1,7 +1,8 @@
+from common.enums import ActivityResource
+from common.models import BaseTimestampModel
 from django.conf import settings
 from django.db import models
-from common.models import BaseTimestampModel
-from common.enums import ActivityResource
+
 
 class AuditLog(BaseTimestampModel):
     user_id: int | None

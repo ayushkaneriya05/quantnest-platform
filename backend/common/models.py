@@ -3,6 +3,7 @@ Common app - base models for QuantNest Algo Trading Platform.
 """
 from collections.abc import Callable
 from typing import TYPE_CHECKING
+
 from django.db import models
 
 from common.enums import Exchange, FyersSegment, Timezone

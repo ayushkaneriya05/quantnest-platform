@@ -6,6 +6,7 @@ from typing import cast
 from zoneinfo import ZoneInfo
 
 from common.redis import runtime_redis
+
 from .contracts import ProviderError
 from .registry import get_market_data_provider
 
@@ -45,7 +46,7 @@ def acquire_data_request(adapter, *, wait_seconds=5):
         if delay < 0:
             raise ProviderError("The market-data account's daily request budget is exhausted.")
         # Add bounded jitter (5-25ms) to prevent synchronized thundering-herd retries across workers.
-        jitter_s = random.uniform(0.005, 0.025)
+        jitter_s = random.uniform(0.005, 0.025)  # noqa: S311 - retry jitter only
         sleep_s = (delay / 1000.0) + jitter_s
         if time.monotonic() + sleep_s > deadline:
             raise ProviderError("Market-data requests are busy; retry shortly.")

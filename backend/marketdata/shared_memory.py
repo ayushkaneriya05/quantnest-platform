@@ -6,18 +6,18 @@ when idle. Publication metadata is bracketed by an even/odd seqlock counter.
 """
 from __future__ import annotations
 
-from collections import OrderedDict
-from dataclasses import dataclass
 import hashlib
 import logging
-from math import isfinite
 import mmap
 import os
-from pathlib import Path
 import struct
 import tempfile
 import threading
 import time
+from collections import OrderedDict
+from dataclasses import dataclass
+from math import isfinite
+from pathlib import Path
 
 import numpy as np
 from common.enums import CandleTimeframe
@@ -36,6 +36,12 @@ TICK_COLUMNS = 5  # sequence, event epoch, receive epoch, price, volume delta
 #   48..55: history_rev (int64)
 #   56..63: generation (int64)
 #   64..71: last_price (float64)
+#   72..79: stream identity, preserved on resize (zero for older files)
+#   80..87: final sequence before the most recent feed disconnect
+_STREAM_ID = struct.Struct("<Q")
+_GAP_SEQUENCE = struct.Struct("<Q")
+# Read only the seqlock, sequence, history revision, generation and gap boundary.
+_OBSERVATION_HEADER = struct.Struct("<Q8xq8xqq16xQ")
 _CAP_STRUCT = struct.Struct("<qq")
 _SEQLOCK_STRUCT = struct.Struct("<Q")
 _HDR_STRUCT = struct.Struct("<Qqqqqqd")
@@ -71,10 +77,10 @@ class MarketSnapshot:
 class SharedMemoryManager:
     """Single-writer / lock-free multi-reader mmap ring buffer (v5 Seqlock)."""
 
-    def __init__(self, symbol: str, timeframe: str, max_size: int = 10000, create: bool = False):
+    def __init__(self, symbol: str, timeframe: str, max_size: int = 10000, create: bool = False, *, reset=False):
         self.symbol = symbol
         self.timeframe = timeframe
-        self._writable = bool(create)
+        self._writable = create or reset
         self._thread_lock = threading.RLock()
         self.clock_skew_warnings = 0
         self._last_skew_log = 0.0
@@ -90,34 +96,19 @@ class SharedMemoryManager:
         self.path = directory / f"market-v5-{identity}.mmap"
 
         try:
-            if create:
-                descriptor = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
-                self._file = os.fdopen(descriptor, "r+b")
-                size = os.fstat(self._file.fileno()).st_size
-                if not size:
-                    capacity = max(2, int(max_size))
-                    tick_capacity = (
-                        max(1024, int(os.environ.get("MARKET_TICK_CAPACITY", "32768")))
-                        if timeframe == CandleTimeframe.M1
-                        else 0
-                    )
-                    size = HEADER + capacity * 6 * 8 + tick_capacity * TICK_COLUMNS * 8
-                    self._file.truncate(size)
-                    self._file.seek(0)
-                    self._file.write(_CAP_STRUCT.pack(capacity, tick_capacity))
-                    self._file.flush()
-                self._map = mmap.mmap(self._file.fileno(), size, access=mmap.ACCESS_WRITE)
-            else:
-                self._file = open(self.path, "rb")
-                size = os.fstat(self._file.fileno()).st_size
-                if size < HEADER:
-                    raise FileNotFoundError(self.path)
-                self._map = mmap.mmap(self._file.fileno(), size, access=mmap.ACCESS_READ)
-
+            if self._writable:
+                self._prepare_file(max_size, reset)
+            self._file = self.path.open("r+b" if self._writable else "rb")
             stat = os.fstat(self._file.fileno())
+            size = stat.st_size
+            if size < HEADER:
+                raise FileNotFoundError(self.path)
+            access = mmap.ACCESS_WRITE if self._writable else mmap.ACCESS_READ
+            self._map = mmap.mmap(self._file.fileno(), size, access=access)
             self._ino = stat.st_ino
             self._file_size = size
             self.max_size, self.tick_capacity = _CAP_STRUCT.unpack_from(self._map, 0)
+            self.stream_id = _STREAM_ID.unpack_from(self._map, 72)[0]
             expected_size = HEADER + self.max_size * 48 + self.tick_capacity * TICK_COLUMNS * 8
             if self.max_size < 2 or size != expected_size:
                 raise ValueError("Invalid market buffer header")
@@ -129,12 +120,39 @@ class SharedMemoryManager:
                 buffer=self._map,
                 offset=HEADER + self.max_size * 48,
             )
-            if not create:
+            if not self._writable:
                 self.array.setflags(write=False)
                 self.ticks.setflags(write=False)
         except Exception:
             self.close()
             raise
+
+    def _prepare_file(self, capacity: int, reset: bool) -> None:
+        """Only the exclusive writer may replace a stream interrupted mid-write."""
+        if not reset and self.path.exists():
+            with self.path.open("rb") as current:
+                header = current.read(HEADER)
+            if len(header) == HEADER and not (_SEQLOCK_STRUCT.unpack_from(header, 16)[0] & 1):
+                return
+            logger.warning("Replacing interrupted market buffer for %s %s", self.symbol, self.timeframe)
+
+        capacity = max(2, int(capacity))
+        ticks = 0
+        if self.timeframe == CandleTimeframe.M1:
+            ticks = max(1024, int(os.environ.get("MARKET_TICK_CAPACITY", "32768")))
+        # Publish the new identity, header and storage together. If replacement
+        # fails, the old file is still available to existing readers.
+        stream_id = time.time_ns() // 1000
+        temp = tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False)
+        try:
+            with temp:
+                temp.write(_CAP_STRUCT.pack(capacity, ticks))
+                temp.write(_HDR_STRUCT.pack(0, 0, 0, 0, 0, stream_id, 0.0))
+                temp.write(_STREAM_ID.pack(stream_id))
+                temp.truncate(HEADER + capacity * 48 + ticks * TICK_COLUMNS * 8)
+            os.replace(temp.name, self.path)
+        finally:
+            Path(temp.name).unlink(missing_ok=True)
 
     def _require_map(self) -> mmap.mmap:
         buf = self._map
@@ -183,7 +201,8 @@ class SharedMemoryManager:
 
     @property
     def source_gap(self) -> int:
-        return self._read_header()[5]
+        """Gaps since creation. A fresh buffer has no interrupted minute."""
+        return self._read_header()[5] - self.stream_id
 
     def mark_gap(self) -> None:
         with self._thread_lock:
@@ -191,6 +210,7 @@ class SharedMemoryManager:
             _, head, seq, _, rev, gen, price = _HDR_STRUCT.unpack_from(buf, 16)
             end_seq = self._begin_write()
             try:
+                _GAP_SEQUENCE.pack_into(buf, 80, seq)
                 self._write_meta(
                     head_idx=head,
                     sequence=seq,
@@ -337,13 +357,13 @@ class SharedMemoryManager:
             spins += 1
             _seqlock_backoff(spins)
 
-    def read_observations(self, after_sequence: int, limit: int) -> tuple[np.ndarray, bool, int, int]:
-        """Lock-free seqlock tick read: zero syscalls and zero allocations when idle."""
+    def read_observations(self, after_sequence: int, limit: int) -> tuple[np.ndarray, bool, int, int, int]:
+        """Read rows, loss flag, revision, generation and pre-disconnect cursor atomically."""
         buf = self._require_map()
         cap = self.tick_capacity
         spins = 0
         while True:
-            s1, _, latest, _, rev, gen, _ = _HDR_STRUCT.unpack_from(buf, 16)
+            s1, latest, rev, gen, gap = _OBSERVATION_HEADER.unpack_from(buf, 16)
             if s1 & 1:
                 spins += 1
                 _seqlock_backoff(spins)
@@ -351,7 +371,7 @@ class SharedMemoryManager:
             # Zero-allocation idle fast path: nothing new since `after_sequence`.
             if latest == after_sequence:
                 if _SEQLOCK_STRUCT.unpack_from(buf, 16)[0] == s1:
-                    return _EMPTY_TICKS, False, rev, gen
+                    return _EMPTY_TICKS, False, rev, gen, gap
                 spins += 1
                 _seqlock_backoff(spins)
                 continue
@@ -372,16 +392,9 @@ class SharedMemoryManager:
                     out[:first_part] = self.ticks[start_idx:]
                     out[first_part:] = self.ticks[: count - first_part]
             if _SEQLOCK_STRUCT.unpack_from(buf, 16)[0] == s1:
-                return out, lost, rev, gen
+                return out, lost, rev, gen, gap
             spins += 1
             _seqlock_backoff(spins)
-
-    def get_latest_price(self) -> float | None:
-        """Read the latest observation price since connection atomically under seqlock."""
-        _, _, seq, recv_ms, _, _, price = self._read_header()
-        if not seq or not recv_ms:
-            return None
-        return float(price)
 
     def latest_tick(self) -> tuple[int, int, float] | None:
         """Atomically read (sequence, generation, price) in one seqlock epoch (zero TOCTOU)."""
@@ -459,6 +472,8 @@ class SharedMemoryManager:
                         new_ticks[:] = old_ticks
                     _SEQLOCK_STRUCT.pack_into(new_map, 16, 2)
                     _META_STRUCT.pack_into(new_map, 24, new_head, seq, recv_ms, rev + 1, gen + 1, price)
+                    _STREAM_ID.pack_into(new_map, 72, self.stream_id)
+                    _GAP_SEQUENCE.pack_into(new_map, 80, _GAP_SEQUENCE.unpack_from(buf, 80)[0])
                     del new_arr
                     if new_ticks is not None:
                         del new_ticks
@@ -513,47 +528,36 @@ class SharedMemoryManager:
             logger.debug("Deferred unlink for open shared-memory buffer %s", self.path)
 
 
-class _ReaderPool:
-    """Process-local bounded LRU cache of read-only SharedMemoryManager handles."""
+_readers: OrderedDict[str, SharedMemoryManager] = OrderedDict()
+_reader_lock = threading.Lock()
 
-    def __init__(self, max_entries: int = _READER_POOL_MAX):
-        self._max = max_entries
-        self._lock = threading.Lock()
-        self._pool: OrderedDict[tuple[str, str], SharedMemoryManager] = OrderedDict()
 
-    def get(self, symbol: str, timeframe: str = CandleTimeframe.M1) -> SharedMemoryManager | None:
-        key = (symbol, timeframe)
-        with self._lock:
-            mgr = self._pool.get(key)
-            if mgr is not None:
-                if not mgr._closed and not mgr.is_stale():
-                    self._pool.move_to_end(key)
-                    return mgr
-                self._pool.pop(key, None)
-                mgr.close()
+def latest_market_tick(symbol: str) -> tuple[int, int, float] | None:
+    """Return an observation for control requests. Workers own their readers separately."""
+    # Don't let an eviction close the mapping between lookup and reading the price.
+    with _reader_lock:
+        reader = _readers.get(symbol)
+        if reader is not None and reader.is_stale():
+            _readers.pop(symbol).close()
+            reader = None
+        if reader is None:
             try:
-                mgr = SharedMemoryManager(symbol, timeframe, create=False)
-            except (FileNotFoundError, ValueError):
-                return None
-            self._pool[key] = mgr
-            while len(self._pool) > self._max:
-                _, oldest = self._pool.popitem(last=False)
+                reader = SharedMemoryManager(symbol, CandleTimeframe.M1)
+            except ValueError as exc:
+                raise FileNotFoundError(symbol) from exc
+            _readers[symbol] = reader
+            if len(_readers) > _READER_POOL_MAX:
+                _, oldest = _readers.popitem(last=False)
                 oldest.close()
-            return mgr
-
-_READER_POOL = _ReaderPool()
-
-
-def get_pooled_reader(symbol: str, timeframe: str = CandleTimeframe.M1) -> SharedMemoryManager | None:
-    return _READER_POOL.get(symbol, timeframe)
+        else:
+            _readers.move_to_end(symbol)
+        return reader.latest_tick()
 
 
 def get_market_price(symbol: str) -> float | None:
-    """Read the latest local observation via pooled lock-free reader (zero open/mmap churn)."""
-    market = _READER_POOL.get(symbol, CandleTimeframe.M1)
-    if market is None:
-        return None
+    """Subscription planning can continue while the underlying is unavailable."""
     try:
-        return market.get_latest_price()
-    except (ValueError, OSError, TimeoutError):
+        tick = latest_market_tick(symbol)
+    except OSError:
         return None
+    return tick[2] if tick else None

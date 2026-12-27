@@ -7,10 +7,9 @@ import logging
 import time
 from decimal import Decimal
 
-from django.conf import settings
-
 from common.enums import ExecutionScope, ExecutionSessionStatus, OrderStatus, TerminalOrderStatus
-
+from django.conf import settings
+from django.db.models import Q
 
 logger = logging.getLogger(__name__)
 _versions = {}
@@ -21,8 +20,8 @@ _refresh_at = 0.0
 def market_requirements():
     global _refresh_at
     from instruments.models import Instrument
-    from live_trading.models import TradingSession, LivePosition, LiveOrder
-    from paper_trading.models import PaperTradingSession, PaperPosition, PaperOrder
+    from live_trading.models import LiveOrder, LivePosition, TradingSession
+    from paper_trading.models import PaperOrder, PaperPosition, PaperTradingSession
     from strategies.models import StrategyVersion
     from trading.models import Order, Position
 
@@ -37,15 +36,19 @@ def market_requirements():
             exposure.add(instrument)
             owned.setdefault((scope, account), {}).setdefault((route, leg), set()).add(instrument)
     exposure.update(Order.objects.filter(status=TerminalOrderStatus.OPEN).values_list('instrument_id', flat=True))
-    versions, retained = set(), {}
+    versions, running_versions, retained = set(), set(), {}
     for scope, model, owner in ((ExecutionScope.PAPER, PaperTradingSession, 'account_id'),
                                 (ExecutionScope.LIVE, TradingSession, 'allocation_id')):
         if scope in settings.EXECUTION_ENABLED_SCOPES:
-            for account, requested, applied in model.objects.exclude(status=ExecutionSessionStatus.STOPPED).values_list(
-                    owner, 'allocation__deployed_version_id', 'applied_version_id'):
+            exposed_accounts = {account for mode, account in owned if mode == scope and account is not None}
+            for account, requested, applied, status in model.objects.filter(
+                    ~Q(status=ExecutionSessionStatus.STOPPED) | Q(**{f'{owner}__in': exposed_accounts})).values_list(
+                    owner, 'allocation__deployed_version_id', 'applied_version_id', 'status'):
                 # Keep the committed version's signal data while a new version
                 # is warming, awaiting admission, or rejected by the owner.
                 versions.update((requested, applied))
+                if status != ExecutionSessionStatus.STOPPED:
+                    running_versions.update((requested, applied))
                 for version in (requested, applied):
                     for route, instruments in owned.get((scope, account), {}).items():
                         retained.setdefault(version, {}).setdefault(route, set()).update(instruments)
@@ -89,26 +92,31 @@ def market_requirements():
     for version, compiled in _versions.items():
         # Keep every eligible symbol subscribed for in-memory selection. Only
         # current/nearby or owned contracts need historical feature preparation.
-        for instrument in compiled.instruments.values():
-            requirements.setdefault(instrument.sym_ticker, {})
+        needs_candidates = version in running_versions
+        if needs_candidates:
+            for instrument in compiled.instruments.values():
+                requirements.setdefault(instrument.sym_ticker, {})
         for identity, binding in compiled.bindings.items():
             program = compiled.programs[identity]
+            owned_contracts = retained.get(version, {}).get(identity, ())
+            if not needs_candidates and not owned_contracts:
+                continue
             signal = compiled.instruments[binding['signal']].sym_ticker
             protected.add(signal)
             require(compiled, binding['signal'], program.for_source('signal'))
             if program.selection is None:
                 warm = {binding['trade']}
             else:
-                warm = set(retained.get(version, {}).get(identity, ()))
-                if signal not in observed:
-                    observed[signal] = get_market_price(signal)
-                spot = Decimal(str(observed[signal])) if observed[signal] is not None else Decimal('NaN')
-                try:
-                    warm.update(program.selection.warmup_candidates(spot, now.astimezone(program.calendar.zone).date()))
-                except ValueError:
-                    # No observed underlying/eligible strike: keep exposure
-                    # prepared, never substitute a stored close or other strike.
-                    pass
+                warm = set(owned_contracts)
+                if needs_candidates:
+                    if signal not in observed:
+                        observed[signal] = get_market_price(signal)
+                    spot = Decimal(str(observed[signal])) if observed[signal] is not None else Decimal('NaN')
+                    try:
+                        warm.update(program.selection.warmup_candidates(spot, now.astimezone(program.calendar.zone).date()))
+                    except ValueError:
+                        # Without an observed underlying, continue preparing owned exposure.
+                        pass
             for instrument in warm:
                 protected.add(compiled.instruments[instrument].sym_ticker)
                 require(compiled, instrument, program.for_source('trade'))

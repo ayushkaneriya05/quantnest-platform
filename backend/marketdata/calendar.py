@@ -4,6 +4,7 @@ from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from common.enums import FyersSegment
+
 from .contracts import interval_minutes
 
 
@@ -131,7 +132,7 @@ class MarketSessionCalendar:
                 if cursor < closing:
                     periods.append((cursor, closing))
             self._periods[day] = tuple(periods)
-            self._period_epochs[day] = tuple((l.timestamp(), r.timestamp()) for l, r in periods)
+            self._period_epochs[day] = tuple((start.timestamp(), end.timestamp()) for start, end in periods)
         return self._periods[day]
 
     def _period_epoch_bounds(self, day):

@@ -3,12 +3,18 @@
 This is the authoring boundary. Execution compiles the accepted parameters once
 and never runs serializer validation for each market event.
 """
+from common.enums import CandlePatternType, CandleTimeframe, OperandType
+from execution.expressions import parse_arithmetic_expression
+from execution.indicators import IndicatorRegistry
 from rest_framework import serializers
 
-from common.enums import CandlePatternType, CandleTimeframe, OperandType
-from execution.indicators import IndicatorRegistry
-from strategies.specification.operands import POSITION_OPERANDS, PARAMETERS, get_operand_parameter_config, get_operand_parameter_defaults
-from execution.expressions import parse_arithmetic_expression
+from strategies.specification.operands import (
+    PARAMETERS,
+    POSITION_OPERANDS,
+    get_operand_parameter_config,
+    get_operand_parameter_defaults,
+)
+
 from .specification.expressions import ARITHMETIC_VARIABLE_PREFIX
 
 
@@ -55,7 +61,7 @@ def validate_operand_parameters(operand_type: OperandType | str, raw_params: dic
                 try:
                     number = float(value)
                 except (TypeError, ValueError, OverflowError):
-                    raise serializers.ValidationError({field_name: f'{error_key} must be a number.'})
+                    raise serializers.ValidationError({field_name: f'{error_key} must be a number.'}) from None
                 if not (-float('inf') < number < float('inf')):
                     raise serializers.ValidationError({field_name: f'{error_key} must be finite.'})
                 if float(spec.get('step', 1)).is_integer() and not number.is_integer():
@@ -147,7 +153,7 @@ def validate_operand_parameters(operand_type: OperandType | str, raw_params: dic
             except (TypeError, ValueError):
                 plugin = IndicatorRegistry.get(str(raw_var_type).strip().upper()) if isinstance(raw_var_type, str) else None
                 if plugin is None:
-                    raise serializers.ValidationError({field_name: f'{name} has an unsupported operand type.'})
+                    raise serializers.ValidationError({field_name: f'{name} has an unsupported operand type.'}) from None
                 variable_type_key = plugin.key
                 variable_label = plugin.label
 

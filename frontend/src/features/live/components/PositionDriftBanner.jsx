@@ -1,3 +1,4 @@
+import { BrokerLabel } from "@/shared/components/BrokerLogo";
 import { useCallback, useEffect, useState } from "react";
 import PropTypes from "prop-types";
 import { AlertTriangle, CheckCircle2, RefreshCw } from "lucide-react";
@@ -15,7 +16,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { liveTradingApi } from "@/shared/services/liveTradingApi";
 import { useNotifications } from "@/shared/hooks/useNotifications";
 import { getApiErrorMessage } from "@/shared/utils/apiErrors";
-import { formatBrokerAccount, formatDateTime } from "@/shared/utils/formatters";
+import { formatDateTime } from "@/shared/utils/formatters";
 
 export default function PositionDriftBanner({ refreshKey = 0 }) {
   const { notify } = useNotifications();
@@ -118,7 +119,7 @@ export default function PositionDriftBanner({ refreshKey = 0 }) {
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/40 px-3 py-2">
                   <div>
                     <span className="font-medium text-foreground">
-                      {formatBrokerAccount(rec.broker_name, rec.broker_label)}
+                      <BrokerLabel broker={rec.broker_name} account={rec.broker_label} />
                     </span>
                     <span className="ml-2 text-xs text-muted-foreground">
                       Checked {formatDateTime(rec.checked_at)}

@@ -1,22 +1,34 @@
 """Captured payments grant time once; provider callbacks never grant on their own."""
-from datetime import datetime, timedelta, timezone as utc
-import hmac
 import hashlib
+import hmac
 import re
+from datetime import UTC, datetime, timedelta
+
+from allauth.account.models import EmailAddress
 from dateutil.relativedelta import relativedelta
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.utils import timezone
-from allauth.account.models import EmailAddress
-from .models import PaymentAttempt, Payment, Subscription, Invoice, PriceMapping, RefundRequest, RenewalTerms, RefundRecord, Dispute
-from .provider import request_razorpay, ProviderUnavailable
+
 from .catalog import get_active_catalog
+from .models import (
+    Dispute,
+    Invoice,
+    Payment,
+    PaymentAttempt,
+    PriceMapping,
+    RefundRecord,
+    RefundRequest,
+    RenewalTerms,
+    Subscription,
+)
+from .provider import ProviderUnavailable, request_razorpay
 from .usage import hash_payload, reject_request
 
 
 def parse_provider_timestamp(value) -> datetime | None:
-    return datetime.fromtimestamp(int(value), utc.utc) if value else None
+    return datetime.fromtimestamp(int(value), UTC) if value else None
 
 
 def require_verified_email(user):
@@ -438,7 +450,7 @@ def refresh_subscription_access(payment):
 
 @transaction.atomic
 def record_refund(payment, data, *, refund_request=None):
-    from django.db.models import Sum, Q
+    from django.db.models import Q, Sum
     get_user_model().objects.select_for_update().get(pk=payment.attempt.user_id)
     if data.get("payment_id") != payment.provider_id or type(data.get("amount")) is not int or not 0 < data["amount"] <= payment.amount_minor:
         reject_request("refund_mismatch", "The verified refund does not match this payment.")

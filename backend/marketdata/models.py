@@ -1,10 +1,10 @@
 # backend/marketdata/models.py
-from django.db import models
 from common.encryption import EncryptedJSONField, EncryptedTextField
-from django.utils import timezone
-
 from common.models import BaseTimestampModel
+from django.db import models
+from django.utils import timezone
 from instruments.models import Instrument
+
 
 class MarketDataToken(models.Model):
     """Singleton storing the market-data access token from admin sign-in."""

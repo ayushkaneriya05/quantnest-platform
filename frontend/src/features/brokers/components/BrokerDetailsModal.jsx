@@ -1,3 +1,4 @@
+import { BrokerLogo } from "@/shared/components/BrokerLogo";
 import { formatDateTime, formatCurrency } from "@/shared/utils/formatters";
 import PropTypes from "prop-types";
 import { Wallet, Mail, User, Hash } from "lucide-react";
@@ -27,9 +28,7 @@ export function BrokerDetailsModal({ isOpen, onClose, provider, profile, funds }
         
         <DialogHeader className="px-3 py-3 border-b border-border/60 bg-background/40 relative z-10">
           <div className="flex items-center gap-3">
-            <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-border bg-muted/50 text-sm font-bold text-foreground">
-              {provider.logo_text || provider.broker_name.substring(0, 2).toUpperCase()}
-            </div>
+            <BrokerLogo broker={provider.broker_name} size={48} />
             <div>
               <DialogTitle className="text-xl font-semibold text-foreground">
                 {provider.display_name} Details

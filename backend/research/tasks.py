@@ -4,10 +4,10 @@ import time
 
 import httpx
 from celery import shared_task
+from common.enums import NotificationType
 from django.conf import settings
 from django.utils import timezone
 from notifications.services import NotificationService
-from common.enums import NotificationType
 
 from .context import service_payload
 from .models import ACTIVE_RUN_STATUSES, ResearchRun
@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 @shared_task(name="research.expire_runs")
 def expire_runs():
     from datetime import timedelta
+
     from django.db.models import Q
 
     now = timezone.now()
@@ -76,8 +77,9 @@ def start_research(run_id):
             config = screen_configuration(run.request['screen'])
             from .services import update_active_run as update
             data = market_rows(run, config, charts=not bool(run.request.get('stock_universe')), screen=True)
-            from .evidence import store_evidence
             from django.db import transaction
+
+            from .evidence import store_evidence
             with transaction.atomic():
                 locked = ResearchRun.objects.select_for_update().get(pk=run.pk)
                 if locked.status != ResearchRun.Status.RUNNING:
@@ -109,8 +111,9 @@ def start_research(run_id):
             if previous_screen and selected and selected <= set(previous_screen.request["instrument_ids"]):
                 source = next((item for item in previous_screen.evidence if item["tool"] == "analyze_market"), None)
                 if source:
-                    from .evidence import hydrate_evidence, store_evidence
                     from django.db import transaction
+
+                    from .evidence import hydrate_evidence, store_evidence
                     hydrated = hydrate_evidence(source, instrument_ids=selected)
                     data = hydrated['data']
                     selected_rows = [row for row in data.get('rows', []) if row['instrument_id'] in selected]

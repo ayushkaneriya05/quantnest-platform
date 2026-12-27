@@ -1,9 +1,10 @@
 """Small, sanitized activity records for configuration and lifecycle changes."""
+from contextvars import ContextVar
 from datetime import date, datetime
 from decimal import Decimal
-from contextvars import ContextVar
 from typing import Any
-from .models import AuditLog, ActivityResource
+
+from .models import ActivityResource, AuditLog
 
 audit_request = ContextVar("audit_request", default=None)
 

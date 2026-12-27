@@ -1,7 +1,8 @@
+import { BrokerLogo } from "@/shared/components/BrokerLogo";
 import { LoaderMark } from '@/shared/components/ui/global-loader';
 import { useState } from "react";
 import PropTypes from "prop-types";
-import { Copy, ExternalLink, KeyRound, } from "lucide-react";
+import { Copy, ExternalLink } from "lucide-react";
 import { Button } from "@/shared/components/ui/button";
 import { Input } from "@/shared/components/ui/input";
 import { Label } from "@/shared/components/ui/label";
@@ -10,8 +11,11 @@ import { useNotifications } from "@/shared/hooks/useNotifications";
 import { brokersApi } from "@/shared/services/brokersApi";
 import { getApiErrorMessage } from "@/shared/utils/apiErrors";
 
-export default function FyersAppDialog({ provider, onClose, onConnect }) {
+export default function BrokerOAuthDialog({ provider, onClose, onConnect }) {
   const { notify } = useNotifications();
+  const zerodha = provider.broker_name === "ZERODHA";
+  const appIdLabel = zerodha ? "API key" : "App ID";
+  const secretLabel = zerodha ? "API secret" : "App Secret";
   const [clientId, setClientId] = useState(provider.client_id);
   const [secret, setSecret] = useState("");
   const [savedClientId, setSavedClientId] = useState(provider.configured ? provider.client_id : null);
@@ -49,17 +53,17 @@ export default function FyersAppDialog({ provider, onClose, onConnect }) {
     <Dialog open onOpenChange={(open) => { if (!open && !saving) onClose(); }}>
       <DialogContent className="sm:max-w-xl">
         <DialogHeader>
-          <DialogTitle className="flex items-center gap-2"><KeyRound className="h-5 w-5 text-primary" />Your {provider.display_name} app</DialogTitle>
-          <DialogDescription>Connect your own account using the individual app you created in FYERS.</DialogDescription>
+          <DialogTitle className="flex items-center gap-2"><BrokerLogo broker={provider.broker_name} size={28} />Your {provider.display_name} app</DialogTitle>
+          <DialogDescription>Connect your trading account using your own {provider.display_name} developer app.</DialogDescription>
         </DialogHeader>
         {configurationError && <p role="alert" className="text-sm text-loss">{configurationError}</p>}
         <div className="rounded-xl border bg-muted/30 p-3 text-sm">
           <ol className="list-decimal space-y-2 pl-4 text-muted-foreground">
-            <li>Create an individual app in the FYERS API dashboard.</li>
-            <li>Register this exact callback URL and your execution server’s approved static IP.</li>
-            <li>Enable Order Placement permissions, then enter the app credentials below.</li>
+            <li>{zerodha ? "Create an app in the Kite Connect Developer Console." : "Create an individual app in the FYERS API dashboard."}</li>
+            <li>Register the callback URL below and your execution server’s static outbound IP{zerodha ? " in your Kite developer profile" : ""}.</li>
+            <li>{zerodha ? "Copy the API key and secret into this form." : "Enable Order Placement permissions, then enter the app credentials below."}</li>
           </ol>
-          <a className="mt-3 inline-flex items-center gap-1 font-medium text-primary" href="https://fyers.in/api-docs/v3/getting-started/create-an-app/individual-app/" target="_blank" rel="noreferrer">FYERS setup instructions<ExternalLink className="h-3.5 w-3.5" /></a>
+          <a className="mt-3 inline-flex items-center gap-1 font-medium text-primary" href={zerodha ? "https://kite.trade/docs/connect/v3/user/" : "https://fyers.in/api-docs/v3/getting-started/create-an-app/individual-app/"} target="_blank" rel="noreferrer">{provider.display_name} setup instructions<ExternalLink className="h-3.5 w-3.5" /></a>
         </div>
         <div className="space-y-2">
           <Label htmlFor="broker-callback">Callback URL</Label>
@@ -70,16 +74,16 @@ export default function FyersAppDialog({ provider, onClose, onConnect }) {
         </div>
         <form onSubmit={submit} className="space-y-3">
           <div className="space-y-2">
-            <Label htmlFor="broker-app-id">App ID</Label>
+            <Label htmlFor="broker-app-id">{appIdLabel}</Label>
             <Input id="broker-app-id" value={clientId} onChange={(event) => setClientId(event.target.value)} required maxLength={120} autoComplete="off" spellCheck={false} disabled={saving} />
-            <p className="text-xs text-muted-foreground">Use the App ID from your API dashboard, including its suffix. This is different from your trading account ID.</p>
+            <p className="text-xs text-muted-foreground">{zerodha ? "Use the API key from the Kite developer app." : "Use the complete App ID from your API dashboard, including its suffix."}</p>
           </div>
           <div className="space-y-2">
-            <Label htmlFor="broker-app-secret">App Secret</Label>
-            <Input id="broker-app-secret" type="password" value={secret} onChange={(event) => setSecret(event.target.value)} required={needsSecret} maxLength={512} autoComplete="new-password" placeholder={needsSecret ? "Enter your App Secret" : "Leave blank to keep the saved secret"} disabled={saving} />
-            <p className="text-xs text-muted-foreground">Stored encrypted. Your saved secret is never returned to this page. Password and OTP entry happens on FYERS.</p>
+            <Label htmlFor="broker-app-secret">{secretLabel}</Label>
+            <Input id="broker-app-secret" type="password" value={secret} onChange={(event) => setSecret(event.target.value)} required={needsSecret} maxLength={512} autoComplete="new-password" placeholder={needsSecret ? undefined : "Leave blank to keep the saved secret"} disabled={saving} />
+            <p className="text-xs text-muted-foreground">QuantNest stores the secret encrypted. Enter your trading password and OTP on {provider.display_name}.</p>
           </div>
-          <p className="text-xs text-muted-foreground">FYERS sessions expire daily at 6:30 am IST. Use Reconnect to sign in again with your saved app.</p>
+          <p className="text-xs text-muted-foreground">{provider.display_name} sessions expire at {zerodha ? "6:00" : "6:30"} am IST. Use Reconnect to sign in again.</p>
           <p className="text-xs text-muted-foreground">Changing app credentials requires stopped live sessions, no open positions and settled orders. Your next sign-in must belong to the same linked trading account.</p>
           <div className="flex justify-end gap-2 border-t pt-4">
             <Button type="button" variant="outline" onClick={onClose} disabled={saving}>Cancel</Button>
@@ -91,7 +95,7 @@ export default function FyersAppDialog({ provider, onClose, onConnect }) {
   );
 }
 
-FyersAppDialog.propTypes = {
+BrokerOAuthDialog.propTypes = {
   provider: PropTypes.object.isRequired,
   onClose: PropTypes.func.isRequired,
   onConnect: PropTypes.func.isRequired,

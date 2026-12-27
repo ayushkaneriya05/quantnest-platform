@@ -1,9 +1,11 @@
 from decimal import Decimal
-from django.db import models
+
+from common.enums import PositionSide, Side, TerminalExitReason, TerminalOrderStatus, TerminalOrderType
 from django.conf import settings
 from django.core.validators import MinValueValidator
+from django.db import models
 from django.utils import timezone
-from common.enums import Side, TerminalOrderType, TerminalOrderStatus, PositionSide, TerminalExitReason
+
 
 class Watchlist(models.Model):
     """
@@ -92,9 +94,9 @@ class Order(models.Model):
     stop_loss = models.DecimalField(max_digits=20, decimal_places=8, null=True, blank=True)
     take_profit = models.DecimalField(max_digits=20, decimal_places=8, null=True, blank=True)
     charge_profile_snapshot = models.JSONField(default=dict)
-    
+
     # OCO (One Cancels Other) & Position Linking fields
-    
+
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
     eligible_at = models.DateTimeField(default=timezone.now)
     executed_at = models.DateTimeField(null=True, blank=True)

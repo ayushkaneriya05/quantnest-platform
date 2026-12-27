@@ -6,11 +6,27 @@ owning app. Always copy a template before attaching user-owned mutable values.
 from copy import deepcopy
 
 from common.enums import (
-    CandleTimeframe, Exchange, ExpirySelection, InstrumentType, LogicalOperator,
-    MarketSession, OrderType, QuantityType, QuantityUnit, RuleType, Side, OperandType,
+    CandleTimeframe,
     ComparisonOperator,
-    StrikeSelection, Timezone, TradingDay, OptionType, StrategyType, MarketType,
-    StrategyVisibility, StrategyStatus,
+    Exchange,
+    ExpirySelection,
+    InstrumentType,
+    LogicalOperator,
+    MarketSession,
+    MarketType,
+    OperandType,
+    OptionType,
+    OrderType,
+    QuantityType,
+    QuantityUnit,
+    RuleType,
+    Side,
+    StrategyStatus,
+    StrategyType,
+    StrategyVisibility,
+    StrikeSelection,
+    Timezone,
+    TradingDay,
 )
 
 DOCUMENT_VERSIONS = {'schema_version': 1, 'semantics_version': 1}

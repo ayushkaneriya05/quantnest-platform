@@ -1,16 +1,15 @@
 """
 Serializers for the backtesting app.
 """
-from decimal import Decimal
 import uuid
+from decimal import Decimal
+
+from common.costs import get_charges_breakdown
 from django.db import transaction
 from django.utils import timezone
 from rest_framework import serializers
-from common.costs import get_charges_breakdown
-from .models import (
-    BacktestRun, BacktestTrade, BacktestMetrics, EquityCurvePoint,
-    MonteCarloRun, MonteCarloResult
-)
+
+from .models import BacktestMetrics, BacktestRun, BacktestTrade, EquityCurvePoint, MonteCarloResult, MonteCarloRun
 
 
 class BacktestRunListSerializer(serializers.ModelSerializer):
@@ -116,6 +115,7 @@ class BacktestRunSerializer(BacktestCostSerializer):
     @transaction.atomic
     def create(self, validated_data):
         from commercial.usage import reserve_usage
+
         from .services import backtest_configuration
         user = validated_data["user"]
         request = self.context["request"]

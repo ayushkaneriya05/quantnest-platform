@@ -1,14 +1,14 @@
 """Read-only discovery of provider symbols and their local catalog coverage."""
-from datetime import date
 import json
+from datetime import date
 
 from django.core.management.base import BaseCommand, CommandError
 from django.core.serializers.json import DjangoJSONEncoder
 from django.db.models import Min
-
-from instruments.models import Instrument
 from marketdata.contracts import ProviderError, normalize_symbol
 from marketdata.providers import provider
+
+from instruments.models import Instrument
 
 
 class Command(BaseCommand):

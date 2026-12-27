@@ -4,6 +4,8 @@ import logging
 import secrets
 from urllib.parse import urlsplit, urlunsplit
 
+from backend.middleware.api_responses import api_json_error
+from brokers.adapters.fyers.auth import FyersAuth
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.views import redirect_to_login
@@ -17,10 +19,8 @@ from redis.exceptions import RedisError
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.decorators import api_view, authentication_classes, permission_classes
 from rest_framework.permissions import IsAdminUser
-
-from backend.middleware.api_responses import api_json_error
-from brokers.adapters.fyers import FyersAuth
 from users.authentication import SafeJWTAuthentication
+
 from .models import MarketDataToken
 
 logger = logging.getLogger(__name__)

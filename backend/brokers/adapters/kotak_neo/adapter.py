@@ -1,45 +1,47 @@
 """Kotak Neo Trade API authentication, account data and execution."""
 import json
-import logging
 import re
-from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal, InvalidOperation
-from functools import lru_cache
-from http.cookiejar import DefaultCookiePolicy
+from decimal import InvalidOperation
 from time import monotonic, perf_counter
 from typing import TYPE_CHECKING
 from urllib.parse import urlunsplit
 
 import jwt
 import requests
-from common.enums import BrokerName, FyersSegment, OrderStatus, OrderType, ProductType, Side
+from common.enums import BrokerName, OrderStatus, OrderType, ProductType, Side
 from django.db.models import Q
 from django.utils import timezone
 from django.views.decorators.debug import sensitive_variables
 from instruments.models import Instrument
 from rest_framework import serializers
 
-from ..base import BaseBrokerAdapter
-from ..dto import BrokerCapabilities, BrokerPosition, BrokerTrade
-from ..models import BrokerSession
-from .kotak_instruments import (
+from ...catalog import IST, CatalogBrokerAdapter
+from ...dto import BrokerCapabilities, BrokerPosition
+from ...models import BrokerSession
+from ...orders import (
+    OrderResponseUnavailable,
+    as_decimal,
+    as_integer,
+    convert_quantity,
+    fill_state,
+)
+from ...transport import http
+from .instruments import (
     EXCHANGES,
-    IST,
     SEGMENTS,
     cached_symbol,
-    convert_quantity,
     master,
     order_scrip,
     order_segment,
     quantity_terms,
     vendor_url,
+    warm_catalog,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-logger = logging.getLogger(__name__)
 LOGIN_ROOT = "https://mis.kotaksecurities.com/login/1.0/"
 FIN_KEY = "neotradeapi"
 ORDER_SOURCE = "NEOTRADEAPI"
@@ -95,36 +97,8 @@ class KotakOTPSerializer(serializers.Serializer):
     mpin = serializers.RegexField(r"^[0-9]{6}$", write_only=True)
 
 
-class _RejectCookies(DefaultCookiePolicy):
-    def set_ok(self, cookie, request):
-        return False
-
-
-@lru_cache(maxsize=1)
-def _http():
-    client = requests.Session()
-    client.cookies.set_policy(_RejectCookies())
-    client.mount("https://", requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=32, max_retries=0))
-    return client
-
-
 def _ok(body):
     return str(body.get("stat", "")).lower() == "ok" and str(body.get("stCode", 200)) == "200"
-
-
-def _number(value):
-    number = Decimal(str(value))
-    if not number.is_finite():
-        raise ValueError("Invalid Kotak Neo number.")
-    return number
-
-
-def _integer(value):
-    number = _number(value)
-    result = int(number)
-    if result != number:
-        raise ValueError("Invalid Kotak Neo quantity.")
-    return result
 
 
 def _date(value):
@@ -177,25 +151,21 @@ def _matches_ucc(supplied, returned):
     return "*" in reported and re.fullmatch(re.escape(reported).replace(r"\*", "."), supplied) is not None
 
 
-class KotakNeoAdapter(BaseBrokerAdapter):
+class KotakNeoAdapter(CatalogBrokerAdapter):
     broker_name = BrokerName.KOTAK_NEO
     display_name = "Kotak Neo"
     credential_input_label = "Trade API access token"
     configuration_serializer = KotakConfigurationSerializer
     otp_serializer = KotakOTPSerializer
     capabilities = BrokerCapabilities(
-        supported_order_types=frozenset(ORDER_TYPES), requires_order_catalog=True, auth_type="TOTP_MPIN",
+        supported_order_types=frozenset(ORDER_TYPES), auth_type="TOTP_MPIN",
     )
-
-    @staticmethod
-    def connection_details():
-        return {}
 
     @staticmethod
     @sensitive_variables()
     def _login_step(step, headers, params, error):
         try:
-            reply = _http().post(LOGIN_ROOT + step, headers=headers, json=params,
+            reply = http.post(LOGIN_ROOT + step, headers=headers, json=params,
                                  timeout=(3, 8), allow_redirects=False)
             body = reply.json()
         except (requests.RequestException, ValueError) as exc:
@@ -253,7 +223,7 @@ class KotakNeoAdapter(BaseBrokerAdapter):
         if data_center:
             # The maintained Neo SDK uses the interactive endpoint published for this data center.
             try:
-                reply = _http().get(
+                reply = http.get(
                     "https://lapi.kotaksecurities.com/5config/config",
                     params={"appVersion": "3.0.13", "platform": "api", "environment": "prod"},
                     timeout=(2, 3), allow_redirects=False,
@@ -283,12 +253,12 @@ class KotakNeoAdapter(BaseBrokerAdapter):
             headers.update({"Auth": session.access_token, "Sid": session.connection_state["sid"], "neo-fin-key": FIN_KEY})
             if order:
                 headers["Authorization"] = self.credential.api_secret
-        url = urlunsplit(vendor_url(session.connection_state["base_url"])).rstrip("/") + path
+        url = vendor_url(session.connection_state["base_url"]).geturl().rstrip("/") + path
         started = perf_counter()
         status = 0
         body = {}
         try:
-            reply = _http().request(
+            reply = http.request(
                 method, url, headers=headers,
                 data={"jData": json.dumps(data, separators=(",", ":"))} if data is not None else None,
                 timeout=(3, 8), allow_redirects=False,
@@ -316,14 +286,14 @@ class KotakNeoAdapter(BaseBrokerAdapter):
                 raise ValueError("Kotak Neo session expired. Reconnect the broker account.")
             if status == 429 or code == "429":
                 if order:
-                    raise RuntimeError("Kotak Neo rate-limited the order request. Await reconciliation.")
+                    raise OrderResponseUnavailable("Kotak Neo rate-limited the order request. Await reconciliation.")
                 raise ValueError("Kotak Neo rate limit reached. Retry the account request shortly.")
             if not 200 <= status < 300 and not (order and status in {400, 422} and not _ok(body)):
                 raise requests.RequestException("Kotak Neo request unavailable.")
             return body
         except requests.RequestException as exc:
             if order:
-                raise RuntimeError("Kotak Neo order response unavailable. Reconcile it before retrying.") from exc
+                raise OrderResponseUnavailable("Kotak Neo order response unavailable. Reconcile it before retrying.") from exc
             raise ValueError("Kotak Neo account data is temporarily unavailable.") from exc
         finally:
             # Whitelist metadata so a vendor error can never echo tokens or PII into API logs.
@@ -365,12 +335,12 @@ class KotakNeoAdapter(BaseBrokerAdapter):
             "collateral": "CollateralValue", "realized_pnl": "RealizedMtomPrsnt",
         }
         try:
-            funds = {field: _number(body[wire]) for field, wire in fields.items()}
+            funds = {field: as_decimal(body[wire]) for field, wire in fields.items()}
             unrealized = body.get("UnrealizedMtomPrsnt")
-            funds["unrealized_pnl"] = _number(unrealized) if unrealized not in (None, "") else None
+            unrealized_pnl = as_decimal(unrealized) if unrealized not in (None, "") else None
         except (KeyError, InvalidOperation, ValueError) as exc:
             raise ValueError("Kotak Neo returned incomplete funds data.") from exc
-        return {**funds, "withdrawable_balance": None,
+        return {**funds, "unrealized_pnl": unrealized_pnl, "withdrawable_balance": None,
                 "net_equity": funds["available_margin"] + funds["used_margin"],
                 "raw_payload": {key: body[key] for key in (*fields.values(), "UnrealizedMtomPrsnt") if key in body}}
 
@@ -384,21 +354,17 @@ class KotakNeoAdapter(BaseBrokerAdapter):
             return []
         raise ValueError("Kotak Neo did not return a usable account report.")
 
-    @staticmethod
-    def normalize_order(row):
+    def normalize_order(self, row):
         order_id = _order_id(row.get("nOrdNo"))
         if not order_id:
             raise ValueError("Missing Kotak Neo order reference.")
         segment = str(row.get("exSeg") or "").lower()
         status = STATUS.get(str(row.get("ordSt") or row.get("stat") or "").strip().lower(), OrderStatus.UNKNOWN)
-        quantity = _integer(row["qty"]) if row.get("qty") not in (None, "") else None
-        filled = _integer(row.get("fldQty") or 0)
-        pending = _integer(row.get("unFldSz") or 0)
-        average = _number(row.get("avgPrc") or 0)
-        if (filled < 0 or pending < 0 or (quantity is not None and (quantity <= 0 or filled > quantity))
-                or (filled and average <= 0)
-                or (status == OrderStatus.FILLED and (not filled or (quantity is not None and filled != quantity)))):
-            raise ValueError("Kotak Neo returned inconsistent fill data.")
+        quantity = as_integer(row["qty"]) if row.get("qty") not in (None, "") else None
+        filled = as_integer(row.get("fldQty") or 0)
+        pending = as_integer(row.get("unFldSz") or 0)
+        average = as_decimal(row.get("avgPrc") or 0)
+        status, pending = fill_state(status, quantity, filled, average, pending)
         side = str(row.get("trnsTp") or "").upper()
         if side and side not in SIDE:
             raise ValueError("Unrecognized Kotak Neo order side.")
@@ -419,12 +385,7 @@ class KotakNeoAdapter(BaseBrokerAdapter):
         session = self.get_session()
         orders = []
         native_symbols = {}
-        for row in self._report("/quick/user/orders", session):
-            try:
-                order = self.normalize_order(row)
-            except (InvalidOperation, ValueError):
-                logger.warning("Skipping incomplete Kotak Neo order report.")
-                continue
+        for order in self.normalize_orderbook(self._report("/quick/user/orders", session)):
             identity = order["instrument_match"]
             market = identity["segment"]
             native = identity["native_symbol"]
@@ -491,11 +452,11 @@ class KotakNeoAdapter(BaseBrokerAdapter):
             segment, token = key
             local = names.get(key)
             if not local:
-                yield f"{segment.upper()}:{_trade_symbol(row) or row.get('sym') or token}", 1, 1, None
+                yield f"{segment.upper()}:{_trade_symbol(row) or row.get('sym') or token}", 1, 1
                 continue
             symbol, lot, multiplier = local
             if segment != "mcx_fo":
-                yield symbol, 1, 1, None
+                yield symbol, 1, 1
                 continue
             if segment not in catalogs:
                 catalogs[segment] = master(self, session, segment)
@@ -503,56 +464,30 @@ class KotakNeoAdapter(BaseBrokerAdapter):
             if scrip is None:
                 raise ValueError("Kotak Neo MCX position or trade is missing from the instrument master.")
             local_lot, broker_lot = quantity_terms(lot, multiplier, scrip)
-            yield symbol, local_lot, broker_lot, scrip.unit_multiplier
+            yield symbol, local_lot, broker_lot
 
     def get_positions(self):
         session = self.get_session()
         rows = self._report("/quick/user/positions", session)
         positions = []
-        for row, (symbol, local_lot, broker_lot, unit_multiplier) in zip(
+        for row, (symbol, local_lot, broker_lot) in zip(
             rows, self._portfolio_contracts(rows, session), strict=True,
         ):
             try:
                 net = row.get("qty")
-                if net in (None, "") and not any(row.get(field) not in (None, "") for field in
-                                                  ("flBuyQty", "flSellQty", "cfBuyQty", "cfSellQty")):
-                    raise ValueError("Missing position quantity.")
-                buy = _integer(row.get("flBuyQty") or 0) + _integer(row.get("cfBuyQty") or 0)
-                sell = _integer(row.get("flSellQty") or 0) + _integer(row.get("cfSellQty") or 0)
-                multiplier = (_number(row.get("multiplier") or 1) * _number(row.get("genNum") or 1)
-                              * _number(row.get("prcNum") or 1) / _number(row.get("genDen") or 1)
-                              / _number(row.get("prcDen") or 1)) if unit_multiplier is None else unit_multiplier
-                wire_net = _integer(net) if net not in (None, "") else buy - sell
+                if net in (None, ""):
+                    fields = ("flBuyQty", "flSellQty", "cfBuyQty", "cfSellQty")
+                    if not any(row.get(field) not in (None, "") for field in fields):
+                        raise ValueError("Missing position quantity.")
+                    buy, sell, carried_buy, carried_sell = (as_integer(row.get(field) or 0) for field in fields)
+                    net = buy + carried_buy - sell - carried_sell
                 positions.append(BrokerPosition(
                     symbol=symbol, product_type=_product(row.get("prod"), row.get("exSeg")),
-                    net_quantity=convert_quantity(wire_net, broker_lot, local_lot),
-                    buy_avg=(_number(row.get("buyAmt") or 0) + _number(row.get("cfBuyAmt") or 0)) / (buy * multiplier) if buy else Decimal(0),
-                    sell_avg=(_number(row.get("sellAmt") or 0) + _number(row.get("cfSellAmt") or 0)) / (sell * multiplier) if sell else Decimal(0),
-                    ltp=_number(row.get("ltp") or 0), realized_pnl=Decimal(0), unrealized_pnl=Decimal(0), raw=row,
+                    net_quantity=convert_quantity(as_integer(net), broker_lot, local_lot),
                 ))
             except (ArithmeticError, ValueError) as exc:
                 raise ValueError("Kotak Neo returned incomplete position data.") from exc
         return positions
-
-    def get_tradebook(self):
-        session = self.get_session()
-        rows = self._report("/quick/user/trades", session)
-        trades = []
-        for row, (symbol, local_lot, broker_lot, _) in zip(
-            rows, self._portfolio_contracts(rows, session), strict=True,
-        ):
-            try:
-                side = SIDE[row["trnsTp"]]
-                quantity = convert_quantity(_integer(row.get("fldQty") or row.get("qty")), broker_lot, local_lot)
-                price = _number(row.get("flPrc") or row.get("avgPrc"))
-                at = _date(f"{row.get('flDt')} {row.get('flTm')}") or _date(row.get("exTm"))
-                if not row.get("flId") or quantity <= 0 or price <= 0:
-                    raise ValueError("Missing fill details.")
-                trades.append(BrokerTrade(str(row["nOrdNo"]), str(row["flId"]), symbol, side,
-                                          quantity, price, datetime.fromisoformat(at) if at else None, row))
-            except (KeyError, InvalidOperation, ValueError):
-                logger.warning("Skipping incomplete Kotak Neo trade report.")
-        return trades
 
     def scrip_paths(self, session):
         body = self._request("GET", "/script-details/1.0/masterscrip/file-paths", session, master_request=True)
@@ -566,7 +501,7 @@ class KotakNeoAdapter(BaseBrokerAdapter):
         deadline = monotonic() + 20
         size = 0
         try:
-            with _http().get(url, stream=True, timeout=(3, 6), allow_redirects=False) as reply:
+            with http.get(url, stream=True, timeout=(3, 6), allow_redirects=False) as reply:
                 if reply.status_code != 200:
                     raise ValueError("Kotak Neo instrument master download failed.")
                 for raw in reply.iter_lines(chunk_size=65536):
@@ -577,41 +512,22 @@ class KotakNeoAdapter(BaseBrokerAdapter):
         except (requests.RequestException, UnicodeDecodeError) as exc:
             raise ValueError("Kotak Neo instrument master download failed.") from exc
 
-    def prepare_strategy(self, snapshot, session):
-        watches = snapshot["watchlist_instruments"]
-        markets = Instrument.objects.in_bulk([watch["instrument_id"] for watch in watches])
-        if any(watch["instrument_id"] not in markets for watch in watches):
-            raise ValueError("A selected instrument is no longer available.")
-        checks = [(watch, markets[watch["instrument_id"]]) for watch in watches]
-        self.warm_order_routes({
-            (instrument.exchange, FyersSegment.EQUITY_DERIVATIVES if "contract_selection" in watch else instrument.segment)
-            for watch, instrument in checks
-        }, session)
-        for watch, instrument in checks:
-            if "contract_selection" not in watch:
-                order_scrip(self, session, instrument)
+    catalog_segment = staticmethod(order_segment)
 
-    def validate_strategy_markets(self, markets):
-        for market in markets:
-            order_segment(*market)
+    def warm_catalog(self, segments, session):
+        warm_catalog(self, session, segments)
 
-    def warm_order_routes(self, markets, session):
-        if not markets:
-            return
-        segments = {order_segment(*market) for market in markets}
-        with ThreadPoolExecutor(max_workers=min(4, len(segments))) as pool:
-            list(pool.map(lambda segment: master(self, session, segment), segments))
+    def resolve_order_instrument(self, instrument, session):
+        return order_scrip(self, session, instrument)
 
     def place_order(self, payload, session):
         self.validate_order(payload)
         instrument = payload["instrument"]
-        if not instrument.is_tradeable:
-            raise ValueError("This instrument cannot be routed to Kotak Neo.")
-        segment, scrip = order_scrip(self, session, instrument)
+        segment, scrip = self.resolve_order_instrument(instrument, session)
         product = PRODUCT.get(payload["product_type"])
         order_type = payload["order_type"]
         try:
-            quantity = _integer(payload["quantity"])
+            quantity = as_integer(payload["quantity"])
         except (ArithmeticError, ValueError) as exc:
             raise ValueError("Kotak Neo requires a whole order quantity.") from exc
         local_lot = instrument.lot_size
@@ -628,7 +544,7 @@ class KotakNeoAdapter(BaseBrokerAdapter):
                                      else {OrderType.STOP_LIMIT, OrderType.STOP_MARKET})
             if applies:
                 try:
-                    price = _number(payload[field])
+                    price = as_decimal(payload[field])
                     if price <= 0:
                         raise ValueError("Price must be positive.")
                 except (ArithmeticError, ValueError) as exc:
@@ -641,20 +557,8 @@ class KotakNeoAdapter(BaseBrokerAdapter):
             "ts": scrip.symbol,
             "tt": "B" if payload["side"] == Side.BUY else "S", "ig": payload["order_tag"],
         }
-        if broker_quantity != quantity:
-            from live_trading.models import LiveOrder
-
-            # Persist the wire quantity before contacting Kotak. An immediate
-            # stream event or post-restart report must use the same conversion.
-            if not LiveOrder.objects.filter(
-                pk=payload.get("local_order_id"), broker_credential=self.credential,
-                instrument=instrument, quantity=quantity, broker_quantity__isnull=True,
-            ).update(broker_quantity=broker_quantity):
-                raise ValueError("Kotak Neo order quantity could not be recorded before submission.")
-        try:
-            body = self._request("POST", "/quick/order/rule/ms/place", session, data=data, order=True)
-        except RuntimeError as exc:
-            return {"status": OrderStatus.UNKNOWN, "message": str(exc)}
+        self.record_broker_quantity(payload, broker_quantity)
+        body = self._request("POST", "/quick/order/rule/ms/place", session, data=data, order=True)
         order_id = _order_id(body.get("nOrdNo"))
         if _ok(body) and order_id:
             return {"broker_order_id": order_id, "status": OrderStatus.PLACED}
@@ -664,7 +568,7 @@ class KotakNeoAdapter(BaseBrokerAdapter):
         return {"broker_order_id": order_id, "status": OrderStatus.UNKNOWN,
                 "message": "Kotak Neo did not confirm submission. Await reconciliation."}
 
-    def cancel_order(self, broker_order_id):
+    def cancel_order(self, broker_order_id, *, order_type=OrderType.MARKET):
         if not _order_id(broker_order_id):
             raise ValueError("Kotak Neo requires a valid order reference for cancellation.")
         body = self._request("POST", "/quick/order/cancel", self.get_session(),
@@ -678,6 +582,6 @@ class KotakNeoAdapter(BaseBrokerAdapter):
                 "message": message}
 
     def create_order_stream(self):
-        from .kotak_websocket import KotakOrderWebSocket
+        from .order_stream import KotakOrderWebSocket
 
         return KotakOrderWebSocket(self)

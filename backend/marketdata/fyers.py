@@ -5,17 +5,17 @@ import socket
 import ssl
 import threading
 import time
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 
 import requests
+from common.enums import ChartTimeframe, InstrumentType
 from django.conf import settings
 from fyers_apiv3.FyersWebsocket import data_ws
 from websocket import WebSocketException
 
-from common.enums import ChartTimeframe, InstrumentType
+from .contracts import HistoryRequest, ProviderError, normalize_symbol
 from .interfaces import BaseMarketDataProvider, ProviderCapabilities
 from .live_feed import MarketObservationClient
-from .contracts import HistoryRequest, normalize_symbol, ProviderError
 from .models import MarketDataToken
 from .registry import register_market_data_provider
 
@@ -127,7 +127,7 @@ class FyersProvider(BaseMarketDataProvider):
                 if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
                     raise ValueError('Expected dates')
                 dates = [date.fromisoformat(value) for value in values]
-                if (any(value.isoformat() != text for value, text in zip(dates, values)) or
+                if (any(value.isoformat() != text for value, text in zip(dates, values, strict=True)) or
                         any(not start <= value <= end for value in dates)):
                     raise ValueError('Outside range')
                 expiries[kind] = sorted(set(dates))
@@ -196,7 +196,7 @@ class FyersProvider(BaseMarketDataProvider):
         for start in range(0, len(symbols), self.quote_batch_size):
             batch = symbols[start:start + self.quote_batch_size]
             try:
-                requested_at = datetime.now(timezone.utc).isoformat()
+                requested_at = datetime.now(UTC).isoformat()
                 response = self._get("quotes", {"symbols": ",".join(batch)})
                 if response["s"] != "ok":
                     raise ValueError(response["message"])
@@ -206,7 +206,7 @@ class FyersProvider(BaseMarketDataProvider):
                     values = row["v"]
                     quotes[row["n"]] = {
                         "symbol": row["n"], "price": values["lp"],
-                        "timestamp": datetime.fromtimestamp(int(values["tt"]), timezone.utc).isoformat(),
+                        "timestamp": datetime.fromtimestamp(int(values["tt"]), UTC).isoformat(),
                         # A live tick received during this request must stay newer.
                         "change_percent": values["chp"], "updated_at": requested_at,
                         "source": "provider",
@@ -266,7 +266,7 @@ class FyersProvider(BaseMarketDataProvider):
                 logger.debug("FYERS history empty symbol=%s timeframe=%s from=%s to=%s",
                              request["symbol"], timeframe, start_dt.isoformat(), end_dt.isoformat())
                 return []
-            return [{"time": datetime.fromtimestamp(row[0], timezone.utc),
+            return [{"time": datetime.fromtimestamp(row[0], UTC),
                      "open": row[1], "high": row[2], "low": row[3], "close": row[4], "volume": row[5]}
                     for row in rows]
         except ProviderError:
@@ -348,7 +348,7 @@ class FyersLiveFeedClient(MarketObservationClient):
             raise
         return self.socket
 
-    def sync_subscriptions(self):
+    def sync_subscriptions(self, market_requirements):
         # This runs on the control thread, never on the tick/evaluation path.
         # One local lookup every five seconds covers initial consent, expiry
         # and a newly saved daily token without polling any provider endpoint.
@@ -360,7 +360,7 @@ class FyersLiveFeedClient(MarketObservationClient):
                 token and not self._connected.is_set() and now >= self._reconnect_at
             ):
                 self._connect_authorized(token)
-        super().sync_subscriptions()
+        super().sync_subscriptions(market_requirements)
 
     def subscribe_symbols(self, symbols: list[str]) -> None:
         # WebSocket subscribe frames use their own lightweight spacing and must not
@@ -447,10 +447,10 @@ class FyersLiveFeedClient(MarketObservationClient):
         # older last_traded_time; use the exchange feed clock for both stocks
         # and indices so current quotes cannot reopen an earlier candle.
         event_at = tick["exch_feed_time"]
-        timestamp = datetime.fromtimestamp(event_at, timezone.utc).isoformat()
+        timestamp = datetime.fromtimestamp(event_at, UTC).isoformat()
         quote = {
             "price": tick["ltp"], "change_percent": tick.get("chp"), "timestamp": timestamp,
-            "updated_at": datetime.fromtimestamp(received_at, timezone.utc).isoformat(),
+            "updated_at": datetime.fromtimestamp(received_at, UTC).isoformat(),
         }
         volume_delta = 0
         cumulative_volume = tick.get("vol_traded_today")

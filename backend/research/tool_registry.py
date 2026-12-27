@@ -43,6 +43,7 @@ def _extract_user_supplied_urls(run) -> set[str]:
 @lru_cache(maxsize=1)
 def registry():
     from common.enums import CandleTimeframe, Exchange, InstrumentType
+
     from . import tools
     from .resources import find_resources
 

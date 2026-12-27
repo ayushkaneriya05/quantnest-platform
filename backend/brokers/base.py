@@ -1,18 +1,23 @@
 """Broker-neutral adapter contract, session lifecycle and API logging."""
+import logging
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING
-
-from django.core.cache import cache
-from django.utils import timezone
+from urllib.parse import urlsplit
 
 from common.enums import NotificationType, OrderType, Side
+from django.conf import settings
+from django.core.cache import cache
+from django.urls import reverse
+from django.utils import timezone
 from notifications.services import NotificationService
-from .dto import BrokerCapabilities, BrokerPosition, BrokerTrade
+
+from .dto import BrokerCapabilities, BrokerPosition
 from .models import BrokerSession
+from .orders import as_decimal, as_integer
 
 if TYPE_CHECKING:
     from .base_websocket import BaseBrokerWebSocket
@@ -20,6 +25,7 @@ if TYPE_CHECKING:
 
 BROKER_SESSION_EXPIRED_CACHE_KEY = "broker_session_expired_notification_{credential_id}"
 _SESSION_TOUCH_INTERVAL = timedelta(minutes=5)
+logger = logging.getLogger(__name__)
 
 
 def notify_broker_session_expired(credential):
@@ -45,6 +51,7 @@ class BaseBrokerAdapter(ABC):
     configuration_serializer: type
     otp_serializer: type
     capabilities: BrokerCapabilities = BrokerCapabilities()
+    requires_order_catalog = False
 
     def __init__(self, credential):
         self.credential = credential
@@ -101,12 +108,26 @@ class BaseBrokerAdapter(ABC):
             raise ValueError(
                 f"{self.display_name} supports order types: {', '.join(sorted(supported))} (got {order_type})."
             )
-        if payload.get("side") not in {Side.BUY, Side.SELL} or int(payload.get("quantity", 0)) <= 0:
+        if payload.get("side") not in {Side.BUY, Side.SELL} or as_integer(payload.get("quantity", 0)) <= 0:
             raise ValueError("A broker order requires BUY/SELL and a positive quantity.")
-        if order_type in {OrderType.LIMIT, OrderType.STOP_LIMIT} and payload.get("limit_price") is None:
-            raise ValueError(f"{order_type} orders require a limit_price.")
-        if order_type in {OrderType.STOP_MARKET, OrderType.STOP_LIMIT} and payload.get("trigger_price") is None:
-            raise ValueError(f"{order_type} orders require a trigger_price.")
+        if not payload["instrument"].is_tradeable:
+            raise ValueError(f"This instrument cannot be routed to {self.display_name}.")
+        for field, types in (("limit_price", {OrderType.LIMIT, OrderType.STOP_LIMIT}),
+                             ("trigger_price", {OrderType.STOP_MARKET, OrderType.STOP_LIMIT})):
+            if order_type in types and (payload.get(field) is None or as_decimal(payload[field]) <= 0):
+                raise ValueError(f"{order_type} orders require a positive {field.replace('_', ' ')}.")
+
+    def record_broker_quantity(self, payload, broker_quantity: int) -> None:
+        if broker_quantity == payload["quantity"]:
+            return
+        # A stream event can arrive before the HTTP acknowledgement.
+        from live_trading.models import LiveOrder
+
+        if not LiveOrder.objects.filter(
+            pk=payload.get("local_order_id"), broker_credential=self.credential,
+            instrument_id=payload["instrument"].pk, quantity=payload["quantity"], broker_quantity__isnull=True,
+        ).update(broker_quantity=broker_quantity):
+            raise ValueError(f"{self.display_name} order quantity could not be recorded before submission.")
 
     def exchange_auth_callback(self, params: Mapping[str, str]) -> BrokerSession:
         """Default OAuth callback extractor; override for brokers with custom token params."""
@@ -130,18 +151,31 @@ class BaseBrokerAdapter(ABC):
 
     def matches_order_instrument(self, instrument, observation, *, known_order: bool) -> bool:
         symbol = observation.get("symbol")
-        return not symbol or symbol == instrument.sym_ticker
+        return symbol == instrument.sym_ticker
 
-    def get_positions(self) -> list[BrokerPosition]:
-        """Return current broker net positions for drift reconciliation."""
-        return []
+    @abstractmethod
+    def normalize_order(self, row: dict) -> dict: ...
 
-    def get_tradebook(self) -> list[BrokerTrade]:
-        """Return executed broker fills for reconciliation."""
-        return []
+    def normalize_orderbook(self, rows) -> list[dict]:
+        if not isinstance(rows, list):
+            raise ValueError(f"{self.display_name} returned an invalid order book.")
+        orders = []
+        for row in rows:
+            if isinstance(row, dict):
+                try:
+                    orders.append(self.normalize_order(row))
+                except (KeyError, TypeError, ValueError, ArithmeticError, OSError):
+                    continue
+        if len(orders) != len(rows):
+            logger.warning("Ignored %d invalid order reports broker=%s credential=%s",
+                           len(rows) - len(orders), self.broker_name, self.credential.pk)
+        return orders
 
-    def modify_order(self, broker_order_id: str, changes: dict) -> dict:
-        raise NotImplementedError(f"{self.display_name} does not support live order modification.")
+    @abstractmethod
+    def get_positions(self) -> list[BrokerPosition]: ...
+
+    def position_drift_symbol(self, instrument, product_type: str) -> str:
+        return instrument.sym_ticker
 
     def generate_auth_url(self, state: str) -> str:
         raise ValueError(f"{self.display_name} does not use a redirect to sign in.")
@@ -149,9 +183,18 @@ class BaseBrokerAdapter(ABC):
     def exchange_otp(self, params: Mapping[str, str]) -> BrokerSession:
         raise ValueError(f"{self.display_name} does not use in-app sign-in.")
 
-    @staticmethod
-    @abstractmethod
-    def connection_details() -> dict: ...
+    @classmethod
+    def connection_details(cls) -> dict:
+        return {}
+
+    @classmethod
+    def redirect_connection_details(cls, uri: str) -> dict:
+        parts = urlsplit(uri)
+        callback = reverse("broker_oauth_callback", kwargs={"broker_name": cls.broker_name.lower()})
+        if (parts.scheme not in {"http", "https"} or not parts.hostname or parts.username or parts.password
+                or parts.query or parts.fragment or parts.path != callback or (not settings.DEBUG and parts.scheme != "https")):
+            raise ValueError(f"Configure the exact {cls.display_name} trading callback URL. Production requires HTTPS.")
+        return {"redirect_uri": uri}
 
     def exchange_auth_code(self, auth_code: str) -> BrokerSession:
         """Return an unsaved candidate. Only the service may activate it after verification."""
@@ -170,7 +213,7 @@ class BaseBrokerAdapter(ABC):
     def place_order(self, payload: dict, session) -> dict: ...
 
     @abstractmethod
-    def cancel_order(self, broker_order_id: str) -> dict: ...
+    def cancel_order(self, broker_order_id: str, *, order_type: str = OrderType.MARKET) -> dict: ...
 
     @abstractmethod
     def create_order_stream(self) -> 'BaseBrokerWebSocket': ...

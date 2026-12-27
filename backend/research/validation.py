@@ -1,17 +1,17 @@
 """Research uses the same serializers and parameter defaults as the builder."""
 
-from common.validation import validate_data
 import json
 import re
 from typing import cast
 
 from common.enums import CandleTimeframe, LogicalOperator, OperandType
-from strategies.specification.operands import get_operand_parameter_config
+from common.validation import validate_data
 from django.core.serializers.json import DjangoJSONEncoder
 from rest_framework.exceptions import ValidationError
 from strategies.serializers import (
     StrategyCreateSerializer,
 )
+from strategies.specification.operands import get_operand_parameter_config
 
 from .serializers import ScreenConditionSerializer
 
@@ -61,7 +61,7 @@ def _validate_parameter_keys(operand, params, *, source=False):
 
 def validate_draft(draft):
     """AI proposals use Studio's document and compiler, without a second builder."""
-    from strategies.definitions import CONFIG_FIELDS, document_from_snapshot, validate_definition, compile_preview
+    from strategies.definitions import CONFIG_FIELDS, compile_preview, document_from_snapshot, validate_definition
     from strategies.models import Strategy
     if not isinstance(draft, dict):
         raise ValidationError('Strategy draft must be an object.')

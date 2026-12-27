@@ -7,7 +7,7 @@ order: 14
 ## Availability and purpose
 
 Broker Integration is included with [QuantNest Private](/docs/private/).
-Live execution supports FYERS and Kotak Neo. Public research, backtesting,
+Live execution supports FYERS, Kotak Neo, Angel One and Zerodha. Public research, backtesting,
 Terminal simulation and Paper work without a personal trading account.
 
 A connection belongs to its account owner. Authorizing it does not deploy a
@@ -25,8 +25,8 @@ QuantNest manages the shared data connection; trading authorization alone does
 not establish that every required history/tick subscription is ready.
 
 Keep app secrets and authentication codes out of support messages, AI research,
-screenshots and shared strategy links. Enter credentials only in the FYERS
-sign-in page or the secure Kotak Neo connection dialog in your Private workspace.
+screenshots and shared strategy links. Enter credentials only on the broker's
+sign-in page or in the secure connection dialog in your Private workspace.
 
 ## Connect step by step
 
@@ -40,8 +40,18 @@ sign-in page or the secure Kotak Neo connection dialog in your Private workspace
    six-digit MPIN when prompted. The session and order requests must use the same
    approved IP. [Kotak authentication](https://github.com/Kotak-Neo/Kotak-Neo/blob/main/docs/authentication.md)
    and [Static IP setup](https://github.com/Kotak-Neo/Kotak-Neo/blob/main/docs/static-ip-whitelisting.md).
-4. Return to the workspace and check the connected account's identity and status.
-5. Inspect the latest funds snapshot and its observation time. Confirm that this
+4. For **Angel One**, create a SmartAPI trading app, register the QuantNest server's
+   static public IPv4 address, and enable TOTP. Enter your Angel One client code
+   and SmartAPI API key in QuantNest. Use your trading PIN and a current
+   authenticator code to sign in. QuantNest detects the server's outbound IPv4
+   address automatically for SmartAPI requests.
+   [SmartAPI setup and static IP](https://smartapi.angelone.in/exchange-regulations)
+5. For **Zerodha**, create a Kite Connect app in the [developer console](https://developers.kite.trade/).
+   Copy the exact redirect URL shown in QuantNest into the app and register the
+   QuantNest server's static outbound IP under your Kite developer profile.
+   Save the Kite API key and secret in QuantNest, then complete Connect on Kite.
+6. Return to the workspace and check the connected account's identity and status.
+7. Inspect the latest funds snapshot and its observation time. Confirm that this
    is the account you intend to use before choosing it for Live deployment.
 
 Kotak Neo converts retail-algo market requests to protected limit orders, which
@@ -49,13 +59,23 @@ can remain open or fill partially. Kotak Neo's current order API excludes
 currency derivatives. [Kotak order protection rules](https://github.com/Kotak-Neo/Kotak-Neo/blob/main/docs/static-ip-whitelisting.md#order-type-guidance)
 and [supported order segments](https://github.com/Kotak-Neo/kotak-neo-python/blob/main/docs/functions/orders/place_order.md).
 
+Angel One uses price protection on market orders too. QuantNest verifies cash,
+NSE and BSE futures and options, and MCX contracts against the Angel One
+instrument master before submission. Use stop-limit orders for derivatives.
+[SmartAPI order behavior](https://smartapi.angelone.in/docs/Orders)
+
+Zerodha applies automatic protection to market orders. Some option contracts may
+require limit orders. Zerodha trading authorization expires at the next 6:00 AM
+IST cutoff. QuantNest can reconcile orders through Kite REST if order streaming
+is unavailable for your app. [Kite Connect API FAQ](https://support.zerodha.com/category/trading-and-markets/general-kite/kite-api/articles/kite-connect-api-faqs)
+
 If authorization fails, verify the app and account details and start a fresh sign-in.
 
 ## Authorization and daily operation
 
 Broker authorization expires independently of your QuantNest login. Complete
-reauthorization when required. Use the FYERS redirect or enter a fresh
-authenticator code and MPIN for Kotak Neo.
+reauthorization when required. Use the FYERS or Zerodha redirect, or enter a fresh
+authenticator code and PIN for Kotak Neo or Angel One.
 Changing a QuantNest password or renewing a Private agreement does not renew
 the broker's authorization.
 
@@ -92,12 +112,13 @@ the local response was delayed.
 
 | Symptom | Check |
 | --- | --- |
-| Authorization failed | Correct app and account details. Check the FYERS callback URL or the Kotak Neo authenticator code and MPIN. |
+| Authorization failed | Verify the exact redirect URL for FYERS or Zerodha. For Kotak Neo or Angel One, use a fresh authenticator code and the correct PIN. |
 | Connection expired | Reauthorize the trading account; workspace login is separate |
 | Funds unavailable or old | Connection readiness and the latest funds observation |
 | Live menu unavailable | The workspace must have Live execution scope enabled |
 | Orders rejected | Broker message, supported product, funds, whole lots, price increments and market session |
 | Kotak Neo reports an IP error | Confirm the static public IP on the Trade API application. Login and order submission must leave the same approved IP. Reconnect after changing the IP. |
+| Zerodha declines order placement with an IP error | Confirm the execution server's actual outbound IP is registered in your Kite developer profile. |
 | Local and broker records differ | Owned order IDs, pending reconciliation and any external activity |
 
 Contact Support with the affected account/session/order identifier and error

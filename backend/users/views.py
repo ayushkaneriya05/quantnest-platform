@@ -2,24 +2,22 @@ import logging
 from io import BytesIO
 from typing import Any, cast
 
-
 import qrcode
 import qrcode.image.svg
 from allauth.account.models import EmailAddress
+from dj_rest_auth.jwt_auth import unset_jwt_cookies
+from django.db import transaction
 from django_otp import devices_for_user
 from rest_framework import generics, status, throttling
 from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from dj_rest_auth.jwt_auth import unset_jwt_cookies
-from django.db import transaction
 
+from .auth_views import AuthActionMixin, LoginThrottle, SecurityActionThrottle
 from .models import BackupCode, User
 from .serializers import UserProfileSerializer
 from .sessions import revoke_sessions
-from .auth_views import AuthActionMixin, LoginThrottle, SecurityActionThrottle
-
 
 logger = logging.getLogger(__name__)
 
@@ -318,16 +316,17 @@ class AccountPreflightView(APIView):
 
     def get(self, request):
         user = request.user
-        from strategies.models import Strategy
+        from backtesting.models import BacktestRun
+        from brokers.models import BrokerCredential
+        from commercial.models import Subscription
         from live_trading.models import TradingSession
         from paper_trading.models import PaperAccount
-        from brokers.models import BrokerCredential
-        from backtesting.models import BacktestRun
+        from strategies.models import Strategy
+
         from .privacy import get_account_exposure
-        from commercial.models import Subscription
         exposure = get_account_exposure(user)
         automatic_renewal = Subscription.objects.filter(user=user, cancel_at_end=False).exclude(provider_id__isnull=True).exclude(provider_id='').exists()
-        
+
         return Response({
             "active_strategies": Strategy.objects.filter(user=user, status='ACTIVE').count(),
             "running_live_sessions": TradingSession.objects.filter(user=user, status='RUNNING').count(),
@@ -351,8 +350,9 @@ class AccountDeactivateView(APIView):
         auth_error = _verify_reauth(user, request.data, require_confirmation="DEACTIVATE")
         if auth_error:
             return Response({"error": auth_error}, status=status.HTTP_400_BAD_REQUEST)
-        from django.db import transaction
         from audit.services import AuditService
+        from django.db import transaction
+
         from users.privacy import shutdown_account
         with transaction.atomic():
             actor_label = user.get_username()
@@ -382,8 +382,9 @@ class AccountDeleteView(APIView):
         auth_error = _verify_reauth(user, request.data, require_confirmation="DELETE")
         if auth_error:
             return Response({"error": auth_error}, status=status.HTTP_400_BAD_REQUEST)
-        from django.db import transaction
         from audit.services import AuditService
+        from django.db import transaction
+
         from users.privacy import shutdown_account
         with transaction.atomic():
             shutdown_account(user, erase=True)

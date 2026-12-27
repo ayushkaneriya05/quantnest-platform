@@ -2,8 +2,8 @@
 from dataclasses import dataclass, field
 
 from .compiler import Program
-from .types import Account, AccountKey, Contract, PositionView, Transition, UnitKey
 from .settlements import SettlementResult
+from .types import Account, AccountKey, Contract, PositionView, Transition, UnitKey
 
 
 @dataclass(slots=True)
@@ -34,12 +34,21 @@ class PositionUpdate:
 class Persist:
     transition: Transition
     command_id: int | None = None
+    queued_ns: int = 0
 
 
 @dataclass(frozen=True, slots=True)
 class Committed:
     account: AccountKey
     revision: int
+
+
+@dataclass(frozen=True, slots=True)
+class CommandFinished:
+    identity: int
+    account: AccountKey
+    error: str = ''
+    cancellation: tuple[str, str] | None = None
 
 
 @dataclass(slots=True)
@@ -54,7 +63,6 @@ class Control:
 class SaveControl:
     identity: int
     account: Account
-    error: str = ''
 
 
 @dataclass(slots=True)

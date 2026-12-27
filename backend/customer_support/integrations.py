@@ -1,6 +1,6 @@
 import httpx
-from django.conf import settings
 from commercial.usage import reject_request
+from django.conf import settings
 
 
 def require_form_verification(token, request, action):

@@ -1,11 +1,12 @@
 """FYERS public symbol master download and instrument mapping."""
+import time
 from datetime import datetime
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 import requests
+from common.enums import Exchange, ExchangeInstrumentType, FyersSegment, InstrumentType, Timezone
 
-from common.enums import Exchange, FyersSegment, ExchangeInstrumentType, InstrumentType, Timezone
 from .base import BaseInstrumentMasterProvider
 
 
@@ -73,9 +74,18 @@ class FyersInstrumentMasterProvider(BaseInstrumentMasterProvider):
 
     @classmethod
     def download(cls, source: str) -> dict:
-        response = requests.get(cls.SOURCES[source], timeout=60)
-        response.raise_for_status()
-        return response.json()
+        last_error: requests.RequestException | None = None
+        for attempt in range(3):
+            try:
+                response = requests.get(cls.SOURCES[source], timeout=(10, 60))
+                response.raise_for_status()
+                return response.json()
+            except requests.RequestException as exc:
+                last_error = exc
+                if attempt < 2:
+                    time.sleep(2 * (attempt + 1))
+        assert last_error is not None
+        raise last_error
 
     @staticmethod
     def _decimal(value):

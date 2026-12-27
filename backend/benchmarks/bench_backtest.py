@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import sys
 import time
-from datetime import datetime, time as dt_time, timedelta
+from datetime import datetime, timedelta
+from datetime import time as dt_time
 from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -14,14 +15,14 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from common.enums import InstrumentType, OrderType, ProductType, QuantityType, QuantityUnit, RuleType, Side
-from execution.preparation import PreparedMarket
-from execution.replay import Replay
-from execution.types import Candle, Contract
-from marketdata.calendar import MarketSessionCalendar
-
-
 def main():
+    from common.enums import InstrumentType, OrderType, ProductType, QuantityType, QuantityUnit, RuleType, Side
+    from execution.preparation import PreparedMarket
+    from execution.replay import Replay
+    from execution.types import Candle, Contract
+    from marketdata.calendar import MarketSessionCalendar
+
+
     ist = ZoneInfo("Asia/Kolkata")
     cal = MarketSessionCalendar("NSE", "Asia/Kolkata", dt_time(9, 15), dt_time(15, 30))
     n_bars = 50_000

@@ -1,11 +1,7 @@
 """Bounded, read-only workspace summaries for Overview."""
 from datetime import timedelta
 from decimal import Decimal
-
-from django.conf import settings
-from django.db.models import Case, Count, Max, Prefetch, Q, Sum, When
-from django.utils import timezone
-from redis.exceptions import RedisError
+from typing import cast
 
 from backtesting.models import BacktestRun
 from brokers.models import BrokerCredential
@@ -14,14 +10,17 @@ from common.list_filters import day_bounds
 from common.models import ExchangeConfig, MarketHoliday
 from common.redis import runtime_redis
 from common.valuation import position_totals
+from django.conf import settings
+from django.db.models import Case, Count, Max, Prefetch, Q, Sum, When
+from django.utils import timezone
 from live_trading.models import LivePosition, LivePositionDrift, TradingSession
 from marketdata.calendar import MarketSessionCalendar
 from marketdata.live_feed import LiveMarketDataRegistry
 from paper_trading.models import PaperPosition, PaperTradingSession
+from redis.exceptions import RedisError
 from strategies.models import Strategy
+from trade_journal.services import SOURCES, trade_queryset
 from trading.models import Position as TerminalPosition
-
-from .services import SOURCES, trade_queryset
 
 
 def overview_sources():
@@ -43,7 +42,7 @@ def market_sessions(now):
         {
             "exchange": config.exchange,
             "segment": config.get_segment_display(),
-            "open": MarketSessionCalendar.from_config(config, getattr(config, "overview_holidays")).is_open(now),
+            "open": MarketSessionCalendar.from_config(config, getattr(config, "overview_holidays", ())).is_open(now),
         }
         for config in configs
     ]
@@ -51,9 +50,9 @@ def market_sessions(now):
 
 def runtime_health():
     try:
-        workers, lease = runtime_redis().mget([
+        workers, lease = cast(list[str | None], runtime_redis().mget([
             "quantnest:execution:workers", "quantnest:lease:market-data",
-        ])
+        ]))
         worker_count = int(workers or 0)
         state = LiveMarketDataRegistry.get_state() if lease else {}
     except (RedisError, OSError, ValueError):
@@ -81,6 +80,8 @@ def deployment_summary(queryset):
         error=Count("id", filter=Q(status=status.ERROR)),
         total=Count("id"),
     )
+    if counts["total"] == 0:
+        return {**counts, "items": []}
     # Show the runs that need action first, then active and paused work.
     items = list(queryset.exclude(status=status.STOPPED).order_by(
         Case(When(status=status.ERROR, then=0),
@@ -106,7 +107,7 @@ def workspace_overview(user):
     today_start, today_end = day_bounds(today)
     sources = overview_sources()
     paper_enabled, live_enabled = "PAPER" in sources, "LIVE" in sources
-    snapshot = {"date": today}
+    snapshot: dict = {"date": today}
     activity = []
 
     for source in sources:
@@ -139,9 +140,12 @@ def workspace_overview(user):
     activity.extend({"kind": "backtest", "id": row["id"], "name": row["name"],
                      "status": row["status"], "at": row["completed_at"]} for row in finished)
     active_backtests = backtests.filter(status__in=(BacktestStatus.PENDING, BacktestStatus.QUEUED, BacktestStatus.RUNNING))
+    run_limit = 3
     active_runs = list(active_backtests.order_by(
         Case(When(status=BacktestStatus.RUNNING, then=0), default=1), "-created_at", "-id",
-    ).values("id", "name", "status", "progress_pct")[:3])
+    ).values("id", "name", "status", "progress_pct")[:run_limit])
+    active_count = len(active_runs) if len(active_runs) < run_limit else active_backtests.count()
+    has_completed = any(row["status"] == BacktestStatus.COMPLETED for row in finished)
 
     brokers = broker_summary(user, now) if live_enabled else []
     drift_count = LivePositionDrift.objects.filter(
@@ -151,7 +155,7 @@ def workspace_overview(user):
         "observed_at": now,
         "today": snapshot,
         "sessions": sessions,
-        "backtests": {"total": active_backtests.count(), "items": active_runs},
+        "backtests": {"total": active_count, "items": active_runs},
         "activity": sorted(activity, key=lambda row: row["at"], reverse=True)[:5],
         "brokers": brokers,
         "position_drift_accounts": drift_count,
@@ -159,7 +163,7 @@ def workspace_overview(user):
         "health": runtime_health(),
         "onboarding": {
             "has_strategy": Strategy.objects.filter(user=user).exists(),
-            "has_backtest": backtests.filter(status=BacktestStatus.COMPLETED).exists(),
+            "has_backtest": has_completed or backtests.filter(status=BacktestStatus.COMPLETED).exists(),
             "has_paper_deployment": bool(sessions.get("paper", {}).get("total")),
         },
     }

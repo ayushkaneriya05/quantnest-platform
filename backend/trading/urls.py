@@ -1,6 +1,7 @@
 from django.urls import path
-from . import views
 from execution.views import SettlementHistoryView
+
+from . import views
 
 urlpatterns = [
     path('settlements/', SettlementHistoryView.as_view(), name='terminal-settlements'),

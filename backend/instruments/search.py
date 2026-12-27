@@ -3,10 +3,10 @@ from __future__ import annotations
 
 from datetime import date
 
+from common.enums import Exchange, FyersSegment, InstrumentType
 from django.db.models import Case, IntegerField, Q, QuerySet, Value, When
 from django.utils import timezone
 
-from common.enums import Exchange, FyersSegment, InstrumentType
 from instruments.models import Instrument
 
 

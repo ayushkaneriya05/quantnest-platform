@@ -1,3 +1,4 @@
+import { BrokerLabel } from "@/shared/components/BrokerLogo";
 import { formatDateTime } from "@/shared/utils/formatters";
 import PropTypes from "prop-types";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/shared/components/ui/dialog";
@@ -37,7 +38,7 @@ export default function LogDetailsModal({ log, open, onOpenChange }) {
             </div>
             <div>
               <p className="text-muted-foreground text-xs uppercase tracking-wider">Broker</p>
-              <p className="font-medium">{log.broker_name}</p>
+              <p className="font-medium"><BrokerLabel broker={log.broker_name} /></p>
             </div>
             <div>
               <p className="text-muted-foreground text-xs uppercase tracking-wider">Timestamp</p>

@@ -1,3 +1,4 @@
+import { BrokerLabel } from "@/shared/components/BrokerLogo";
 import { Fragment } from 'react';
 import { Link } from 'react-router-dom';
 import { ArrowRight, Check, Minus, Server } from 'lucide-react';
@@ -32,7 +33,12 @@ export default function PricingCards() {
           </section>
           {quoted ? <>
             <ul className="space-y-2.5 text-sm">{catalog.features.filter(feature => feature.included_in.length === 1 && feature.included_in.includes(offer.code)).map(feature => <li key={feature.code} className="flex items-center gap-2"><Check className="h-4 w-4 shrink-0 text-brand" />{feature.name}</li>)}</ul>
-            <p className="mt-3 text-sm text-muted-foreground">Includes the research, testing, simulation and review workspace. Supported broker: {catalog.brokers.map(broker => broker.name).join(', ')}.</p>
+            <p className="mt-3 text-sm text-muted-foreground">Includes the research, testing, simulation and review workspace.</p>
+            <div className="mt-3 flex flex-wrap gap-x-3 gap-y-2 text-sm">
+              {catalog.brokers.map(broker => (
+                <BrokerLabel key={broker.code} broker={broker.code}>{broker.name}</BrokerLabel>
+              ))}
+            </div>
             <p className="my-4 text-xs leading-5 text-muted-foreground">{offer.capacity_note}</p>
           </> : <>
             <ul className="space-y-2.5">{highlights.map(key => <li key={key} className="flex items-start justify-between gap-2 text-sm"><span className="text-muted-foreground">{catalog.limit_labels[key]}</span><strong className="shrink-0 tabular-nums">{formatNumber(offer.limits[key] / catalog.limit_divisors[key])}</strong></li>)}</ul>

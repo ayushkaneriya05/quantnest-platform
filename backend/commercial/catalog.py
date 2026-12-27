@@ -3,7 +3,10 @@
 The constants below seed a fresh database. Runtime terms come from
 the active database revision; published and purchased snapshots are immutable.
 """
+import logging
 from copy import deepcopy
+
+logger = logging.getLogger(__name__)
 
 REVISION = "2026-11-research-open-1"
 TOKENS_PER_CREDIT = 1000
@@ -144,7 +147,7 @@ def invalidate_active_catalog_cache() -> None:
     try:
         _catalog_cache().delete(ACTIVE_CATALOG_CACHE_KEY)
     except Exception:
-        pass
+        logger.warning("Active catalog invalidation failed", exc_info=True)
 
 
 def get_active_catalog():
@@ -164,7 +167,7 @@ def get_active_catalog():
     try:
         c.set(ACTIVE_CATALOG_CACHE_KEY, row, timeout=ACTIVE_CATALOG_CACHE_TTL)
     except Exception:
-        pass
+        logger.debug("Active catalog cache write failed", exc_info=True)
     return row
 
 
@@ -172,6 +175,7 @@ def publish_catalog(catalog):
     """Activate a validated snapshot without changing existing purchased terms."""
     from django.db import transaction
     from django.utils import timezone
+
     from .models import CatalogRevision
     with transaction.atomic():
         # A fresh database is seeded during migration, so this serializes all

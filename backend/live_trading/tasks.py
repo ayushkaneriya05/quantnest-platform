@@ -1,10 +1,10 @@
 import logging
 from hashlib import sha256
 
-from celery import shared_task
-
 from brokers.models import BrokerCredential
+from celery import shared_task
 from execution.order_reports import ACTIVE
+
 from .models import TradingSession
 
 logger = logging.getLogger(__name__)
@@ -13,15 +13,15 @@ logger = logging.getLogger(__name__)
 def _check_broker_position_drift(credential):
     """Detect and persist out-of-band manual/RMS position drift between QuantNest and broker."""
     from collections import defaultdict
-    from django.utils import timezone
+
     from brokers.services import BrokerService
     from common.enums import NotificationType, Side
+    from django.utils import timezone
     from notifications.services import NotificationService
+
     from .models import LivePosition, LivePositionDrift
 
     adapter = BrokerService.get_adapter(credential)
-    if not adapter.capabilities.supports_positions_sync:
-        return None
     broker_positions = adapter.get_positions()
     broker_net: dict[tuple[str, str], int] = defaultdict(int)
     for bp in broker_positions:
@@ -31,7 +31,7 @@ def _check_broker_position_drift(credential):
     open_local = LivePosition.objects.filter(broker_credential=credential, quantity__gt=0).select_related("instrument")
     for lp in open_local:
         signed_qty = int(lp.quantity) if lp.side == Side.BUY else -int(lp.quantity)
-        local_net[lp.instrument.sym_ticker, lp.product_type] += signed_qty
+        local_net[adapter.position_drift_symbol(lp.instrument, lp.product_type), lp.product_type] += signed_qty
 
     all_keys = sorted(set(local_net.keys()) | {k for k, qty in broker_net.items() if qty != 0})
     drift_items: list[dict] = []
@@ -85,8 +85,9 @@ def reconcile_all_active_accounts(credential_id=None):
     broker credential. The periodic Celery Beat invocation omits it and keeps
     reconciling all active accounts.
     """
-    from live_trading.order_processor import reconcile_orders
     from django.db.models import Q
+
+    from live_trading.order_processor import reconcile_orders
 
     active_sessions = TradingSession.objects.filter(
         Q(status__in=["RUNNING", "PAUSED", "STOPPING", "ERROR"])

@@ -2,20 +2,28 @@
 import logging
 from decimal import Decimal
 
-from django.db import transaction
-from django.db.models import Avg, Count, Exists, OuterRef, Q, Sum
-from django.core.cache import cache
-from django.utils import timezone
-from django.utils.dateparse import parse_datetime
-
 from brokers.models import BrokerCredential, BrokerSession
 from brokers.services import BrokerService
-from common.enums import OrderStatus, NotificationType
+from common.enums import ExecutionSessionStatus, NotificationType, OrderStatus
 from common.list_filters import day_bounds
+from django.core.cache import cache
+from django.db import transaction
+from django.db.models import Avg, Count, Exists, OuterRef, Q, Sum
+from django.utils import timezone
+from django.utils.dateparse import parse_datetime
+from execution.lifecycle import request_session_refresh
 from execution.order_reports import ACTIVE
 from notifications.services import NotificationService
-from execution.lifecycle import request_session_refresh
-from .models import ExecutionLog, LiveOrder, LivePosition, LiveStrategyAllocation, LiveTrade, SlippageRecord, TradingSession
+
+from .models import (
+    ExecutionLog,
+    LiveOrder,
+    LivePosition,
+    LiveStrategyAllocation,
+    LiveTrade,
+    SlippageRecord,
+    TradingSession,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +33,15 @@ class LiveExecutionService:
 
     Numerical decisions and financial fills belong to the shared execution kernel.
     """
+
+    @staticmethod
+    def notify_feed_disconnect():
+        if not cache.add("market_feed_disconnect_notification", True, 600):
+            return
+        for user_id in TradingSession.objects.filter(status=ExecutionSessionStatus.RUNNING).values_list("user_id", flat=True).distinct():
+            NotificationService.notify(user_id=user_id, title="Live market data feed disconnected",
+                message="Live strategies need the feed to reconnect and publish observations before new entries can resume.",
+                type=NotificationType.CRITICAL, data={"module": "marketdata"})
 
     @staticmethod
     def update_allocation(allocation, allocation_amount: Decimal):
@@ -41,9 +58,9 @@ class LiveExecutionService:
             committed = max(allocation.margin_used + allocation.reserved_capital - allocation.realized_pnl, Decimal('0'))
             if values['allocated_capital'] < committed:
                 raise ValueError('Allocation cannot be reduced below committed position and order capital')
+            from common.enums import ExecutionCommandType, ExecutionMode
             from execution.models import Command
             from execution.repository import enqueue
-            from common.enums import ExecutionMode, ExecutionCommandType
             if Command.objects.filter(
                 mode=ExecutionMode.LIVE, account_id=allocation.broker_credential_id,
                 applied_at__isnull=True, payload__has_key='allocation_changes',
@@ -70,22 +87,27 @@ class LiveExecutionService:
     @staticmethod
     def deploy_session(user, strategy, version, allocation_amount: Decimal, broker_credential):
         """Validate & sync broker funds outside DB locks, then admit deployment atomically."""
-        from execution.lifecycle import require_execution_scope
         from common.enums import ExecutionScope
+        from execution.lifecycle import require_execution_scope
         from strategies.models import Strategy
         from strategies.services import StrategyDeploymentService
         require_execution_scope(ExecutionScope.LIVE)
         if not user.is_active or strategy.user_id != user.pk or broker_credential.user_id != user.pk:
             raise ValueError("Select your own active user account, strategy and broker account.")
+        if strategy.status != "ACTIVE" or not strategy.live_trading_enabled:
+            raise ValueError("Activate this strategy and enable Live trading before deployment.")
+        if not broker_credential.is_active or not broker_credential.is_verified:
+            raise ValueError("Connect and verify the broker account before deployment.")
         if version.strategy_id != strategy.pk:
             raise ValueError("Select a saved version of this strategy.")
         adapter = BrokerService.get_adapter(broker_credential)
         StrategyDeploymentService.validate_snapshot(version.config_snapshot, "live", broker_adapter=adapter)
         # Perform external broker session check & funds sync BEFORE acquiring DB row locks.
-        adapter.prepare_strategy(version.config_snapshot, adapter.get_session())
+        broker_session = adapter.get_session()
+        adapter.prepare_strategy(version.config_snapshot, broker_session)
         funds = LiveExecutionService.sync_funds(broker_credential)
         with transaction.atomic():
-            broker_credential = BrokerCredential.objects.select_for_update().get(pk=broker_credential.pk)
+            broker_credential = LiveExecutionService._lock_prepared_connection(broker_credential, broker_session)
             strategy = Strategy.objects.select_for_update().get(pk=strategy.pk)
             if strategy.status != "ACTIVE" or not strategy.live_trading_enabled:
                 raise ValueError("Activate this strategy and enable Live trading before deployment.")
@@ -142,32 +164,36 @@ class LiveExecutionService:
         return session
 
     @staticmethod
+    def _lock_prepared_connection(credential, broker_session):
+        current = BrokerCredential.objects.select_for_update().get(pk=credential.pk)
+        if (not current.is_active or not current.is_verified or current.updated_at != credential.updated_at
+                or not current.sessions.filter(pk=broker_session.pk, is_valid=True, token_expiry__gt=timezone.now()).exists()):
+            raise ValueError("The broker connection changed during preparation. Reconnect if needed and try again.")
+        return current
+
+    @staticmethod
     def resume_session(session):
-        from execution.lifecycle import require_execution_scope
         from common.enums import ExecutionScope
+        from execution.lifecycle import require_execution_scope
         from strategies.services import StrategyDeploymentService
         require_execution_scope(ExecutionScope.LIVE)
-        # Perform external broker session verification & funds sync BEFORE acquiring DB row locks.
+        candidate_version = getattr(session.allocation, "deployed_version", None)
+        if candidate_version is None:
+            raise ValueError('Select a saved strategy version before resuming this deployment.')
         credential = BrokerCredential.objects.get(pk=session.broker_credential_id)
         adapter = BrokerService.get_adapter(credential)
-        candidate_version = getattr(session.allocation, "deployed_version", None)
+        StrategyDeploymentService.validate_snapshot(candidate_version.config_snapshot, 'live', broker_adapter=adapter)
         broker_session = adapter.get_session()
-        if candidate_version:
-            adapter.prepare_strategy(candidate_version.config_snapshot, broker_session)
+        adapter.prepare_strategy(candidate_version.config_snapshot, broker_session)
         LiveExecutionService.sync_funds(credential)
         with transaction.atomic():
-            # Serialize resume with disconnect/reconfiguration after external HTTP completes.
-            credential = BrokerCredential.objects.select_for_update().get(pk=session.broker_credential_id)
-            if not credential.is_active or not credential.sessions.filter(is_valid=True, token_expiry__gt=timezone.now()).exists():
-                raise ValueError("Reconnect your broker account before resuming this deployment.")
-            LiveStrategyAllocation.objects.select_for_update().get(pk=session.allocation_id)
+            LiveExecutionService._lock_prepared_connection(credential, broker_session)
+            allocation = LiveStrategyAllocation.objects.select_for_update().get(pk=session.allocation_id)
             session = TradingSession.objects.select_for_update().get(pk=session.pk)
             if session.status not in {'PAUSED', 'STOPPED', 'ERROR'}:
                 raise ValueError('Only paused, stopped or failed sessions can be resumed.')
-            allocation = session.allocation
-            if allocation is None or allocation.deployed_version is None:
-                raise ValueError('Select a saved strategy version before resuming this deployment.')
-            StrategyDeploymentService.validate_snapshot(allocation.deployed_version.config_snapshot, 'live', broker_adapter=adapter)
+            if session.allocation_id != allocation.pk or allocation.deployed_version_id != candidate_version.pk:
+                raise ValueError('The deployed version changed during preparation. Try again.')
             if session.strategy.status != 'ACTIVE' or not session.strategy.live_trading_enabled:
                 raise ValueError('Activate the strategy and enable live trading before resuming this session.')
             was_stopped = session.status == "STOPPED"
@@ -237,9 +263,9 @@ class LiveExecutionService:
     @staticmethod
     def sync_funds(credential):
         """Fetch fresh funds and cache - uses BrokerService abstraction."""
+        from common.enums import ExecutionCommandType, ExecutionMode
         from execution.models import AccountCheckpoint
         from execution.repository import enqueue
-        from common.enums import ExecutionCommandType, ExecutionMode
         revision = AccountCheckpoint.objects.filter(mode=ExecutionMode.LIVE, account_id=credential.pk).values_list("revision", flat=True).first() or 0
         requested_at = timezone.now()
         funds_payload = BrokerService.get_funds(credential)

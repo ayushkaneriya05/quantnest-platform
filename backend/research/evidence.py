@@ -1,5 +1,6 @@
 """Store calculated tables once; hydrate them only for model tools or one-row previews."""
 from copy import deepcopy
+
 from .models import ResearchEvidenceRow
 
 

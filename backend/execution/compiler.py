@@ -11,17 +11,35 @@ from math import ceil, isfinite
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
-from common.enums import CandleTimeframe, ComparisonOperator, LogicalOperator, OperandType, ProductType, RuleType, Side, StrategyType
-from strategies.specification.operands import POSITION_OPERANDS, get_operand_parameter_config, get_operand_parameter_defaults
+from common.enums import (
+    CandleTimeframe,
+    ComparisonOperator,
+    LogicalOperator,
+    OperandType,
+    ProductType,
+    RuleType,
+    Side,
+    StrategyType,
+)
 from marketdata.calendar import day_start
 from marketdata.contracts import interval_minutes, source_timeframe
+from strategies.specification.operands import (
+    POSITION_OPERANDS,
+    get_operand_parameter_config,
+    get_operand_parameter_defaults,
+)
 
+from .expressions import (
+    Calculation,
+    compile_arithmetic,
+    compile_condition,
+    compile_numeric,
+    input_requirements,
+    parse_arithmetic_expression,
+    validate_tree,
+)
 from .features import Feature, RollingFeature
 from .indicators import IndicatorRegistry
-from .expressions import (
-    Calculation, compile_arithmetic, compile_condition, compile_numeric,
-    input_requirements, parse_arithmetic_expression, validate_tree,
-)
 from .types import Candle
 
 if TYPE_CHECKING:
@@ -169,7 +187,7 @@ class Operand:
     timeframe: str
     parameters: dict
     feature: FeatureKey | None = None
-    variables: tuple[tuple[str, 'Operand'], ...] = ()
+    variables: tuple[tuple[str, Operand], ...] = ()
     tick_sensitive: bool = False
     calculation: Calculation | None = None
     capture: tuple[str, str] | None = None
@@ -193,7 +211,7 @@ class Group:
     rules: tuple[Rule, ...]
     tick_sensitive: bool
     conditions: tuple = ()
-    setup: 'Setup | None' = None
+    setup: Setup | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -356,6 +374,20 @@ class Program:
                 return True  # A missed close stays due when the market next opens.
         deadline = self.square_off_deadline(since if since is not None else at, calendar=calendar)
         return deadline is not None and at >= deadline
+
+
+def route_compiler(config: dict, version: int, *, live=False):
+    """Reuse rules within one snapshot build. Calendar pairs determine warmup and timing."""
+    templates = {}
+
+    def bind(calendar, signal_calendar, binding, **options) -> Program:
+        key = calendar, signal_calendar
+        if key not in templates:
+            program = compile_strategy(config, version, calendar=calendar, signal_calendar=signal_calendar)
+            templates[key] = program.for_live() if live else program
+        return replace(templates[key], binding=binding, _deadline_cache={}, **options)
+
+    return bind
 
 
 def compile_strategy(config: dict, version: int, *, calendar, signal_calendar=None, numeric_outputs=None) -> Program:

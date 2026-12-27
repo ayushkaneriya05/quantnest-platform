@@ -1,9 +1,11 @@
 import logging
 from copy import deepcopy
+
 from django.db import transaction
 from django.utils import timezone
-from .models import Strategy, StrategyVersion, StrategyTag
 from execution.order_reports import ACTIVE
+
+from .models import Strategy, StrategyTag, StrategyVersion
 
 logger = logging.getLogger(__name__)
 
@@ -80,9 +82,9 @@ class StrategyLifecycleService:
     @staticmethod
     def halt_and_archive(strategy, user):
         """Reuse session square-off; archive only after confirmed settlement."""
-        from live_trading.models import TradingSession, LivePosition
-        from live_trading.services import LiveExecutionService
         from django.db.models import Q
+        from live_trading.models import LivePosition, TradingSession
+        from live_trading.services import LiveExecutionService
         if strategy.user_id != user.pk:
             raise ValueError('Choose one of your own strategies.')
         if strategy.status == 'ARCHIVED':
@@ -110,11 +112,12 @@ class StrategyDeploymentService:
     @staticmethod
     def validate_snapshot(snapshot, mode='paper', *, broker_adapter=None):
         """Validate the immutable configuration that execution will actually use."""
+        from common.enums import InstrumentType, QuantityType, QuantityUnit, RuleType, Side, StrategyType
+        from execution.preparation import compile_markets
         from instruments.services import InstrumentResolver
         from rest_framework.exceptions import ValidationError
-        from common.enums import InstrumentType, QuantityType, QuantityUnit, RuleType, Side, StrategyType
+
         from .definitions import document_from_snapshot, validate_definition
-        from execution.preparation import compile_markets
         StrategySnapshotService.validate_config_snapshot(snapshot)
         try:
             validate_definition(document_from_snapshot(snapshot))
@@ -170,9 +173,9 @@ class StrategyDeploymentService:
         if scope == 'live':
             from brokers.models import BrokerCredential
             from brokers.services import BrokerService
-            from execution.lifecycle import require_execution_scope
             from common.enums import ExecutionScope
-            from live_trading.models import LiveStrategyAllocation, LiveOrder, LivePosition, TradingSession
+            from execution.lifecycle import require_execution_scope
+            from live_trading.models import LiveOrder, LivePosition, LiveStrategyAllocation, TradingSession
             require_execution_scope(ExecutionScope.LIVE)
             credential = BrokerCredential.objects.select_for_update().get(pk=allocation.broker_credential_id)
             broker_adapter = BrokerService.get_adapter(credential)
@@ -181,7 +184,7 @@ class StrategyDeploymentService:
             orders = LiveOrder.objects.filter(allocation=allocation)
             sessions = list(TradingSession.objects.select_for_update().filter(allocation=allocation))
         else:
-            from paper_trading.models import CapitalAllocation, PaperAccount, PaperPosition, PaperOrder
+            from paper_trading.models import CapitalAllocation, PaperAccount, PaperOrder, PaperPosition
             PaperAccount.objects.select_for_update().filter(allocation=allocation).first()
             allocation = CapitalAllocation.objects.select_for_update().get(pk=allocation.pk, portfolio__user=user)
             positions = PaperPosition.objects.filter(account__allocation=allocation, quantity__gt=0)
@@ -230,8 +233,8 @@ class StrategyDeploymentService:
     @staticmethod
     def validate_strategy_lifecycle(strategy):
         """Reject status changes while any deployment is running or paused."""
-        from paper_trading.models import PaperTradingSession
         from live_trading.models import TradingSession
+        from paper_trading.models import PaperTradingSession
 
         paper_count = PaperTradingSession.objects.filter(strategy=strategy, status__in=['RUNNING', 'PAUSED', 'STOPPING', 'ERROR']).count()
         live_count = TradingSession.objects.filter(strategy=strategy, status__in=['RUNNING', 'PAUSED', 'STOPPING', 'ERROR']).count()

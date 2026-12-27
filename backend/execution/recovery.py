@@ -8,21 +8,28 @@ from datetime import timedelta
 from decimal import Decimal
 from uuid import NAMESPACE_URL, uuid5
 
-from django.utils import timezone
-
 from common.costs import snapshot_charge_profile
-from common.enums import ExecutionMode, ExecutionSessionStatus, InstrumentType, OrderIntent, OrderType, Side, TerminalOrderType
+from common.enums import (
+    ExecutionMode,
+    ExecutionSessionStatus,
+    InstrumentType,
+    OrderIntent,
+    OrderType,
+    Side,
+    TerminalOrderType,
+)
+from django.utils import timezone
 from instruments.services import InstrumentResolver
 
 from .ledger import ACTIVE_STATUSES, margin
 from .preparation import contract_from_instrument
 from .repository import initialize_account, restore_account
-from .types import Account, EntryLot, Order, Position, ZERO, route_key, terminal_key
+from .types import ZERO, Account, EntryLot, Order, Position, route_key, terminal_key
 
 
 def sessions_for_account(key):
-    from paper_trading.models import PaperTradingSession
     from live_trading.models import TradingSession
+    from paper_trading.models import PaperTradingSession
     mode, identity = key
     if mode == ExecutionMode.TERMINAL:
         return []
@@ -59,8 +66,8 @@ def configure_sessions(account: Account, sessions) -> None:
 
 def _strategy_account(key) -> Account:
     from brokers.models import BrokerFundsSnapshot
-    from paper_trading.models import PaperAccount, PaperPosition, PaperOrder
-    from live_trading.models import LivePosition, LiveOrder
+    from live_trading.models import LiveOrder, LivePosition
+    from paper_trading.models import PaperAccount, PaperOrder, PaperPosition
     mode, identity = key
     sessions = sessions_for_account(key)
     if mode == ExecutionMode.PAPER:
@@ -72,7 +79,6 @@ def _strategy_account(key) -> Account:
         )
         positions = PaperPosition.objects.filter(account_id=identity)
         orders = PaperOrder.objects.filter(account_id=identity, status__in=ACTIVE_STATUSES)
-        session_by_allocation = {session.allocation_id: session for session in sessions}
     else:
         funds = BrokerFundsSnapshot.objects.filter(credential_id=identity).first()
         if funds is None:
@@ -81,12 +87,9 @@ def _strategy_account(key) -> Account:
                           broker_observed_at=funds.snapshot_time)
         positions = LivePosition.objects.filter(broker_credential_id=identity)
         orders = LiveOrder.objects.filter(broker_credential_id=identity, status__in=ACTIVE_STATUSES)
-        session_by_allocation = {session.allocation_id: session for session in sessions}
+    session_by_allocation = {session.allocation_id: session for session in sessions} if account.live else {}
     configure_sessions(account, sessions)
     def _resolve_paper_session(record):
-        alloc_id = getattr(record, 'allocation_id', None)
-        if alloc_id is not None and alloc_id in session_by_allocation:
-            return session_by_allocation[alloc_id]
         target = (record.route_id, record.leg_id)
         for candidate in sessions:
             if candidate.strategy_id == record.strategy_id and any(
@@ -147,8 +150,11 @@ def _strategy_account(key) -> Account:
 
 
 def _terminal_account(identity: int) -> Account:
-    from trading.models import Account as AccountRecord, Position as PositionRecord, Order as OrderRecord, TradeHistory
     from common.enums import TerminalOrderStatus
+    from trading.models import Account as AccountRecord
+    from trading.models import Order as OrderRecord
+    from trading.models import Position as PositionRecord
+    from trading.models import TradeHistory
     record = AccountRecord.objects.select_related('charge_profile').get(pk=identity)
     account = Account((ExecutionMode.TERMINAL, identity), record.balance,
         realized=record.realized_pnl, charges_paid=record.charges_paid,
@@ -189,8 +195,9 @@ def _terminal_account(identity: int) -> Account:
         account.positions[unit], account.position_revisions[unit] = position, 1
         if contract.instrument_type != InstrumentType.FUTURE:
             account.balance += contract.value(row.average_price, row.quantity)
-    from .models import Command
     from common.enums import ExecutionCommandType
+
+    from .models import Command
     queued = Command.objects.filter(mode=ExecutionMode.TERMINAL, account_id=identity,
         kind=ExecutionCommandType.ORDER, applied_at__isnull=True).values('request_id')
     for row in OrderRecord.objects.filter(account_id=identity, status=TerminalOrderStatus.OPEN).exclude(
@@ -228,76 +235,80 @@ def recover_account(key) -> Account:
     return initialize_account(account)
 
 
-def load_configuration(key, *, instrument_ids=(), committed=False):
+def load_configuration(key, *, instrument_ids=(), committed_state: Account | None = None):
     """Compile immutable inputs off the CPU workers, once per configuration change."""
-    from django.utils import timezone
     from instruments.models import Instrument
     from marketdata.calendar import MarketSessionCalendar
 
-    state = restore_account(key, include_history=False)
+    state = committed_state if committed_state is not None else restore_account(key, include_history=False)
     ids = set(instrument_ids)
+    retained_by_session = {}
+    pinned_by_unit = {}
     if state:
-        ids.update(position.contract.instrument_id for position in state.positions.values())
-        ids.update(order.contract.instrument_id for order in state.orders.values() if order.status in ACTIVE_STATUSES)
+        for owned in (*state.positions.values(), *state.working.values()):
+            identity = owned.contract.instrument_id
+            ids.add(identity)
+            # An existing position takes precedence over a pending order.
+            pinned_by_unit.setdefault(owned.unit, identity)
+            retained_by_session.setdefault(owned.unit[1], {}).setdefault(owned.unit[2:], set()).add(identity)
     sessions, programs, bindings, input_programs = {}, {}, {}, {}
-    prepared_calendars = {}
+    prepared_calendars, instruments = {}, {}
     today = timezone.localdate()
-    from .preparation import compile_markets
     from paper_trading.models import PaperTradingSession
+
+    from .preparation import compile_markets
     for session in sessions_for_account(key):
         version = deployed_version(session)
         status = session.status
-        if committed and state is not None:
+        if committed_state is not None:
             # Startup restores the version actually owned by this checkpoint.
             # A newer user request may still be pending or may have been rejected.
-            applied = state.versions.get(session.pk, version.pk)
+            applied = committed_state.versions.get(session.pk, version.pk)
             if applied != version.pk:
                 from strategies.models import StrategyVersion
                 version = StrategyVersion.objects.get(pk=applied, strategy_id=session.strategy_id)
-            status = state.statuses.get(session.pk, status)
+            status = committed_state.statuses.get(session.pk, status)
         snapshot = version.config_snapshot
-        retained = {}
-        if state:
-            for owned in (*state.positions.values(), *state.working.values()):
-                if owned.unit[1] == session.pk:
-                    retained.setdefault(owned.unit[2:], set()).add(owned.contract.instrument_id)
-        compiled = compile_markets(snapshot, version.pk, retained=retained)
-        loaded_cals: set[int] = set()
-        for identity, calendar in compiled.calendars.items():
-            # Deduplicate holiday loading across shared segment calendars (1 query per segment, not 512).
-            if id(calendar) not in loaded_cals:
+        retained = retained_by_session.get(session.pk, {})
+        # A stop without close retains the rules for owned exposure.
+        compiled = compile_markets(snapshot, version.pk, retained=retained) if status != ExecutionSessionStatus.STOPPED or retained else None
+        if compiled is not None:
+            instruments.update(compiled.instruments)
+            prepared_calendars.update(compiled.calendars)
+            for calendar in set(compiled.calendars.values()):
                 calendar.load_holidays(today-timedelta(days=7), today+timedelta(days=31))
-                loaded_cals.add(id(calendar))
-            prepared_calendars[identity] = calendar
         sizing = {}
         for watch in snapshot['watchlist_instruments']:
             rule = InstrumentResolver.sizing_for(watch, snapshot['position_sizing_rule'])
             unit = route_key(key[0], session.pk, watch)
             route = unit[2:]
-            if status != ExecutionSessionStatus.STOPPED:
+            if compiled is not None and (status != ExecutionSessionStatus.STOPPED or route in retained):
                 program = compiled.programs[route]
                 binding = compiled.bindings[route]
                 sources = {'signal': compiled.instruments[binding['signal']].sym_ticker}
                 if program.selection is not None:
                     from dataclasses import replace
-                    owned = state.positions.get(unit) if state else None
-                    working = next((order for order in state.working.values() if order.unit == unit), None) if state else None
-                    pinned = owned or working
-                    if pinned is not None:
-                        if program.binding is None:
-                            raise ValueError('Automatic selection program is missing its route binding.')
-                        program = replace(program, binding=(program.binding[0], pinned.contract.instrument_id))
+                    if unit in pinned_by_unit:
+                        program = replace(program, binding=(binding['signal'], pinned_by_unit[unit]))
+                    if status == ExecutionSessionStatus.STOPPED:
+                        program = replace(program, candidates={identity: program.candidates[identity]
+                                            for identity in retained[route]})
                     ids.update(program.candidates)
                     sources.update({str(identity): symbol for identity, symbol in program.candidates.items()})
                 else:
                     ids.add(binding['trade'])
                     sources['trade'] = compiled.instruments[binding['trade']].sym_ticker
                 programs[unit], bindings[unit] = program, sources
-                for role, symbol in sources.items():
-                    projection = program
-                    if program.selection is not None or binding['signal'] != binding['trade']:
-                        projection = projection.for_source('signal' if role == 'signal' else 'trade')
-                    input_programs.setdefault(symbol, {})[unit] = projection
+                split = program.selection is not None or binding['signal'] != binding['trade']
+                signal = program.for_source('signal') if split else program
+                trade = program.for_source('trade') if split else program
+                input_programs.setdefault(sources['signal'], {})[unit] = signal
+                if program.selection is None:
+                    if split:
+                        input_programs.setdefault(sources['trade'], {})[unit] = trade
+                elif trade.counts:
+                    for symbol in program.candidates.values():
+                        input_programs.setdefault(symbol, {})[unit] = trade
             sizing[unit] = rule
         paper = isinstance(session, PaperTradingSession)
         allocation = session.allocation
@@ -311,7 +322,11 @@ def load_configuration(key, *, instrument_ids=(), committed=False):
             close_on_stop=bool(state and session.status == ExecutionSessionStatus.STOPPING
                               and state.close_on_stop.get(session.pk, False)))
     contracts, calendars = {}, {}
-    for instrument in Instrument.objects.filter(pk__in=ids):
+    instruments.update(Instrument.objects.in_bulk(ids - instruments.keys()))
+    for identity in ids:
+        instrument = instruments.get(identity)
+        if instrument is None:
+            continue
         contract = contract_from_instrument(instrument)
         calendar = prepared_calendars.get(instrument.pk)
         if calendar is None:

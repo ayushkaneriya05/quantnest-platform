@@ -1,24 +1,26 @@
-from common.enums import (
-    InstrumentType,
-    TerminalOrderStatus, Side, TERMINAL_USER_ORDER_TYPES,
-    TERMINAL_PRICE_REQUIRED_TYPES, TERMINAL_TRIGGER_REQUIRED_TYPES,
-)
 from decimal import Decimal
 
+from common.costs import snapshot_charge_profile
+from common.enums import (
+    TERMINAL_PRICE_REQUIRED_TYPES,
+    TERMINAL_TRIGGER_REQUIRED_TYPES,
+    TERMINAL_USER_ORDER_TYPES,
+    InstrumentType,
+    Side,
+    TerminalOrderStatus,
+)
 from django.db import transaction
 from django.db.models import F, Sum
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
-from rest_framework.exceptions import ValidationError
-
+from execution.preparation import contract_from_instrument
 from instruments.models import Instrument
 from instruments.search import search_instruments
+from marketdata.calendar import MarketSessionCalendar
+from rest_framework.exceptions import ValidationError
 
 from .models import Account, Order, Position, Watchlist
 from .signals import order_status_changed
-from common.costs import snapshot_charge_profile
-from execution.preparation import contract_from_instrument
-from marketdata.calendar import MarketSessionCalendar
 
 
 class TradingInstrumentService:
@@ -93,10 +95,10 @@ class TradingOrderService:
 
     @classmethod
     def required_cash(cls, order, account, price):
+        from common.enums import ExecutionMode
         from execution.ledger import margin
         from execution.preparation import contract_from_instrument
         from execution.types import Account as FinancialAccount
-        from common.enums import ExecutionMode
         if order.reduce_only:
             return Decimal('0')
         position = Position.objects.filter(account=account, instrument=order.instrument).first()
@@ -116,10 +118,14 @@ class TradingOrderService:
     @transaction.atomic
     def create_order(cls, user, validated_data):
         from uuid import uuid4
+
+        from common.enums import ExecutionCommandType, ExecutionMode
         from execution.preparation import contract_from_instrument
         from execution.repository import enqueue
-        from common.enums import ExecutionMode, ExecutionCommandType
-        cls.validate_payload(validated_data)
+        try:
+            cls.validate_payload(validated_data)
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from None
         data = dict(validated_data)
         instrument = data.pop('instrument')
         account = TradingAccountService.get_or_create_account(user)
@@ -127,9 +133,12 @@ class TradingOrderService:
         if not user.is_active:
             raise ValidationError("This account is inactive.")
         calendar = cls.require_session(instrument)
-        contract_from_instrument(instrument).validate(data['quantity'],
-            tuple(data.get(key) for key in ('price', 'trigger_price', 'stop_loss', 'take_profit')),
-            timezone.now().astimezone(calendar.zone))
+        try:
+            contract_from_instrument(instrument).validate(data['quantity'],
+                tuple(data.get(key) for key in ('price', 'trigger_price', 'stop_loss', 'take_profit')),
+                timezone.now().astimezone(calendar.zone))
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from None
         order = Order.objects.create(account=account, instrument=instrument, request_id=uuid4(),
             charge_profile_snapshot=snapshot_charge_profile(account.charge_profile), **data)
         enqueue(ExecutionMode.TERMINAL, account.pk, ExecutionCommandType.ORDER, {
@@ -147,15 +156,15 @@ class TradingOrderService:
     @staticmethod
     @transaction.atomic
     def cancel_order(order):
+        from common.enums import ExecutionCommandType, ExecutionMode
         from execution.repository import enqueue
-        from common.enums import ExecutionMode, ExecutionCommandType
         order = Order.objects.select_for_update().get(pk=order.pk)
         if order.status != TerminalOrderStatus.OPEN:
             return order
         enqueue(ExecutionMode.TERMINAL, order.account_id, ExecutionCommandType.CANCEL,
             {'identity': str(order.request_id)})
         return order
-        
+
 
 
     @staticmethod
@@ -169,10 +178,10 @@ class TradingOrderService:
 
     @staticmethod
     def position_margin(account, instrument, quantity, price):
+        from common.enums import ExecutionMode
         from execution.ledger import margin
         from execution.preparation import contract_from_instrument
         from execution.types import Account as FinancialAccount
-        from common.enums import ExecutionMode
         state = FinancialAccount((ExecutionMode.TERMINAL, account.pk), account.balance,
             futures_margin_pct=account.futures_margin_pct, short_option_margin_pct=account.short_option_margin_pct)
         contract = contract_from_instrument(instrument)
@@ -203,6 +212,7 @@ class TradingTerminalService:
     @staticmethod
     def build_snapshot(user, watchlist_id=0):
         from marketdata.quotes import read_quotes
+
         from .serializers import InstrumentSerializer, OrderSerializer, PositionSerializer
 
         account = TradingAccountService.get_or_create_account(user)
@@ -213,7 +223,7 @@ class TradingTerminalService:
 
         position_data = PositionSerializer(positions, many=True).data
         unrealized_pnl = market_value = margin = Decimal("0")
-        for position, row in zip(positions, position_data):
+        for position, row in zip(positions, position_data, strict=True):
             mark = TradingOrderService.get_position_mark(
                 position,
                 quote=quotes_by_symbol.get(position.instrument.sym_ticker),

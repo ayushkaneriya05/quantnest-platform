@@ -1,5 +1,5 @@
 """Shared display/valuation prices. Execution uses the local observation buffer."""
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from math import isfinite
 from typing import TypedDict, cast
 
@@ -42,9 +42,10 @@ def publish_quotes_batch(quotes: dict[str, dict]) -> dict[str, QuoteSnapshot]:
 
 def _stored_quote(symbol: str) -> dict:
     from instruments.models import Instrument
+
     from .calendar import MarketSessionCalendar, day_start
     from .models import Candle
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     try:
         calendar = MarketSessionCalendar.for_symbol(symbol)
     except (ValueError, Instrument.DoesNotExist):

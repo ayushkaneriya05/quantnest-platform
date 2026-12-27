@@ -1,20 +1,24 @@
 from decimal import Decimal, InvalidOperation
+
 from common.costs import snapshot_charge_profile
+from common.enums import (
+    NotificationType,
+    TransactionType,
+)
 from django.db import transaction
 from django.utils import timezone
 from execution.lifecycle import request_session_refresh
-
-from common.enums import (
-    TransactionType,
-    NotificationType,
-)
 from notifications.services import NotificationService
 
 from .models import (
-    PaperOrder, PaperPosition, PaperAccount, PaperTradingSession,
-    Portfolio, CapitalAllocation, FundTransaction
+    CapitalAllocation,
+    FundTransaction,
+    PaperAccount,
+    PaperOrder,
+    PaperPosition,
+    PaperTradingSession,
+    Portfolio,
 )
-
 
 DEFAULT_VIRTUAL_CAPITAL = Decimal("1000000")
 
@@ -84,9 +88,9 @@ class PortfolioService:
     @staticmethod
     @transaction.atomic
     def update_allocation(allocation: CapitalAllocation, amount: Decimal):
+        from common.enums import ExecutionCommandType, ExecutionMode
         from execution.models import Command
         from execution.repository import enqueue
-        from common.enums import ExecutionMode, ExecutionCommandType
         allocation = CapitalAllocation.objects.select_for_update().get(pk=allocation.pk)
         portfolio = Portfolio.objects.select_for_update().get(pk=allocation.portfolio_id)
         account = PaperAccount.objects.select_for_update().filter(allocation_id=allocation.pk).first()
@@ -126,8 +130,8 @@ class PortfolioService:
         from django.contrib.auth import get_user_model
         get_user_model().objects.select_for_update().get(pk=account.user_id)
         account = PaperAccount.objects.select_for_update().select_related("allocation").get(pk=account.pk)
-        from execution.models import AccountCheckpoint, Command, EvaluationCheckpoint
         from common.enums import ExecutionMode
+        from execution.models import AccountCheckpoint, Command, EvaluationCheckpoint
         if Command.objects.filter(mode=ExecutionMode.PAPER, account_id=account.pk, applied_at__isnull=True).exists():
             raise ValueError("Wait for pending account changes before removing this deployment.")
         if account.sessions.exclude(status="STOPPED").exists():
@@ -153,9 +157,9 @@ class PortfolioService:
     @staticmethod
     @transaction.atomic
     def reset_paper_account(paper_account):
+        from common.enums import ExecutionCommandType, ExecutionMode
         from execution.models import Command
         from execution.repository import enqueue
-        from common.enums import ExecutionMode, ExecutionCommandType
         paper_account = PaperAccount.objects.select_for_update().get(pk=paper_account.pk)
         if paper_account.sessions.exclude(status="STOPPED").exists() or paper_account.positions.exists():
             raise ValueError("Stop and close the session before resetting its capital.")
@@ -187,7 +191,7 @@ class PaperExecutionService:
         try:
             slippage_pct = Decimal(str(slippage_pct))
         except (InvalidOperation, TypeError, ValueError):
-            raise ValueError("Slippage must be a valid percentage.")
+            raise ValueError("Slippage must be a valid percentage.") from None
         exponent = slippage_pct.as_tuple().exponent
         if not slippage_pct.is_finite() or not isinstance(exponent, int) or not 0 <= slippage_pct < 100 or exponent < -4:
             raise ValueError('Slippage must be at least zero and less than 100 percent, with at most 4 decimal places.')
@@ -198,7 +202,7 @@ class PaperExecutionService:
             try:
                 profile = BrokerChargeProfile.objects.get(pk=charge_profile_id, user=user)
             except (BrokerChargeProfile.DoesNotExist, ValueError, TypeError):
-                raise ValueError("Charge profile was not found for this user.")
+                raise ValueError("Charge profile was not found for this user.") from None
         else:
             profile = None
         return slippage_pct, profile, snapshot_charge_profile(profile)
@@ -236,10 +240,10 @@ class PaperExecutionService:
     def deploy_session(user, strategy, version, allocation_amount: Decimal,
                        slippage_pct=0, charge_profile_id=None, include_charges=True):
         """Create a complete Paper deployment; standalone ledger creation is not supported."""
+        from commercial.usage import require_inventory_capacity
         from django.contrib.auth import get_user_model
         from strategies.models import Strategy
         from strategies.services import StrategyDeploymentService
-        from commercial.usage import require_inventory_capacity
         user = get_user_model().objects.select_for_update().get(pk=user.pk)
         strategy = Strategy.objects.select_for_update().get(pk=strategy.pk)
         if not user.is_active or strategy.user_id != user.pk:

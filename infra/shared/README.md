@@ -84,13 +84,12 @@ mode README lists its additions and exact commands.
 | `EXECUTION_ENABLED_SCOPES` | `paper` or `paper,live`; determines server admission and UI execution access. Terminal is simulated. |
 | `BILLING_ENABLED: "False"` | Private has no checkout; production Public reads its configured switch. |
 | `DB_HOST: pgbouncer`, `DB_PORT: "6432"` | Transaction-pooled PostgreSQL access via PgBouncer (`postgres:5432` for direct DDL/migrations). |
-| `REDIS_URL: .../0` | Authoritative Redis (`redis`): Celery broker (split queues) + execution wakeups. |
-| `CACHE_URL: .../1` | Authoritative Redis (`redis`): auth/2FA nonces, throttles, leases. |
-| `RUNTIME_REDIS_URL: .../3` | Authoritative Redis (`redis`): subscription demand, provider ownership, history revisions and worker readiness. |
-| `CHANNELS_REDIS_URL: ...redis-cache.../0` | Ephemeral Redis (`redis-cache`): Channels `RedisPubSubChannelLayer`. |
-| `API_CACHE_URL: ...redis-cache.../1` | Ephemeral Redis (`redis-cache`): API, catalog & backtest-plan cache. |
+| `REDIS_URL: ...redis.../0` | Persistent Redis (`redis`) for Celery queues. |
+| `RUNTIME_REDIS_URL: ...redis-runtime.../3` | Runtime Redis for ownership, subscription demand, provider rate limits, history revisions, command wakeups and worker readiness. |
+| `CHANNEL_REDIS_URL: ...redis-cache.../4` | Cache Redis for Django Channels. |
+| `CACHE_URL: ...redis-cache.../1` | Cache Redis for Django caching, throttles and short-lived authentication state. |
 | `MARKET_CACHE_URL: ...redis-cache.../2` | Ephemeral Redis (`redis-cache`): shared display quotes & chart cache. |
-| `RESEARCH_CACHE_URL: ...redis-cache.../3` | Ephemeral Redis (`redis-cache`): reproducible research frames & evaluations. |
+| `RESEARCH_CACHE_URL: ...redis-cache.../0` | Cache Redis for reproducible research frames and evaluations. |
 | `RESEARCH_SERVICE_URL: http://research:8001` | Internal AI provider endpoint. |
 | `RESEARCH_INTERNAL_API_URL: http://api:8000/api/v1/research/tools/` | Research service's authenticated Django tool callback; blocked at public ingress. |
 | `QUANTNEST_RUNTIME_DIR: /var/lib/quantnest/runtime` | Pure RAM `tmpfs` lock-free seqlock market buffers (`v5`) shared across feed, API and execution. |
@@ -142,8 +141,9 @@ during uniqueness checks.
 | --- | --- |
 | `redis:7.4.6-bookworm` | Same version in every mode. |
 | `REDISCLI_AUTH` | Authenticates the health command without putting a password in its arguments. |
-| Mounted `redis-persist.conf` / `redis-cache.conf` | Configures Redis auth, `client-output-buffer-limit`, and `tcp-keepalive` without leaking passwords in process CLI arguments. |
-| Authoritative `redis` (`noeviction`, AOF `everysec`) | `${REDIS_MAXMEMORY:-1gb}` (`mem_limit: 1536m`) for Celery queues, leases, nonces and runtime coordination. |
+| Mounted Redis configuration and generated auth include | Keeps passwords out of process arguments. |
+| Persistent `redis` (`noeviction`, AOF `everysec`) | 1 GB Redis limit, 1536 MB container limit by default in production. Holds Celery queues. |
+| `redis-runtime` (`noeviction`, no AOF or snapshots) | 256 MB Redis limit, 512 MB container limit by default in production. Holds runtime coordination. |
 | Ephemeral `redis-cache` (`allkeys-lru`, no persistence) | `${REDIS_CACHE_MAXMEMORY:-1gb}` (`mem_limit: 1536m`) for Channels PubSub, quotes, API and research caches. |
 | `redis-cli ping` | Small authenticated readiness probe. |
 
@@ -185,7 +185,8 @@ count. Neither check proves provider authorization or successful live order plac
 | --- | --- | --- |
 | `postgres` | Strategies, candles, users, financial records, commands/checkpoints, billing/support | Encrypted database dump. |
 | `media` | User-uploaded private media | Media archive in the same backup. |
-| `redis` | Broker queues, Channels, quotes, subscription coordination | Persistent locally; not restored as financial state. PostgreSQL remains the authority. |
+| `redis` | Celery queues | Persistent locally. Financial recovery uses PostgreSQL. |
+| `redis-runtime`, `redis-cache` | Runtime coordination and disposable caches | Recreated after restart. |
 | `runtime` | Market buffers and local execution lock | Rebuild after restart/recovery; do not copy buffers between hosts. |
 | `scheduler` | Beat schedule file | Rebuildable; one active Beat instance per deployment. |
 | `staticfiles` | Collected Django admin assets | Recreated by `collectstatic`. |

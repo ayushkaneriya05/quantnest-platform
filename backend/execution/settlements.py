@@ -7,11 +7,12 @@ units until they close, preventing the exit from paying the same P&L twice.
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import ROUND_HALF_UP, Decimal
 
 from common.enums import InstrumentType, OptionType, SettlementKind, Side
+
 from .ledger import available, hold_until_commit
-from .types import Account, ClosedTrade, MONEY, UnitKey, ZERO
+from .types import MONEY, ZERO, Account, ClosedTrade, UnitKey
 
 
 @dataclass(frozen=True, slots=True)

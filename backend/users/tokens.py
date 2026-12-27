@@ -1,5 +1,7 @@
 import uuid
+
 from rest_framework_simplejwt.tokens import RefreshToken
+
 
 class CustomRefreshToken(RefreshToken):
     """Session identifiers are inherited by access tokens and survive rotation."""

@@ -1,12 +1,11 @@
 import logging
 from typing import Any, cast
 
+from common.enums import NotificationType
+from common.list_filters import day_bounds
 from django.db import transaction
 from django.db.models import Count, Q
 from django.utils import timezone
-
-from common.enums import NotificationType
-from common.list_filters import day_bounds
 
 from .models import Notification, NotificationPreference
 

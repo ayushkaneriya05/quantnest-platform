@@ -20,7 +20,6 @@ import {
 import { paperApi } from "@/shared/services/paperApi";
 import { getApiErrorMessage } from "@/shared/utils/apiErrors";
 import { useNotifications } from "@/shared/hooks/useNotifications";
-import { usePaperTradingUpdate } from "@/shared/hooks/usePaperTradingWebSocket";
 import { formatCurrency, formatDateTime, formatNumber } from "@/shared/utils/formatters";
 
 const totalCharges = (trade) => Number(trade.charges_json?.total_charges
@@ -43,7 +42,6 @@ export default function PaperTradeHistory({ selectedAccountId, refreshKey = 0 })
   });
 
   const { notify } = useNotifications();
-  const lastMessage = usePaperTradingUpdate();
   const [trades, setTrades] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -71,8 +69,6 @@ export default function PaperTradeHistory({ selectedAccountId, refreshKey = 0 })
     return entryValue ? (displayPnl(trade) / entryValue) * 100 : 0;
   };
 
-
-
   useEffect(() => {
     const timer = setTimeout(fetchData, search ? 250 : 0);
     const guard = request;
@@ -80,18 +76,12 @@ export default function PaperTradeHistory({ selectedAccountId, refreshKey = 0 })
   }, [fetchData, page, pageSize, selectedAccountId, refreshKey, filter, search, pnlMode]);
 
   useEffect(() => {
-    if (["ORDER_UPDATE", "POSITION_UPDATE"].includes(lastMessage?.event_type)) {
-      fetchData();
-    }
-  }, [lastMessage, fetchData]);
-
-  useEffect(() => {
     const controller = new AbortController();
     const timer = setTimeout(() => paperApi.getTradeAnalytics({ account_id: selectedAccountId || undefined, filter, search, pnl_mode: pnlMode }, controller.signal)
       .then(response => { if (!controller.signal.aborted) setSummary(response.data); })
       .catch(error => { if (!controller.signal.aborted) notify.error(getApiErrorMessage(error, "Could not load summary.")); }), search ? 250 : 0);
     return () => { clearTimeout(timer); controller.abort(); };
-  }, [selectedAccountId, refreshKey, lastMessage, notify, filter, search, pnlMode]);
+  }, [selectedAccountId, refreshKey, notify, filter, search, pnlMode]);
   const formatDuration = (seconds) => {
     if (seconds < 60) return `${seconds}s`;
     if (seconds < 3600) return `${Math.floor(seconds / 60)}m`;

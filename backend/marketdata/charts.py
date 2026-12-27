@@ -2,20 +2,21 @@
 import json
 import time
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from datetime import time as clock_time
 from typing import cast
-from datetime import datetime, time as clock_time, timedelta, timezone
 
 import pandas as pd
-from django.conf import settings
-from django.utils import timezone as django_timezone
-
 from common.enums import ChartTimeframe
 from common.redis import runtime_redis
+from django.conf import settings
+from django.utils import timezone as django_timezone
 from instruments.models import Instrument
+
 from .calendar import MarketSessionCalendar, day_start
-from .candles import read_candles, read_source_data, candle_frame, observed_bucket_start, observed_candles
-from .contracts import CandleRequest, HistoryRequest, OHLCV, interval_minutes, normalize_symbol, source_timeframe
-from .history import completed_request, ensure_history, missing_history, data_revision
+from .candles import candle_frame, observed_bucket_start, observed_candles, read_candles, read_source_data
+from .contracts import OHLCV, CandleRequest, HistoryRequest, interval_minutes, normalize_symbol, source_timeframe
+from .history import completed_request, data_revision, ensure_history, missing_history
 from .models import Candle
 
 INTERVALS = ChartTimeframe.values
@@ -28,7 +29,11 @@ def _recent_session_gaps(history: HistoryRequest, now, rows):
     today = day_start(now, calendar.zone)
     yesterday = today.date() - timedelta(days=1)
     lookback_start = today - timedelta(days=PREVIOUS_SESSION_LOOKBACK_DAYS)
-    last_observed = next((datetime.fromtimestamp(row["time"], timezone.utc) for row in reversed(rows)
+    if history.end <= lookback_start:
+        # An expired contract can end before the entire recent-session window.
+        # Its own historical page still uses normal range-based acquisition.
+        return []
+    last_observed = next((datetime.fromtimestamp(row["time"], UTC) for row in reversed(rows)
                           if row["time"] < today.timestamp()), None)
     if last_observed is None and rows:
         # A page of today's bars can push the last prior date out of the response.
@@ -59,7 +64,7 @@ class ChartDataService:
         day = now.astimezone(calendar.zone).date()
         calendar.load_holidays(day - timedelta(days=1), day + timedelta(days=15))
         opening, closing = calendar.session_bounds(now)
-        end = datetime.fromtimestamp(float(before), timezone.utc) if before is not None else now
+        end = datetime.fromtimestamp(float(before), UTC) if before is not None else now
         if instrument.expiry_date is not None:
             expiry_boundary = datetime.combine(instrument.expiry_date + timedelta(days=1), clock_time.min, calendar.zone)
             end = min(end, expiry_boundary)
@@ -70,7 +75,7 @@ class ChartDataService:
         request = CandleRequest(instrument, resolution, start, end, calendar, limit + 1, include_open=True)
         batch = read_candles(request)
         rows = batch.records()
-        history_start = datetime.fromtimestamp(rows[-limit]["time"], timezone.utc) if len(rows) >= limit else start
+        history_start = datetime.fromtimestamp(rows[-limit]["time"], UTC) if len(rows) >= limit else start
         history = completed_request(HistoryRequest(instrument, source_timeframe(resolution), history_start, end, calendar))
         # A full page can hide gaps in recently observed sessions.
         recent_gaps = _recent_session_gaps(history, now, rows) if before is None and minutes else []
@@ -92,7 +97,7 @@ class ChartDataService:
         if minutes:
             seen = set()
             for index, row in enumerate(rows):
-                stamp = datetime.fromtimestamp(row["time"], timezone.utc)
+                stamp = datetime.fromtimestamp(row["time"], UTC)
                 session = int(day_start(stamp, calendar.zone).timestamp())
                 row["session_open"] = session
                 row["session_start"] = session not in seen and (index > 0 or len(rows) < limit + 1)
@@ -155,8 +160,7 @@ class LiveChartPublisher:
         first = min(session_open if interval in daily_intervals else start for interval, start in starts.items())
         minutes, _ = read_source_data(completed_request(
             HistoryRequest(instrument, ChartTimeframe.M1, first, instant, calendar)))
-        observed = candle_frame([dict(zip((*OHLCV, "time"), row)) for row in observations
-                                if first.timestamp() <= row[5] < instant.timestamp() and row[0] > 0])
+        observed = candle_frame(observations, start=first, end=instant)
         # Provider corrections win over observations at the same source timestamp.
         sources = {ChartTimeframe.M1: minutes.combine_first(observed).sort_index()}
         if daily_intervals:
@@ -187,7 +191,7 @@ class LiveChartPublisher:
         if not len(latest) or latest[-1][5] <= 0:
             return
         raw = latest[-1]
-        instant = datetime.fromtimestamp(raw[5], timezone.utc)
+        instant = datetime.fromtimestamp(raw[5], UTC)
         if symbol not in self.calendars or time.monotonic() - self.calendars[symbol][0] >= 60:
             instrument = Instrument.objects.get(sym_ticker=symbol)
             calendar = MarketSessionCalendar.for_instrument(instrument)

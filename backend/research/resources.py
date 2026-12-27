@@ -1,12 +1,12 @@
 """Read-only discovery. Instrument data is shared; workspace records are owner-scoped."""
+from backtesting.models import BacktestRun
 from django.db.models import Count, Q
 from django.shortcuts import get_object_or_404
-from rest_framework.exceptions import ValidationError
-
 from instruments.models import Instrument
+from rest_framework.exceptions import ValidationError
 from strategies.models import Strategy
 from trading.models import Watchlist
-from backtesting.models import BacktestRun
+
 from .context import selected_instruments
 
 PAGE_SIZE = 25  # Pagination is a transport size, never a total research allowance.

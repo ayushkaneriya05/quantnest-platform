@@ -1,13 +1,18 @@
 """Typed Terminal API contracts. Trading mutations belong to the account service."""
+from brokers.models import BrokerChargeProfile
 from common.enums import (
-    InstrumentType, ExchangeInstrumentType, TerminalOrderType, TerminalOrderStatus,
-    Side, TERMINAL_USER_ORDER_TYPES,
+    TERMINAL_USER_ORDER_TYPES,
+    ExchangeInstrumentType,
+    InstrumentType,
+    Side,
+    TerminalOrderStatus,
+    TerminalOrderType,
 )
 from django.db import transaction
 from django.utils import timezone
 from rest_framework import serializers
-from brokers.models import BrokerChargeProfile
-from .models import Watchlist, Account, Position, Order, TradeHistory, ClosedPositionLog
+
+from .models import Account, ClosedPositionLog, Order, Position, TradeHistory, Watchlist
 from .services import TradingOrderService
 
 
@@ -67,7 +72,7 @@ class AccountSerializer(serializers.ModelSerializer):
 
     @transaction.atomic
     def update(self, instance, validated_data):
-        from common.enums import ExecutionMode, ExecutionCommandType
+        from common.enums import ExecutionCommandType, ExecutionMode
         from execution.repository import enqueue
         account = Account.objects.select_for_update().get(pk=instance.pk)
         if any(key in validated_data and validated_data[key] != getattr(account, key)
@@ -89,7 +94,7 @@ class PositionSerializer(serializers.ModelSerializer):
 
     @transaction.atomic
     def update(self, instance, validated_data):
-        from common.enums import ExecutionMode, ExecutionCommandType
+        from common.enums import ExecutionCommandType, ExecutionMode
         from execution.repository import enqueue
         position = Position.objects.select_for_update().get(pk=instance.pk)
         payload = {'instrument_id': position.instrument_id}
@@ -145,7 +150,7 @@ class OrderSerializer(serializers.ModelSerializer):
 
     @transaction.atomic
     def update(self, instance, validated_data):
-        from common.enums import ExecutionMode, ExecutionCommandType
+        from common.enums import ExecutionCommandType, ExecutionMode
         from execution.repository import enqueue
         order = Order.objects.select_for_update().get(pk=instance.pk)
         if order.status != TerminalOrderStatus.OPEN:

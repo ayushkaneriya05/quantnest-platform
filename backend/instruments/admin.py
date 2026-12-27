@@ -1,5 +1,6 @@
 from django.contrib import admin
-from .models import Instrument, ContractSpecification
+
+from .models import ContractSpecification, Instrument
 
 
 @admin.register(Instrument)

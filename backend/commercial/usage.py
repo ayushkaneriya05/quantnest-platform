@@ -7,12 +7,13 @@ Private work has no commercial quotas or licence dependency.
 import hashlib
 import json
 import logging
-from datetime import datetime, timezone as utc
+from datetime import UTC, datetime
 from math import ceil
 from typing import NoReturn
-from zoneinfo import ZoneInfo
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
+from backend.celery import app
 from celery.signals import task_failure, task_postrun
 from dateutil.relativedelta import relativedelta
 from django.apps import apps
@@ -25,10 +26,9 @@ from django.db import transaction
 from django.db.models import F
 from django.db.models.signals import post_save
 from django.utils import timezone
+from execution.lifecycle import require_execution_scope
 from rest_framework.exceptions import APIException
 
-from backend.celery import app
-from execution.lifecycle import require_execution_scope
 from .catalog import ALLOWANCES, get_active_catalog
 from .models import Subscription, UsageBucket, UsageReservation
 
@@ -69,7 +69,7 @@ def get_account_policy(user, now=None):
             plan = catalog.specification["plans"]["explore"]
             local = now.astimezone(ZoneInfo("Asia/Kolkata"))
             start = datetime(local.year, local.month, 1, tzinfo=local.tzinfo)
-            start, end = start.astimezone(utc.utc), (start + relativedelta(months=1)).astimezone(utc.utc)
+            start, end = start.astimezone(UTC), (start + relativedelta(months=1)).astimezone(UTC)
     return {"user_id": user.pk, "deployment_mode": mode, "limits_enforced": mode == "public",
             "record_usage": mode != "private", "plan": plan, "catalog": catalog, "subscription": subscription,
             "period_start": start, "period_end": end,

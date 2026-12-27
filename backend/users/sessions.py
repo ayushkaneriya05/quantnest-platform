@@ -4,18 +4,18 @@ import logging
 import uuid
 from typing import Literal, cast
 
+from dj_rest_auth.jwt_auth import set_jwt_cookies
 from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.middleware.csrf import get_token, rotate_token
 from django.utils import timezone
-from .configuration import auth_settings
-from dj_rest_auth.jwt_auth import set_jwt_cookies
 from rest_framework.exceptions import AuthenticationFailed
 from rest_framework.response import Response
 from rest_framework_simplejwt.settings import api_settings as jwt_settings
 from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken, OutstandingToken
 from rest_framework_simplejwt.utils import datetime_from_epoch, get_md5_hash_password
 
+from .configuration import auth_settings
 from .models import UserSession
 from .tokens import CustomRefreshToken
 
@@ -27,7 +27,7 @@ def token_session_id(token):
     try:
         return uuid.UUID(str(token.get("session_id")))
     except (ValueError, TypeError, AttributeError):
-        raise AuthenticationFailed("Invalid session. Please sign in again.", code="session_revoked")
+        raise AuthenticationFailed("Invalid session. Please sign in again.", code="session_revoked") from None
 
 
 def _request_metadata(request):
@@ -62,6 +62,7 @@ def _blacklist_jtis(jtis):
 
 def _notify_revocation(session_ids, event_type="auth.session_revoked"):
     from common.channels import publish_channel_message_now
+
     from .websocket import invalidate_ws_session_cache
 
     invalidate_ws_session_cache(session_ids)

@@ -1,7 +1,7 @@
 """Backtest orchestration: prepare history, replay the shared kernel, save reports."""
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import logging
 from datetime import datetime
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from math import isfinite
 from time import monotonic
 from typing import cast, overload
@@ -9,13 +9,13 @@ from typing import cast, overload
 import numpy as np
 import pandas as pd
 from celery.exceptions import SoftTimeLimitExceeded
-from django.db import transaction
-from django.utils import timezone
-
 from common.costs import get_charges_breakdown
 from common.enums import BacktestStatus, SettlementKind
+from django.db import transaction
+from django.utils import timezone
 from execution.preparation import PreparedMarket, candles_from_frame
 from execution.replay import Replay
+
 from .models import BacktestMetrics, BacktestRun, BacktestTrade, EquityCurvePoint
 from .services import backtest_configuration, backtest_window, publish_backtest_update
 
@@ -120,7 +120,7 @@ class BacktestEngine:
     def load_data(self) -> list[PreparedMarket]:
         start, end = backtest_window(self.config, self.run.start_date, self.run.end_date)
         end = min(end, timezone.now())
-        from .preparation import build_plan, restore_plan, prepare_history, acquire_plan
+        from .preparation import acquire_plan, build_plan, prepare_history, restore_plan
         plan = self.run.data_quality.get('accepted_workload')
         if plan is None:
             plan = build_plan(self.config, start, end, on_progress=lambda _, message:
@@ -140,7 +140,7 @@ class BacktestEngine:
         for index, instrument in enumerate(instruments.values()):
             logger.info('Backtest %s: preparing history for %s', self.run.pk, instrument.sym_ticker)
 
-            def progress(fraction, message):
+            def progress(fraction, message, *, index=index):
                 # Also observe Cancel between bounded provider-history requests.
                 self._check_cancelled()
                 self._broadcast_progress_update(15 + int((index + fraction) / len(instruments) * 6), message)
@@ -202,9 +202,10 @@ class BacktestEngine:
                 slippage=self.run.slippage_pct, selections={route: (program.selection, program.candidates)
                     for route, program in (self.compiled.programs if self.compiled else {}).items()
                     if program.selection is not None})
+            span = max((end - start).total_seconds(), 1.0)
             for at in self.replay.run():
                 self._check_cancelled()
-                progress = 22 + int(72 * (at - start).total_seconds() / (end - start).total_seconds())
+                progress = 22 + int(72 * max(0.0, min(1.0, (at - start).total_seconds() / span)))
                 self._broadcast_progress_update(progress, 'Replaying historical observations...')
             # Retain full in-memory equity series for exact metrics; persist downsampled curve (<=5000 rows).
             self._full_equity = list(self.replay.equity)
@@ -342,8 +343,8 @@ class BacktestEngine:
         metrics.avg_trade_pnl = _safe_decimal(np.mean(pnl_series), max_digits=12, decimal_places=2) if pnl_series else Decimal("0")
 
         metrics.avg_holding_time_minutes = int(np.mean(holding_times)) if holding_times else 0
-        winning_holds = [h for h, p in zip(holding_times, pnl_series) if p > 0]
-        losing_holds = [h for h, p in zip(holding_times, pnl_series) if p < 0]
+        winning_holds = [h for h, p in zip(holding_times, pnl_series, strict=True) if p > 0]
+        losing_holds = [h for h, p in zip(holding_times, pnl_series, strict=True) if p < 0]
         metrics.avg_winning_hold_time = int(np.mean(winning_holds)) if winning_holds else 0
         metrics.avg_losing_hold_time = int(np.mean(losing_holds)) if losing_holds else 0
 

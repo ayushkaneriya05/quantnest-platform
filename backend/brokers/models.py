@@ -1,16 +1,28 @@
 from decimal import Decimal
+from ipaddress import IPv4Address
+
+from common.encryption import EncryptedJSONField, EncryptedTextField
+from common.enums import BrokerName
+from common.models import BaseTimestampModel
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.core.exceptions import ValidationError
 from django.db import models, transaction
 from django.db.models.deletion import ProtectedError
 from django.db.models.signals import post_save
 from django.dispatch import receiver
-from common.encryption import EncryptedJSONField, EncryptedTextField
 from django.utils import timezone
 
-from common.enums import BrokerName
-from common.models import BaseTimestampModel
 from .charge_rates import default_market_rates, validate_market_rates
+
+
+def validate_public_ipv4(value):
+    try:
+        address = IPv4Address(value)
+    except ValueError:
+        raise ValidationError("Enter a valid public IPv4 address.") from None
+    if not address.is_global or address.is_multicast:
+        raise ValidationError("Enter a valid public IPv4 address.")
 
 
 class BrokerCredential(BaseTimestampModel):

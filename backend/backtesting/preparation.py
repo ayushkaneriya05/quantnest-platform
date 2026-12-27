@@ -3,17 +3,17 @@
 This is the cold preparation boundary. Provider calls and ORM queries finish
 before Replay starts; the numerical clock only reads prepared in-memory values.
 """
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
-from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from threading import Event
 
 from common.enums import InstrumentType, QuantityType, QuantityUnit
 from execution.compiler import historical_source_windows
 from execution.preparation import compile_markets, contract_from_instrument, historical_contract
 from execution.replay import observation_timeframe
-from execution.snapshots import encode, decode
+from execution.snapshots import decode, encode
 from instruments.models import Instrument
 from instruments.selection import Candidate, PreparedSelector, SelectionPolicy
 from instruments.services import InstrumentResolver
@@ -169,6 +169,7 @@ def build_plan(config, start, end, *, maximum=None, on_progress=None):
     compiled = compile_markets(config, 0, as_of=start, selections=selections)
     rows, warnings, total, assumptions = [], selection_notes, 0, {}
     trade_ids = compiled.trade_ids
+    inputs = compiled.history_inputs()
     for instrument in compiled.instruments.values():
         calendar = compiled.calendars[instrument.pk]
         financial = instrument.pk in trade_ids
@@ -187,7 +188,7 @@ def build_plan(config, start, end, *, maximum=None, on_progress=None):
                     and int(sizing['fixed_quantity']) % contract.lot_size):
                 raise ValueError(f'{instrument.name}: fixed units must be a multiple of lot size {contract.lot_size}.')
         counts, depths = {}, {}
-        for projection in compiled.inputs[instrument.pk]:
+        for projection in inputs[instrument.pk]:
             for target, source in ((counts, projection.counts), (depths, projection.sources)):
                 for tf, count in source.items():
                     target[tf] = max(target.get(tf, 0), count)

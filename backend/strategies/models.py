@@ -5,25 +5,16 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from backtesting.models import BacktestRun
-    from live_trading.models import LiveOrder
-    from live_trading.models import LivePosition
-    from live_trading.models import LiveStrategyAllocation
-    from live_trading.models import TradingSession
-    from paper_trading.models import CapitalAllocation
-    from paper_trading.models import PaperOrder
-    from paper_trading.models import PaperPosition
-    from paper_trading.models import PaperTrade
-    from paper_trading.models import PaperTradingSession
+    from live_trading.models import LiveOrder, LivePosition, LiveStrategyAllocation, TradingSession
+    from paper_trading.models import CapitalAllocation, PaperOrder, PaperPosition, PaperTrade, PaperTradingSession
 
-from django.db import models
-from django.conf import settings
+from common.enums import Exchange, InstrumentType, MarketType, StrategyStatus, StrategyType, StrategyVisibility
 from common.models import BaseTimestampModel
+from django.conf import settings
+from django.db import models
+
 from .definitions import default_definition
 from .specification.configuration import DETAIL_FIELDS
-from common.enums import (
-    StrategyType, MarketType, Exchange, InstrumentType,
-    StrategyStatus, StrategyVisibility
-)
 
 
 class StrategyTag(models.Model):

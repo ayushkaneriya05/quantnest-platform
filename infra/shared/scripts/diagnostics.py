@@ -1,11 +1,11 @@
 """Report deployment health without printing environment values or credentials."""
 import argparse
 import json
-from pathlib import Path
 import shutil
 import subprocess
+from pathlib import Path
 
-from compose_config import DEPLOYMENT_MODES, DEVELOPMENT_PROFILES, compose_command, compose_configuration
+from compose_config import DEPLOYMENT_MODES, DEVELOPMENT_PROFILES, compose_command, compose_configuration, run_tool
 
 READINESS_CHECKS = ("compose_valid", "services_ready", "application_checks", "runtime_writable", "worker_checks", "task_workers")
 
@@ -14,7 +14,7 @@ def service_status(root, mode, profiles=(), *, required=None):
     command = compose_command(root, mode, profiles=profiles)
     if required is None:
         required = set(compose_configuration(root, mode, profiles=profiles)["services"])
-    result = subprocess.run(
+    result = run_tool(
         [*command, "ps", "--all", "--format", "json"],
         cwd=root, capture_output=True, text=True, timeout=20, check=True,
     )
@@ -22,6 +22,16 @@ def service_status(root, mode, profiles=(), *, required=None):
         json.loads(line) for line in result.stdout.splitlines() if line
     ]
     services = [{key: row.get(key) for key in ("Service", "State", "Health")} for row in rows]
+    if rows:
+        stats = run_tool(
+            ["docker", "inspect", "--format", "{{.Name}} {{.RestartCount}}", *(row["Name"] for row in rows)],
+            cwd=root, capture_output=True, text=True, timeout=10,
+        )
+        if stats.returncode == 0:
+            counts = dict(line.lstrip("/").split() for line in stats.stdout.splitlines())
+            for service, row in zip(services, rows, strict=True):
+                if row["Name"] in counts:
+                    service["RestartCount"] = int(counts[row["Name"]])
     missing = sorted(required - {row["Service"] for row in services})
     ready = not missing and all(
         row["State"] == "running" and row["Health"] not in {"unhealthy", "starting"}
@@ -62,7 +72,7 @@ for prefix, required in expected.items():
 
     def probe(name, *arguments, capture_output=False, timeout=45):
         try:
-            return subprocess.run(
+            return run_tool(
                 [*command, *arguments], cwd=root,
                 stdout=subprocess.PIPE if capture_output else subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL, text=True, timeout=timeout,
@@ -78,6 +88,8 @@ for prefix, required in expected.items():
     health_args = ["exec", "-T", "api", "python", "manage.py", "deployment_health", "--require-mode", mode, "--metrics"]
     if "feed" not in services:
         health_args.append("--skip-feed")
+    if "broker-events" in services:
+        health_args.append("--broker-events")
 
     # Check the mounted volume as the service user without touching the active lock.
     runtime_probe = """
@@ -109,6 +121,25 @@ if not (os.access(directory, os.W_OK | os.X_OK) and lock.is_file() and os.access
         except (IndexError, json.JSONDecodeError):
             pass
     report["worker_checks"] = metrics.get("readiness_ok") == 1
+    report["dependency_checks"] = metrics.get("checks", {})
+    report["execution_command_oldest_seconds"] = metrics.get("execution_command_oldest_seconds")
+    report["execution_latency"] = metrics.get("execution_latency", {})
+    redis_sections = {
+        "redis": ("persistence", ("aof_enabled", "aof_delayed_fsync", "aof_pending_bio_fsync", "aof_last_write_status")),
+        "redis-runtime": ("memory", ("used_memory", "maxmemory", "maxmemory_policy")),
+    }
+    for service, (section, fields) in redis_sections.items():
+        if service not in services:
+            continue
+        sample = probe(service, "exec", "-T", service, "redis-cli", "--raw", "INFO", section,
+                       capture_output=True, timeout=6)
+        values = {}
+        if sample is not None and sample.returncode == 0:
+            for line in sample.stdout.splitlines():
+                name, _, value = line.partition(":")
+                if name in fields:
+                    values[name] = int(value) if value.isdecimal() else value
+        report[service.replace("-", "_")] = values
     # Provider login is interactive and can happen after a successful first boot.
     if "feed" in services:
         for key in ("market_data_connected", "market_data_subscribed_symbols",

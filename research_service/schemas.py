@@ -73,12 +73,11 @@ class WebResearchRequest(BaseModel):
                 raise ValueError('Internal or loopback hosts are not permitted.')
             try:
                 ip = ipaddress.ip_address(host)
-                if not ip.is_global or ip.is_multicast or ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
-                    raise ValueError('Non-public IP addresses are not permitted.')
-            except ValueError as exc:
-                if 'Non-public' in str(exc):
-                    raise
+            except ValueError:
                 # Domain name: require a public FQDN with at least one dot (blocks Docker service names like "api", "redis").
                 if '.' not in host:
-                    raise ValueError('Internal service hostnames are not permitted.')
+                    raise ValueError('Internal service hostnames are not permitted.') from None
+            else:
+                if not ip.is_global or ip.is_multicast or ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+                    raise ValueError('Non-public IP addresses are not permitted.')
         return values

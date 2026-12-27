@@ -8,14 +8,14 @@ from bisect import bisect_right
 from datetime import timedelta
 from hashlib import sha256
 
+from common.enums import ExpirySelection, InstrumentType
 from django.core.cache import cache
 from django.db import transaction
 from django.utils import timezone
-
-from common.enums import ExpirySelection, FyersSegment, InstrumentType
 from marketdata.providers import provider
+
 from .models import Instrument
-from .selection import Candidate, PreparedSelector
+from .selection import Candidate, PreparedSelector, contract_family
 
 
 def _discovery(adapter, operation, *arguments):
@@ -37,14 +37,7 @@ def historical_selector(underlying, policy, start, end):
     Listing times are unavailable: this is a retrospective per-expiry universe.
     """
     adapter = provider()
-    if not underlying.fy_token or underlying.fy_token == '0':
-        raise ValueError(f'{underlying.name}: sync the underlying provider identity before historical selection.')
-    # Underlyings usually live in CM while their contracts live in FO. The
-    # linked token plus exchange/family identifies contracts without name guesses.
-    family = Instrument.objects.filter(exchange=underlying.exchange, segment=FyersSegment.EQUITY_DERIVATIVES,
-        underlying_fy_token=underlying.fy_token, instrument_type=policy.instrument_type)
-    if policy.instrument_type == InstrumentType.OPTION:
-        family = family.filter(option_type=policy.option_type)
+    family = contract_family(underlying, policy)
     template = family.filter(is_active=True, is_tradeable=True).order_by('expiry_date', 'pk').first()
     if template is None:
         template = family.filter(fy_token__isnull=False).order_by('-last_sync_date', '-pk').first()
@@ -52,7 +45,16 @@ def historical_selector(underlying, policy, start, end):
         raise ValueError(f'{underlying.name}: sync the current contract family before preparing historical terms.')
     today = timezone.localdate()
     first, last = start.date(), min(end.date() + timedelta(days=366), today - timedelta(days=1))
-    expiries = {value for value in family.filter(expiry_date__gte=first).values_list('expiry_date', flat=True) if value}
+    # Only still-listed expiries (>= today) come from the local master; expired
+    # dates (< today) come from provider discovery so stale archived rows never
+    # trigger invalid expired-contract lookups.
+    expiries = {
+        value
+        for value in family.filter(
+            is_active=True, expiry_date__gte=max(first, today),
+        ).values_list('expiry_date', flat=True)
+        if value
+    }
     cursor = first
     while cursor <= last:
         right = min(cursor + timedelta(days=365), last)
@@ -81,13 +83,18 @@ def historical_selector(underlying, policy, start, end):
     # has no known FYERS/exchange token; NULL is honest and is safe for uniqueness.
     existing = {item.sym_ticker: item for item in Instrument.objects.filter(
         sym_ticker__in=[row['sym_ticker'] for row in discovered])}
-    additions = []
+    additions, expiry_repairs = [], []
     for row in discovered:
         previous = existing.get(row['sym_ticker'])
         if previous is not None:
             if any(getattr(previous, name) != row[name] for name in
-                   ('instrument_type', 'option_type', 'expiry_date', 'strike_price')):
+                   ('instrument_type', 'option_type', 'strike_price')):
                 raise ValueError(f'{row["sym_ticker"]}: provider identity conflicts with the archived catalog.')
+            if previous.expiry_date != row['expiry_date']:
+                if previous.is_active:
+                    raise ValueError(f'{row["sym_ticker"]}: provider identity conflicts with the archived catalog.')
+                previous.expiry_date = row['expiry_date']
+                expiry_repairs.append(previous)
             continue
         additions.append(Instrument(**row, fy_token=None, exchange=template.exchange,
             segment=template.segment, ex_inst_type=template.ex_inst_type,
@@ -97,9 +104,12 @@ def historical_selector(underlying, policy, start, end):
             qty_multiplier=template.qty_multiplier, qty_freeze=template.qty_freeze,
             currency_code=template.currency_code, is_active=False, is_tradeable=False,
             description=f'History-only FYERS discovery; assumed economic terms from {template.sym_ticker}'))
-    if additions:
+    if additions or expiry_repairs:
         with transaction.atomic():
-            Instrument.objects.bulk_create(additions, ignore_conflicts=True, batch_size=1000)
+            if expiry_repairs:
+                Instrument.objects.bulk_update(expiry_repairs, ['expiry_date'], batch_size=1000)
+            if additions:
+                Instrument.objects.bulk_create(additions, ignore_conflicts=True, batch_size=1000)
     rows = {item.pk: item for item in family.filter(expiry_date__in=dates)}
     selector = PreparedSelector(policy, tuple(Candidate(item.pk, item.expiry_date, item.strike_price)
         for item in rows.values() if item.expiry_date is not None))

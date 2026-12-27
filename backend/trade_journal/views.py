@@ -1,17 +1,15 @@
 from typing import Any
 
+from common.pagination import StandardPagination
 from django.db import IntegrityError, transaction
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
-from analytics.views import request_filters
-from common.pagination import StandardPagination
-from analytics.services import SOURCES, trade_queryset
 from .models import JournalEntry
-from .serializers import JournalEntrySerializer
-from .services import journal_summary
+from .serializers import JournalEntrySerializer, request_filters
+from .services import SOURCES, journal_summary, trade_queryset
 
 
 class JournalEntryViewSet(viewsets.ModelViewSet):

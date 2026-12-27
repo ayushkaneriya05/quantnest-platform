@@ -1,3 +1,4 @@
+import { BrokerLogo } from "@/shared/components/BrokerLogo";
 import RefreshButton from "@/shared/components/RefreshButton";
 import { GlobalLoader, LoaderMark } from '@/shared/components/ui/global-loader';
 import { formatDateTime } from "@/shared/utils/formatters";
@@ -25,21 +26,16 @@ import {
 import { useNotifications } from "@/shared/hooks/useNotifications";
 import { useSetPageActions } from "@/shared/hooks/useSetPageActions";
 import { brokersApi, startBrokerConnection } from "@/shared/services/brokersApi";
-import FyersAppDialog from "@/features/brokers/components/FyersAppDialog.jsx";
-import KotakNeoDialog from "@/features/brokers/components/KotakNeoDialog.jsx";
+import BrokerOAuthDialog from "@/features/brokers/components/BrokerOAuthDialog.jsx";
+import BrokerPinDialog from "@/features/brokers/components/BrokerPinDialog.jsx";
 import { BrokerDetailsModal } from "@/features/brokers/components/BrokerDetailsModal.jsx";
 import { customConfirm } from "@/shared/components/ui/custom-dialog";
 
 
-const brokerSetupDialogs = { FYERS: FyersAppDialog, KOTAK_NEO: KotakNeoDialog };
+const brokerSetupDialogs = { INDIVIDUAL_APP: BrokerOAuthDialog, OAUTH_REDIRECT: BrokerOAuthDialog, TOTP_MPIN: BrokerPinDialog };
 
 const providerTheme = {
   FYERS: {
-    accent: "from-brand/20 via-brand/10 to-transparent",
-    badge: "bg-brand/10 text-brand border-brand/20",
-    cta: "bg-brand hover:bg-brand",
-  },
-  ZERODHA: {
     accent: "from-brand/20 via-brand/10 to-transparent",
     badge: "bg-brand/10 text-brand border-brand/20",
     cta: "bg-brand hover:bg-brand",
@@ -190,7 +186,7 @@ export default function BrokerConnections() {
   };
 
   const connectBroker = async (provider) => {
-    if (!provider.enabled || !brokerSetupDialogs[provider.broker_name]) {
+    if (!provider.enabled || !brokerSetupDialogs[provider.auth_type]) {
       notify.error("This broker integration is not available yet.");
       return;
     }
@@ -243,7 +239,7 @@ export default function BrokerConnections() {
 
   const connectedBrokers = catalog.filter((p) => p.is_verified);
   const availableBrokers = catalog.filter((p) => !p.is_verified);
-  const SetupDialog = appProvider ? brokerSetupDialogs[appProvider.broker_name] : null;
+  const SetupDialog = appProvider ? brokerSetupDialogs[appProvider.auth_type] : null;
 
   return (
     <div className="page-content">
@@ -278,9 +274,7 @@ export default function BrokerConnections() {
                   <CardHeader className="relative pb-4">
                     <div className="flex items-start justify-between gap-3">
                       <div className="flex items-center gap-3">
-                        <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-border bg-muted/50 text-sm font-bold text-foreground shadow-lg">
-                          {provider.logo_text}
-                        </div>
+                        <BrokerLogo broker={provider.broker_name} size={48} />
                         <div>
                           <CardTitle className="text-foreground text-lg flex items-center gap-2">
                             {provider.display_name}
@@ -324,7 +318,7 @@ export default function BrokerConnections() {
                         Details
                       </Button>
 
-                      <Button variant="outline" onClick={() => openSetup(provider)} disabled={isBusy || !brokerSetupDialogs[provider.broker_name]}>
+                      <Button variant="outline" onClick={() => openSetup(provider)} disabled={isBusy || !brokerSetupDialogs[provider.auth_type]}>
                         <Settings2 className="mr-2 h-4 w-4" />Connection settings
                       </Button>
 
@@ -377,16 +371,14 @@ export default function BrokerConnections() {
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
           {availableBrokers.map((provider) => {
             const isBusy = busyBroker === provider.broker_name;
-            const canConnect = provider.enabled && Boolean(brokerSetupDialogs[provider.broker_name]);
+            const canConnect = provider.enabled && Boolean(brokerSetupDialogs[provider.auth_type]);
 
             return (
               <div
                 key={provider.broker_name}
                 className="group relative flex items-center gap-3 rounded-xl border border-border bg-card/40 p-3 transition-all hover:bg-secondary/40 hover:border-border"
               >
-                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-border bg-muted/50 text-xs font-bold text-foreground shadow-sm transition-colors group-hover:bg-muted/50 group-hover:text-foreground">
-                  {provider.logo_text}
-                </div>
+                <BrokerLogo broker={provider.broker_name} size={40} />
                 <div className="flex-1 min-w-0">
                   <h3 className="truncate font-medium text-foreground">
                     {provider.display_name}
@@ -420,8 +412,8 @@ export default function BrokerConnections() {
       </section>
 
       {SetupDialog && (
-        <SetupDialog provider={appProvider} onClose={() => setAppProvider(null)} onConnect={startConnection}
-          signInOnly={signInOnly} onConnected={async () => {
+        <SetupDialog key={appProvider.broker_name} provider={appProvider} onClose={() => setAppProvider(null)} onConnect={startConnection}
+          signInOnly={signInOnly} onConfigured={loadBrokerState} onConnected={async () => {
             setAppProvider(null);
             window.dispatchEvent(new Event("broker-connection-changed"));
             await loadBrokerState();

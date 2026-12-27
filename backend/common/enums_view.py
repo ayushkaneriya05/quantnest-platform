@@ -2,27 +2,49 @@
 Common app - view to serve all enum choices as a JSON API.
 Used by the frontend to avoid hardcoding choice values.
 """
-from rest_framework.decorators import api_view, permission_classes, authentication_classes
+from rest_framework.decorators import api_view, authentication_classes, permission_classes
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
 from .enums import (
-    StrategyType, MarketType, Exchange, InstrumentType, OptionType, ExpirySelection, StrikeSelection,
-    OrderType, OrderStatus, Side, ProductType, StrategyStatus, StrategyVisibility, ExecutionSessionStatus,
-    CandleTimeframe, MarketSession,
-    CandlePatternType,
-    LogicalOperator, RuleType,
-    OperandType,
-    ComparisonOperator,
-    QuantityType, QuantityUnit,
-    TransactionType, Timezone, BacktestStatus,
+    TERMINAL_PRICE_REQUIRED_TYPES,
+    TERMINAL_TRIGGER_REQUIRED_TYPES,
+    TERMINAL_USER_ORDER_TYPES,
+    BacktestStatus,
     BrokerName,
+    CandlePatternType,
+    CandleTimeframe,
+    ChartTimeframe,
+    ComparisonOperator,
+    Exchange,
+    ExecutionSessionStatus,
+    ExpirySelection,
+    InstrumentType,
+    LogicalOperator,
+    MarketSession,
+    MarketType,
+    OperandType,
+    OptionType,
+    OrderStatus,
+    OrderType,
+    PositionSide,
+    ProductType,
+    QuantityType,
+    QuantityUnit,
+    RuleType,
+    Side,
+    StrategyStatus,
+    StrategyType,
+    StrategyVisibility,
+    StrikeSelection,
+    TerminalExitReason,
+    TerminalOrderStatus,
+    TerminalOrderType,
+    TerminalPositionAction,
+    Timezone,
     TradingDay,
-    TerminalOrderType, TerminalOrderStatus, ChartTimeframe,
-    PositionSide, TerminalPositionAction, TerminalExitReason,
-    TERMINAL_USER_ORDER_TYPES, TERMINAL_PRICE_REQUIRED_TYPES, TERMINAL_TRIGGER_REQUIRED_TYPES,
+    TransactionType,
 )
-
 
 # Map of enum name → source
 _ENUM_SOURCES = {

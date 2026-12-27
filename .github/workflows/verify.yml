@@ -50,6 +50,7 @@ jobs:
       - if: matrix.mode != 'development'
         run: python backend/manage.py check --deploy --fail-level WARNING
       - run: python backend/manage.py makemigrations --check --dry-run
+      - run: python backend/manage.py test execution.test_runtime --noinput
       - run: python backend/manage.py setup_timescale
       - name: Export OpenAPI 3.1 contract schema
         run: python backend/manage.py export_openapi --output /tmp/quantnest-openapi.json

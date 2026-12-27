@@ -3,19 +3,28 @@
 Every strategy and saved version uses the same canonical document.
 Validation and compilation happen before execution, outside the market-event loop.
 """
-from copy import deepcopy
-from hashlib import sha256
 import json
 import re
+from copy import deepcopy
+from hashlib import sha256
 from typing import cast
-from rest_framework.serializers import Serializer
 
 from common.enums import CandleTimeframe, OperandType, RuleType
-from strategies.specification.operands import POSITION_OPERANDS
 from execution.expressions import validate_tree
-from .specification.expressions import MAX_EXPRESSIONS
-from .specification.configuration import AUTOMATIC, DOCUMENT_VERSIONS, LIMITS, SETUP_LIMITS, NAME_PATTERN, ROUTE_ID_PATTERN, STAGE_BY_TYPE
+from rest_framework.serializers import Serializer
 
+from strategies.specification.operands import POSITION_OPERANDS
+
+from .specification.configuration import (
+    AUTOMATIC,
+    DOCUMENT_VERSIONS,
+    LIMITS,
+    NAME_PATTERN,
+    ROUTE_ID_PATTERN,
+    SETUP_LIMITS,
+    STAGE_BY_TYPE,
+)
+from .specification.expressions import MAX_EXPRESSIONS
 
 CONFIG_FIELDS = ('time_rule', 'entry_order_config', 'exit_order_config',
                  'position_sizing_rule', 'watchlist_instruments', 'rule_groups')
@@ -43,10 +52,16 @@ def revision(document):
 
 def validate_definition(document):
     """Structural and semantic validation before compilation or history I/O."""
-    from .serializers import (TimeRuleSerializer, PositionSizingRuleSerializer,
-                              EntryOrderConfigSerializer, ExitOrderConfigSerializer, SizingOverrideSerializer)
-    from .validation import validate_operand_parameters
     from instruments.models import Instrument
+
+    from .serializers import (
+        EntryOrderConfigSerializer,
+        ExitOrderConfigSerializer,
+        PositionSizingRuleSerializer,
+        SizingOverrideSerializer,
+        TimeRuleSerializer,
+    )
+    from .validation import validate_operand_parameters
 
     if (not isinstance(document, dict) or type(document.get('schema_version')) is not int or
             type(document.get('semantics_version')) is not int or
@@ -140,7 +155,7 @@ def validate_definition(document):
         if not isinstance(group.get('name', ''), str) or len(group.get('name', '')) > LIMITS['group_name_length']:
             raise ValueError(f'Group name must contain at most {LIMITS["group_name_length"]} characters.')
 
-        def validate_input(item):
+        def validate_input(item, *, kind=kind):
             return normalize_input(item, allow_position=STAGE_BY_TYPE[kind]['position'])
 
         allowed_captures = ({(identity, name) for name in (group.get('setup') or {}).get('captures', {})}
@@ -219,8 +234,8 @@ def validate_definition(document):
             serializer.is_valid(raise_exception=True)
             override.update(serializer.data)
         if 'contract_selection' in watch:
-            from instruments.services import InstrumentResolver
             from common.enums import QuantityType
+            from instruments.services import InstrumentResolver
             sizing = InstrumentResolver.sizing_for(watch, result['position_sizing_rule'])
             if sizing['sizing_method'] == QuantityType.FIXED and sizing.get('quantity_unit') != AUTOMATIC['fixed_sizing_unit']:
                 raise ValueError('Automatic contracts require Lots for fixed sizing.')
@@ -230,8 +245,9 @@ def validate_definition(document):
 def compile_preview(strategy, document):
     """Explain dependencies without fetching provider data or submitting orders."""
     from execution.compiler import compile_strategy
-    from marketdata.calendar import MarketSessionCalendar
     from instruments.models import Instrument
+    from marketdata.calendar import MarketSessionCalendar
+
     from .services import StrategySnapshotService
     config = {**({} if strategy.pk is None else StrategySnapshotService._serialize_strategy(strategy)),
               'strategy_type': strategy.strategy_type, **document}

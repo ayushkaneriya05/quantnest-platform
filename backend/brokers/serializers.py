@@ -1,8 +1,8 @@
-from rest_framework import serializers
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.utils import timezone
-from .charge_rates import validate_market_rates
+from rest_framework import serializers
 
+from .charge_rates import validate_market_rates
 from .models import BrokerAPILog, BrokerChargeProfile, BrokerCredential, BrokerFundsSnapshot, BrokerSession
 
 

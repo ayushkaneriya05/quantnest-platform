@@ -52,6 +52,7 @@ export function formatCurrencyMinorUnits(value, currency = 'INR') {
 }
 
 export function formatBrokerAccount(brokerName, accountLabel) {
-  const broker = brokerName === 'KOTAK_NEO' ? 'Kotak Neo' : brokerName || 'Broker';
+  const names = { KOTAK_NEO: 'Kotak Neo', ANGEL: 'Angel One', ZERODHA: 'Zerodha' };
+  const broker = names[brokerName] || brokerName || 'Broker';
   return accountLabel ? `${broker} · ${accountLabel}` : broker;
 }

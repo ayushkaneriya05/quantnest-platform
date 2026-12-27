@@ -4,18 +4,20 @@ An imported price is evidence, not permission to fabricate a broker fill. Paper
 and Terminal accounts can consume reviewed simulation settlements. Live reports
 remain separate until an account-specific broker source is qualified.
 """
-from common.validation import serialize_object
 from copy import deepcopy
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from uuid import NAMESPACE_URL, uuid5
 
+from common.enums import Exchange, ExchangeInstrumentType, FyersSegment, InstrumentType, SettlementKind
+from common.enums import ExecutionCommandType as Kind
+from common.enums import ExecutionMode as Mode
+from common.validation import serialize_object
 from django.db import transaction
 from django.utils import timezone
-
-from common.enums import ExecutionCommandType as Kind, ExecutionMode as Mode, Exchange, ExchangeInstrumentType, FyersSegment, InstrumentType, SettlementKind
 from instruments.models import Instrument
 from marketdata.calendar import MarketSessionCalendar
+
 from .models import AccountCheckpoint, Command, SettlementPosting, SettlementPrice
 from .settlements import SettlementPrice as Price
 from .snapshots import active_account, decode, encode
@@ -218,9 +220,10 @@ def persist_settlement(message):
 def project_settlement(state, result):
     """Settlement has no fictitious order, trade fill, turnover or broker call."""
     from common.enums import Side, TerminalExitReason
-    from .repository import terminal_account_values
     from paper_trading.models import PaperAccount, PaperPosition, PaperTrade, PaperTradingSession
-    from trading.models import Account, Position, ClosedPositionLog
+    from trading.models import Account, ClosedPositionLog, Position
+
+    from .repository import terminal_account_values
     mode, account_id = state.key
     instrument_id = SettlementPrice.objects.values_list('instrument_id', flat=True).get(pk=result.price_id)
     position, trade = state.positions.get(result.unit), result.trade

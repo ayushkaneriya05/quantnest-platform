@@ -5,9 +5,9 @@ import time
 import requests
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
+from marketdata.providers import provider
 
 from instruments.models import Instrument, InstrumentProviderMapping
-from marketdata.providers import provider
 
 logger = logging.getLogger(__name__)
 
@@ -230,9 +230,10 @@ class Command(BaseCommand):
                                 batch_size=2000,
                             )
                         from django.utils import timezone
+
                         from instruments.specifications import record_observed_specifications
                         record_observed_specifications(all_instruments, at=timezone.now(),
-                            source=f'{self.master.__class__.__module__}: observed instrument master')
+                            source=f'{self.master.__module__}: observed instrument master')
 
                 # Commit succeeded — now safely apply mutations to shared lookup maps.
                 for old_tok, new_tok, row in staged_token_changes:

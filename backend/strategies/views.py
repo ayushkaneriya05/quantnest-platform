@@ -2,25 +2,29 @@
 import logging
 from typing import Any, cast
 
+from brokers.models import BrokerCredential
+from common.enums import StrategyStatus
+from common.pagination import StandardPagination
+from common.validation import validate_value
 from django.db import transaction
 from django.db.models import Count, Q
 from django.shortcuts import get_object_or_404
+from live_trading.services import LiveExecutionService
 from rest_framework import mixins, permissions, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.request import Request
 from rest_framework.response import Response
 
-from common.enums import StrategyStatus
-from common.pagination import StandardPagination
-from common.validation import validate_value
-from brokers.models import BrokerCredential
-from live_trading.services import LiveExecutionService
 from .models import Strategy, StrategyTag, StrategyVersion
 from .serializers import (
-    StrategyListSerializer, StrategyDetailSerializer, StrategyCreateSerializer,
-    StrategyVersionSerializer, StrategyVersionListSerializer, StrategyTagSerializer,
+    StrategyCreateSerializer,
+    StrategyDetailSerializer,
+    StrategyListSerializer,
+    StrategyTagSerializer,
+    StrategyVersionListSerializer,
+    StrategyVersionSerializer,
 )
-from .services import StrategySnapshotService, StrategyDeploymentService
+from .services import StrategyDeploymentService, StrategySnapshotService
 
 logger = logging.getLogger(__name__)
 
@@ -41,8 +45,9 @@ class StrategyViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['get', 'put'])
     @transaction.atomic
     def definition(self, request, pk=None):
-        from .definitions import current_document, revision, validate_definition, compile_preview
         from rest_framework.exceptions import ValidationError
+
+        from .definitions import compile_preview, current_document, revision, validate_definition
         strategy = self.get_object()
         strategy = Strategy.objects.select_for_update().get(pk=strategy.pk)
         current = current_document(strategy)
@@ -72,8 +77,9 @@ class StrategyViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['post'], url_path='validate-definition')
     def validate_definition(self, request, pk=None):
-        from .definitions import validate_definition, compile_preview
         from rest_framework.exceptions import ValidationError
+
+        from .definitions import compile_preview, validate_definition
         strategy = self.get_object()
         try:
             document = validate_definition(request.data.get('document'))
@@ -195,11 +201,12 @@ class StrategyViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'], url_path='deploy-paper')
     def deploy_paper(self, request, pk=None):
         strategy = self.get_object()
-        from rest_framework.fields import DecimalField, IntegerField
         from decimal import Decimal
-        from paper_trading.services import PaperExecutionService
-        from paper_trading.serializers import PaperTradingSessionSerializer
+
         from paper_trading.models import PaperAccount
+        from paper_trading.serializers import PaperTradingSessionSerializer
+        from paper_trading.services import PaperExecutionService
+        from rest_framework.fields import DecimalField, IntegerField
         amount = cast(Decimal, validate_value(DecimalField(max_digits=15, decimal_places=2, min_value=Decimal("0.01")), request.data.get("allocation_amount")))
         version_id = cast(int, validate_value(IntegerField(min_value=1), request.data.get("version_id")))
         try:
@@ -219,8 +226,9 @@ class StrategyViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['post'], url_path='deploy-live')
     def deploy_live(self, request, pk=None):
-        from rest_framework.fields import DecimalField, IntegerField
         from decimal import Decimal
+
+        from rest_framework.fields import DecimalField, IntegerField
         strategy = self.get_object()
         broker_id = cast(int, validate_value(IntegerField(min_value=1), request.data.get("broker_credential")))
         version_id = cast(int, validate_value(IntegerField(min_value=1), request.data.get("version_id")))
@@ -386,6 +394,7 @@ class StrategyViewSet(viewsets.ModelViewSet):
     @transaction.atomic
     def from_template(self, request):
         from commercial.usage import require_inventory_capacity
+
         from .templates import build_template_payload
 
         template_key = str(request.data.get('template_key') or '').strip()

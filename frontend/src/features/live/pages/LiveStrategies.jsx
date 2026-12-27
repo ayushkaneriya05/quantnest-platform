@@ -1,3 +1,4 @@
+import { BrokerLabel } from "@/shared/components/BrokerLogo";
 import { useQueryState } from "@/shared/hooks/usePagination";
 import Pagination from "@/shared/components/Pagination";
 import RefreshButton from "@/shared/components/RefreshButton";
@@ -19,7 +20,7 @@ import SessionStatusFilter from "@/features/strategies/components/SessionStatusF
 import ChangeStrategyVersionDialog from "@/features/strategies/components/ChangeStrategyVersionDialog.jsx";
 import LiveSyncStatus from "@/features/live/components/LiveSyncStatus.jsx";
 import PositionDriftBanner from "@/features/live/components/PositionDriftBanner.jsx";
-import { formatBrokerAccount, formatDateTime, formatCurrency } from "@/shared/utils/formatters";
+import { formatDateTime, formatCurrency } from "@/shared/utils/formatters";
 import { statusTone } from "@/shared/constants/statusColors";
 import { customConfirm } from "@/shared/components/ui/custom-dialog";
 
@@ -118,7 +119,7 @@ export default function LiveStrategies() {
                     <div className="rounded-xl border border-border bg-secondary/60 p-2.5"><Zap className="h-5 w-5 text-brand" /></div>
                     <div>
                       <div className="flex flex-wrap items-center gap-2"><CardTitle className="text-lg text-foreground">{session.strategy_name || `Strategy #${session.strategy}`}</CardTitle>{allocation?.version_number && <Badge className="border-brand/30 bg-brand/10 text-brand">v{allocation.version_number}</Badge>}<Badge className={statusTone[session.status] || statusTone.STOPPED}>{session.status}</Badge>{allocation?.version_id !== session.applied_version && <Badge variant="outline">Version pending</Badge>}</div>
-                      <p className="mt-1 text-sm text-muted-foreground">{formatBrokerAccount(session.broker_name, session.broker_label)}</p>
+                      <p className="mt-1 text-sm text-muted-foreground"><BrokerLabel broker={session.broker_name} account={session.broker_label} /></p>
                     </div>
                   </div>
                   <div className="flex flex-wrap gap-2">

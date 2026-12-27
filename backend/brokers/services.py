@@ -1,17 +1,18 @@
 """Common account, session and ledger operations over registered broker adapters."""
 import logging
 
+from common.enums import NotificationType, OrderStatus, OrderType
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
 from django.db import transaction
 from django.db.models import Prefetch
 from django.utils import timezone
-
-from common.enums import NotificationType
 from notifications.services import NotificationService
+
 from .base import BROKER_SESSION_EXPIRED_CACHE_KEY, BaseBrokerAdapter
 from .models import BrokerCredential, BrokerFundsSnapshot, BrokerSession
-from .registry import broker_catalog_metadata, get_broker_adapter_class, list_brokers
+from .orders import OrderResponseUnavailable
+from .registry import broker_catalog_metadata, get_broker_adapter_class
 
 logger = logging.getLogger(__name__)
 
@@ -31,22 +32,18 @@ class BrokerService:
         return BrokerService.get_adapter(credential).get_orderbook()
 
     @staticmethod
-    def get_positions(credential):
-        return BrokerService.get_adapter(credential).get_positions()
-
-    @staticmethod
-    def get_tradebook(credential):
-        return BrokerService.get_adapter(credential).get_tradebook()
-
-    @staticmethod
     def place_order(credential, payload):
         adapter = BrokerService.get_adapter(credential)
-        return adapter.place_order(payload, session=adapter.get_session())
+        session = adapter.get_session()
+        try:
+            return adapter.place_order(payload, session=session)
+        except OrderResponseUnavailable as exc:
+            return {"status": OrderStatus.UNKNOWN, "message": str(exc)}
 
 
     @staticmethod
-    def cancel_order(credential, broker_order_id):
-        return BrokerService.get_adapter(credential).cancel_order(broker_order_id)
+    def cancel_order(credential, broker_order_id, *, order_type=OrderType.MARKET):
+        return BrokerService.get_adapter(credential).cancel_order(broker_order_id, order_type=order_type)
 
 
     @staticmethod
@@ -74,7 +71,6 @@ class BrokerService:
             )).order_by("updated_at", "pk")
         }
         catalog_meta = broker_catalog_metadata()
-        regs = list_brokers()
         catalog = []
         now = timezone.now()
         for broker_name, config in catalog_meta.items():
@@ -86,14 +82,10 @@ class BrokerService:
                 latest_session_any = sessions[0] if sessions else None
                 # Pure read-only GET: never mutate BrokerSession rows inside a GET endpoint.
                 latest_session = next((s for s in sessions if s.is_valid and s.token_expiry > now), None)
-            reg = regs.get(broker_name)
-            adapter_cls = reg.adapter_class if reg is not None else None
-            details = {}
-            if adapter_cls is not None:
-                try:
-                    details = adapter_cls.connection_details()
-                except ValueError as exc:
-                    details = {"configuration_error": str(exc)}
+            try:
+                details = get_broker_adapter_class(broker_name).connection_details()
+            except ValueError as exc:
+                details = {"configuration_error": str(exc)}
             catalog.append(
                 {
                     **config,
@@ -167,7 +159,7 @@ class BrokerService:
             )
         changed_app = credential.client_id != client_id
         if changed_app and adapter_class.capabilities.auth_type == "TOTP_MPIN" and credential.permissions.get("account_reference"):
-            raise ValueError("Use the linked Kotak Neo client code for this connection.")
+            raise ValueError(f"Use the linked {adapter_class.display_name} client code for this connection.")
         if changed_app and not api_secret:
             raise ValueError(f"Enter the {secret_label} belonging to the new account.")
         config = {**credential.encrypted_config, **config}

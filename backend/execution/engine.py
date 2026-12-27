@@ -12,11 +12,19 @@ from decimal import Decimal
 from math import isfinite, nan
 from uuid import NAMESPACE_URL, uuid5
 
-from common.enums import ComparisonOperator, ExecutionSessionStatus, LogicalOperator, OperandType, OrderIntent, RuleType, Side
+from common.enums import (
+    ComparisonOperator,
+    ExecutionSessionStatus,
+    LogicalOperator,
+    OperandType,
+    OrderIntent,
+    RuleType,
+    Side,
+)
 
 from .compiler import FeatureGraph, Operand, Program, Rule
 from .expressions import boolean_result
-from .types import AccountKey, Intent, PositionView, Tick, UnitKey
+from .types import AccountKey, Intent, PositionView, Tick, UnitKey, key_text
 
 COMPARISONS: dict[str, Callable[[float, float], bool]] = {ComparisonOperator.GREATER: operator.gt, ComparisonOperator.LESS: operator.lt,
     ComparisonOperator.GREATER_EQUAL: operator.ge, ComparisonOperator.LESS_EQUAL: operator.le,
@@ -73,7 +81,7 @@ class EvaluationUnit:
                 event_time=quote.event_time, price=quote.price, generation=quote.generation)
                 for role, quote in self.source_quotes.items()},
             previous={str(key): [value if isfinite(value) else None for value in values]
-                      for key, values in self.previous.items()}, samples=self.samples)
+                         for key, values in self.previous.items()}, samples=self.samples.copy())
 
     def restore(self, saved: dict) -> None:
         if self.program.selection is not None and self.program.permits_binding(saved.get('binding')):
@@ -157,6 +165,23 @@ class EvaluationUnit:
             if state['phase'] not in ('fired', 'owned'):
                 state.update(phase='idle', captures={}, arm_seen=True)
 
+    def discard_source(self, role: str) -> None:
+        """A quote and its replay cursor are valid only for the same uninterrupted feed."""
+        self.source_quotes.pop(role, None)
+        self.source_cursors.pop(role, None)
+        self.source_clocks.pop(role, None)
+
+    @property
+    def pinned_binding(self) -> tuple[int, int] | None:
+        if (self.position.pending or self.position.quantity) and self.position.binding:
+            return self.position.binding
+        return self.program.binding if self.pending else None
+
+    @property
+    def active_trade_symbol(self) -> str | None:
+        binding = self.pinned_binding or self.program.binding
+        return self.program.candidates.get(binding[1]) if binding else None
+
     def value(self, operand: Operand, graph: FeatureGraph | None, tick: Tick) -> float:
         kind, position = operand.kind, self.position
         if operand.capture is not None:
@@ -166,7 +191,7 @@ class EvaluationUnit:
             graph = self.source_graphs.get(operand.source)
         if operand.feature is not None:
             feature = graph.features.get(operand.feature) if graph is not None else None
-            return feature.at(tick.evaluated_at, int(operand.parameters.get('shift', 0))) if feature is not None else nan
+            return feature.at(tick.evaluated_at, operand.parameters.get('shift', 0)) if feature is not None else nan
         if kind == OperandType.CONSTANT:
             return float(operand.parameters['value'])
         if kind == OperandType.LTP:
@@ -243,42 +268,42 @@ class EvaluationUnit:
             return (observed.generation, observed.sequence - (1 if observed.closed_at else 0)) if observed is not None else (None,)
         return (graph.completed_at(operand.timeframe, tick.evaluated_at)[0] if graph is not None else None,)
 
-    def evaluate_rule(self, rule: Rule, graph: FeatureGraph | None, tick: Tick) -> tuple[float, float, bool, bool]:
+    def evaluate_rule(self, rule: Rule, graph: FeatureGraph | None, tick: Tick) -> tuple[float, float, bool | None, bool]:
         """Resolve values and advance crossing state once per input observation.
 
         Research calls this same operation without creating trading intents.
         Returns left value, right value, match and whether the inputs advanced.
         """
         left, right = self.value(rule.left, graph, tick), self.value(rule.right, graph, tick)
-        prior = self.previous.get(rule.identity)
         stamp = self.sample(rule.left, graph, tick), self.sample(rule.right, graph, tick)
         changed = self.samples.get(rule.identity) != stamp
-        hit = False
-        if isfinite(left) and isfinite(right):
-            if rule.comparison in COMPARISONS:
-                hit = COMPARISONS[rule.comparison](left, right)
-            elif changed and prior is not None and all(isfinite(value) for value in prior):
-                hit = (left > right and prior[0] <= prior[1] if rule.comparison == ComparisonOperator.CROSSES_ABOVE
-                       else left < right and prior[0] >= prior[1])
+        if changed:
+            self.samples[rule.identity] = stamp
+        compare = COMPARISONS.get(rule.comparison)
+        valid = isfinite(left) and isfinite(right)
+        if compare is not None:
+            # Normalize NumPy comparison results for the three-valued evaluator.
+            return left, right, bool(compare(left, right)) if valid else None, changed
+
+        # Only crossings need previous values. Keep gaps so the next valid
+        # observation cannot manufacture a crossing across missing data.
+        prior = self.previous.get(rule.identity)
         if changed:
             self.previous[rule.identity] = left, right
-            self.samples[rule.identity] = stamp
-        # SHM observations can carry NumPy scalars. Their comparisons produce
-        # numpy.bool_, which is truthy but is not Python's True singleton used
-        # by the three-valued condition evaluator. Publish one Boolean type.
+        if not valid or prior is None or not (isfinite(prior[0]) and isfinite(prior[1])):
+            return left, right, None, changed
+        if rule.comparison == ComparisonOperator.CROSSES_ABOVE:
+            hit = changed and left > right and prior[0] <= prior[1]
+        else:
+            hit = changed and left < right and prior[0] >= prior[1]
         return left, right, bool(hit), changed
 
     def condition(self, group, graph, tick):
         """Advance every comparison before combining; UNKNOWN is retained."""
         hits, changed = [], False
         for rule in group.rules:
-            prior = self.previous.get(rule.identity)
-            left, right, hit, eligible = self.evaluate_rule(rule, graph, tick)
+            _, _, hit, eligible = self.evaluate_rule(rule, graph, tick)
             changed = changed or eligible
-            if (not (isfinite(left) and isfinite(right)) or
-                    rule.comparison not in COMPARISONS and
-                    (prior is None or not all(isfinite(value) for value in prior))):
-                hit = None
             hits.append(hit)
         matched = boolean_result(group.conditions, hits)
         return matched, changed
@@ -346,12 +371,13 @@ class EvaluationUnit:
         to the traded contract, never the underlying signal market.
         """
         previous = self.source_cursors.get(role)
-        if previous is not None and previous[0] == event.generation and event.cursor <= (previous[1], self.source_clocks.get(role, 0.0)):
+        cursor = event.cursor
+        if previous is not None and previous[0] == event.generation and cursor <= (previous[1], self.source_clocks.get(role, 0.0)):
             return None
         if previous is not None and previous[0] != event.generation:
             self.reset_observations()
         self.source_cursors[role] = event.generation, event.sequence
-        self.source_clocks[role] = event.cursor[1]
+        self.source_clocks[role] = cursor[1]
         if event.closed_at is None:
             self.source_quotes[role] = event
         trade = self.source_quotes.get('trade')
@@ -367,7 +393,7 @@ class EvaluationUnit:
                 return None
             if not all(source in graphs and all(graphs[source].completed_at(tf, event.evaluated_at)[1] >= count
                        for tf, count in requirements[0].items())
-                       for source, requirements in self.program.market_inputs.items()):
+                       for source, requirements in self.program.market_inputs.items() if requirements[0]):
                 return None
         # Open exposure can use ready protective inputs while another history
         # graph rebuilds. Missing inputs stay UNKNOWN, never borrowed by role.
@@ -379,7 +405,7 @@ class EvaluationUnit:
         # Include real traded stream (generation, sequence) in identity so restarts never collide on sequence=1.
         identity = str(uuid5(
             NAMESPACE_URL,
-            f'quantnest:{self.key}:{self.program.version}:{self.position.revision}:{trade.generation}:{trade.sequence}:{self.clock}:{intent.intent}',
+            f'quantnest:{key_text(self.key)}:{self.program.version}:{self.position.revision}:{trade.generation}:{trade.sequence}:{self.clock}:{intent.intent}',
         ))
         self.pending = identity
         return replace(intent, identity=identity, sequence=trade.sequence, generation=trade.generation)
@@ -394,9 +420,10 @@ class EvaluationUnit:
         if event.closed_at is None:
             self.route_quotes[event.symbol] = event
         signal = self.route_quotes.get(signal_symbol)
-        pinned = self.position.binding if self.position.pending or self.position.quantity else None
-        if pinned is None and self.pending:
-            pinned = self.program.binding
+        pinned = self.pinned_binding
+        active = pinned or self.program.binding
+        if event.symbol != signal_symbol and (active is None or self.program.candidates.get(active[1]) != event.symbol):
+            return None  # Cache other strikes' prices without running the selector for each quote.
         if pinned is None:
             if signal is None or signal.event_time > event.evaluated_at:
                 return None
@@ -436,14 +463,15 @@ class EvaluationUnit:
             'signal' if event.symbol == signal_symbol else 'trade')
 
     def evaluate(self, graph: FeatureGraph | None, tick: Tick) -> Intent | None:
-        if tick.cursor <= (self.sequence, self.clock) and tick.generation == self.generation:
+        cursor = tick.cursor
+        if cursor <= (self.sequence, self.clock) and tick.generation == self.generation:
             return None
         if self.sequence and self.generation != tick.generation:
             # A reconnect supplies a new prepared history. Do not manufacture
             # a crossing across observations that this unit never received.
             self.reset_observations()
         self.sequence, self.generation = tick.sequence, tick.generation
-        self.clock = tick.cursor[1]
+        self.clock = cursor[1]
         self.last_evaluated_ts = tick.evaluated_at.timestamp()
         # Pure named formulas share work only inside this observation. A later
         # tick/bar/source event always sees its own values, including UNKNOWN.
@@ -469,9 +497,9 @@ class EvaluationUnit:
             results[group.kind].append((matched is True, changed, group.name))
         if self.pending or position.pending and (not position.quantity or self.exit_reason):
             return None
-        if position.quantity and self.exit_cooldown_until and tick.evaluated_at.timestamp() < self.exit_cooldown_until:
+        if position.quantity and self.exit_cooldown_until and self.last_evaluated_ts < self.exit_cooldown_until:
             return None
-        if not position.quantity and (self.status != ExecutionSessionStatus.RUNNING or not self.program.allows_entry(tick.evaluated_at)):
+        if not position.quantity and not self.program.allows_entry(tick.evaluated_at):
             return None
         for kind in applicable:
             groups = results[kind]
@@ -485,7 +513,7 @@ class EvaluationUnit:
                 initial_risk = self.value(self.program.initial_risk, graph, tick)
                 if not isfinite(initial_risk) or initial_risk <= 0:
                     return None  # No entry on an unavailable/zero risk basis.
-            identity = str(uuid5(NAMESPACE_URL, f'quantnest:{self.key}:{self.program.version}:{position.revision}:{tick.generation}:{tick.sequence}:{self.clock}:{kind}'))
+            identity = str(uuid5(NAMESPACE_URL, f'quantnest:{key_text(self.key)}:{self.program.version}:{position.revision}:{tick.generation}:{tick.sequence}:{self.clock}:{kind}'))
             reason = self.exit_reason or f"{kind} group '{next(name for hit, _, name in groups if hit)}' met"
             exiting = bool(position.quantity)
             if exiting:

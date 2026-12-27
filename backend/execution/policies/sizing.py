@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from decimal import Decimal, ROUND_DOWN
+from decimal import ROUND_DOWN, Decimal
 from typing import Any
 
 from common.enums import QuantityType, QuantityUnit
-from execution.types import Account, Contract, MONEY, ZERO
+
+from execution.types import MONEY, ZERO, Account, Contract
 
 
 class BaseSizingPolicy(ABC):

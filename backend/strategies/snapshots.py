@@ -2,6 +2,8 @@
 import json
 from collections import Counter
 
+from .specification.configuration import FIELDS
+
 IGNORED_FIELDS = {"id", "user", "user_id", "strategy", "rule_group", "watchlist_instrument", "created_at", "updated_at", "instrument_symbol", "instrument_name", "target_instrument_symbol", "target_underlying_symbol"}
 SECTIONS = {
     "expressions": "Reusable formulas", "initial_risk": "Initial risk",
@@ -10,9 +12,6 @@ SECTIONS = {
     "time_rule": "Trading schedule",
     "entry_order_config": "Entry settings", "exit_order_config": "Exit settings",
 }
-from .specification.configuration import FIELDS
-
-
 def label(key):
     return FIELDS.get(key, {}).get("label", key.replace("_", " ").capitalize())
 
@@ -69,7 +68,7 @@ def snapshot_changes(previous, current):
             # items are matched first so inserting a condition does not rewrite
             # the history of every condition below it.
             if len(unmatched_old) == len(unmatched_new):
-                matches.update(zip(unmatched_new, unmatched_old))
+                matches.update(zip(unmatched_new, unmatched_old, strict=True))
                 unmatched_old = []
             for index, item in enumerate(new):
                 before = old[matches[index]] if index in matches else missing

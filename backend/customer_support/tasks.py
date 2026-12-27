@@ -5,7 +5,8 @@ from django.core.mail import EmailMessage
 from django.db import transaction
 from django.utils import timezone
 from research.models import ResearchRun
-from .models import ErasureRequest, Ticket, Reply
+
+from .models import ErasureRequest, Reply, Ticket
 
 
 @shared_task(name="customer_support.send_email", autoretry_for=(Exception,), retry_backoff=10,

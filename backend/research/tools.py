@@ -23,7 +23,7 @@ from .validation import (
 
 def handle_get_rule_schema(run, arguments):
     from common.enums import OperandType
-    from strategies.specification import studio_specification, choice_metadata
+    from strategies.specification import choice_metadata, studio_specification
 
     operands = arguments.get("operand_types", [])
     if (
@@ -41,10 +41,12 @@ def handle_get_rule_schema(run, arguments):
 
 
 def handle_market(run, arguments):
-    from .resources import market_instruments
-    from .evaluation import analysis_configuration
     from copy import copy
+
     from django.utils.dateparse import parse_datetime
+
+    from .evaluation import analysis_configuration
+    from .resources import market_instruments
     ids = market_instruments(run, arguments)
     page, size = arguments.get('page', 1), arguments.get('page_size', 25)
     start = (page - 1) * size

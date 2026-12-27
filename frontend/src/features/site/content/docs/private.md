@@ -56,7 +56,7 @@ govern the Private agreement; discuss its cancellation and refund terms directly
 2. Review the proposed scope, costs, service period and operating responsibilities.
 3. QuantNest prepares the deployment and gives you its workspace address.
 4. Create/protect your instance-local account and save the strategy version to use.
-5. Complete [broker authorization](/docs/brokers/) for FYERS or Kotak Neo.
+5. Complete [broker authorization](/docs/brokers/) for FYERS, Kotak Neo, Angel One or Zerodha.
 6. Confirm data readiness and verify your intended workflow with an explicitly
    reviewed test before relying on automated Live execution.
 

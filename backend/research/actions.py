@@ -1,15 +1,15 @@
 """Validate previews and execute only explicit, idempotent confirmations."""
 
-from common.validation import validate_data
 import logging
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import cast
-from collections.abc import Callable
 
 from backtesting.models import BacktestRun
 from backtesting.serializers import BacktestRunSerializer
 from backtesting.services import backtest_configuration, create_backtest, start_backtest
 from brokers.models import BrokerChargeProfile
+from common.validation import validate_data
 from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.http import Http404
@@ -87,8 +87,8 @@ def preview_strategy_version(run, payload):
 
 
 def execute_strategy_version(run, payload):
-    from strategies.definitions import document_from_snapshot, revision
     from django.utils import timezone
+    from strategies.definitions import document_from_snapshot, revision
     strategy = get_object_or_404(Strategy.objects.select_for_update(), pk=payload['strategy_id'], user=run.user)
     current = json_data(StrategySnapshotService._serialize_strategy(strategy))
     if revision(current) != payload['expected_revision']:

@@ -2,25 +2,30 @@
 Views for the backtesting app.
 """
 from typing import Any, cast
-from rest_framework.request import Request
-from common.validation import validate_value, validate_data
-from rest_framework import viewsets, permissions, status
-from rest_framework.decorators import action
-from rest_framework.response import Response
+
+from common.enums import BacktestStatus
 from common.pagination import StandardPagination
+from common.validation import validate_data, validate_value
+from django.db import transaction
 from django.db.models import Count, Q
 from django.utils import timezone
-from django.db import transaction
-from .models import (
-    BacktestRun, BacktestMetrics, MonteCarloRun
-)
+from rest_framework import permissions, status, viewsets
+from rest_framework.decorators import action
+from rest_framework.request import Request
+from rest_framework.response import Response
+
+from .models import BacktestMetrics, BacktestRun, MonteCarloRun
 from .serializers import (
-    BacktestRunSerializer, BacktestRunListSerializer, BacktestRunDetailSerializer,
-    BacktestTradeSerializer, BacktestMetricsSerializer, EquityCurvePointSerializer,
-    MonteCarloRunSerializer, MonteCarloResultSerializer
+    BacktestMetricsSerializer,
+    BacktestRunDetailSerializer,
+    BacktestRunListSerializer,
+    BacktestRunSerializer,
+    BacktestTradeSerializer,
+    EquityCurvePointSerializer,
+    MonteCarloResultSerializer,
+    MonteCarloRunSerializer,
 )
-from common.enums import BacktestStatus
-from .services import create_backtest, start_backtest, publish_backtest_update, notify_backtest_result
+from .services import create_backtest, notify_backtest_result, publish_backtest_update, start_backtest
 
 
 class BacktestRunViewSet(viewsets.ModelViewSet):
@@ -92,6 +97,7 @@ class BacktestRunViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'], url_path='estimate-rerun')
     def estimate_rerun(self, request, pk=None):
         from commercial.usage import estimate_backtest_workload
+
         from .services import backtest_configuration
         run = self.get_object()
         return Response(estimate_backtest_workload(request.user, backtest_configuration(run), run.start_date, run.end_date))
@@ -246,8 +252,9 @@ class MonteCarloRunViewSet(viewsets.ModelViewSet):
 
     @transaction.atomic
     def perform_create(self, serializer):
-        from commercial.usage import require_request_limits, reserve_usage
         import uuid
+
+        from commercial.usage import require_request_limits, reserve_usage
         user = self.request.user
         payload = {**serializer.validated_data, "backtest_run": serializer.validated_data["backtest_run"].pk}
         key = self.request.headers.get("Idempotency-Key") or f"mc:{uuid.uuid4()}"

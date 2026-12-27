@@ -8,7 +8,6 @@ from threading import Thread
 
 from channels.layers import get_channel_layer
 from django.db import transaction
-
 from rest_framework.utils.encoders import JSONEncoder
 
 _encoder = JSONEncoder()

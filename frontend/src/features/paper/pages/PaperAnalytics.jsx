@@ -20,7 +20,7 @@ import { usePageTitle } from "@/shared/hooks/use-page-title";
 import { formatCurrency, formatNumber } from "@/shared/utils/formatters";
 import { TooltipHint } from "@/shared/components/ui/tooltip";
 import { useLivePositionSummary } from "@/shared/hooks/useLivePositionsPnL";
-import { usePaperTradingUpdate, usePaperTradingWebSocket } from "@/shared/hooks/usePaperTradingWebSocket";
+import { usePaperRefresh } from "@/shared/hooks/useExecutionStream";
 
 export default function PaperAnalytics() {
   const fetchData = useStableCallback(async (showLoading = true) => {
@@ -48,8 +48,6 @@ export default function PaperAnalytics() {
   const [analytics, setAnalytics] = useState(null);
   const [snapshot, setValuation] = useState({});
   const valuation = useLivePositionSummary(snapshot);
-  usePaperTradingWebSocket();
-  const lastMessage = usePaperTradingUpdate();
   const [loading, setLoading] = useState(true);
   const request = useRef(0);
 
@@ -58,19 +56,13 @@ export default function PaperAnalytics() {
     subtitle: "Portfolio-wide performance across all Paper sessions",
   });
 
-
-
   useEffect(() => {
     fetchData();
     const guard = request;
     return () => { guard.current++; };
   }, [fetchData]);
 
-  useEffect(() => {
-    if (!lastMessage) return undefined;
-    const timer = setTimeout(() => fetchData(false), 150);
-    return () => clearTimeout(timer);
-  }, [lastMessage, fetchData]);
+  usePaperRefresh(() => fetchData(false));
 
   const perfStats = analytics?.performance || { pnlBars: [], weekPnl: 0, monthPnl: 0, winRate: 0, closedTradeCount: 0 };
   const maxAbs = Math.max(...perfStats.pnlBars.map(day => Math.abs(Number(day.pnl))), 1);

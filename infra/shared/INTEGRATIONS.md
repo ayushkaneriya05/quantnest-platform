@@ -21,6 +21,8 @@ ingress rules, DNS records or browser build variables.
 | Turnstile | Bypassed with Development and DEBUG true | Needed for anonymous enquiry forms | Needed for anonymous enquiry forms |
 | Google login | Optional | Optional; username/password remains available | Optional; username/password remains available |
 | FYERS personal trading app | Only intentional Live development | Not used for Public Live; Live is disabled | Configure for each account owner’s Live deployment |
+| Zerodha Kite Connect app | Only intentional Live development | Live is disabled | Configure for each account owner's Live deployment |
+| Angel One SmartAPI trading app | Only intentional Live development | Live is disabled | Configure for each eligible account owner’s Live deployment |
 | Razorpay | Only a separate billing test environment | Optional after checkout acceptance | Not used; billing is disabled |
 
 The API calls internal services using Docker names. Provider dashboards need the
@@ -56,6 +58,7 @@ slash exactly. Production `BACKEND_URL` equals the canonical browser origin.
 | Google OAuth | `http://localhost:8000/api/v1/users/auth/google/callback/` | `https://app.example.com/api/v1/users/auth/google/callback/` | `https://private.example.com/api/v1/users/auth/google/callback/` |
 | Shared FYERS data | `http://localhost:8000/api/v1/market/fyers/callback/` | `https://app.example.com/api/v1/market/fyers/callback/` | `https://private.example.com/api/v1/market/fyers/callback/` |
 | Personal FYERS trading | `http://localhost:8000/api/v1/brokers/credentials/fyers/callback/` | Not enabled for Public Live | `https://private.example.com/api/v1/brokers/credentials/fyers/callback/` |
+| Zerodha trading | Use the exact redirect URL accepted by Kite | Live is disabled | `https://private.example.com/api/v1/brokers/credentials/zerodha/callback/` |
 | Razorpay webhook | Needs a reachable, separately configured test endpoint | `https://app.example.com/api/v1/billing/webhooks/razorpay/` | Not used |
 
 `/google-callback` is the React completion page, not the Google-registered backend
@@ -306,7 +309,75 @@ mobile and API token in **Broker Integration → Connections**, then sign in
 with an authenticator code and MPIN. Apply migrations `brokers.0018` and
 `live_trading.0037` before starting services with the updated code.
 [Kotak Neo static IP and fintech requirements](https://github.com/Kotak-Neo/Kotak-Neo/blob/main/docs/static-ip-whitelisting.md)
+
+### Angel One SmartAPI live execution
+
+Register the deployment's static outbound IPv4 address in the Angel One SmartAPI
+dashboard. A cloud VM behind NAT uses the NAT egress address. Confirm the actual
+egress from both the API and execution services.
+
+In **Broker Integration → Connections**, save the Angel One client code and
+SmartAPI key. Enable the broker's TOTP and sign in using a current authenticator
+code and trading PIN. Each QuantNest process detects its outbound IPv4 as needed
+and caches it for use in SmartAPI REST headers. Encrypted broker sessions are
+capped at midnight IST or their earlier JWT expiration. PINs and authenticator codes are
+used for sign-in. Keep the existing FYERS data configuration for signals and charts.
+
+Allow outbound HTTPS to `apiconnect.angelone.in`, `margincalculator.angelone.in`,
+and `api.ipify.org`, plus WSS to `tns.angelone.in`. Build the broker
+mapping during deployment, recovery or daily refresh. The execution worker uses
+the dated mapping to verify the exchange, token, contract and lot size. A cold
+worker may read the shared cache during dispatch. Downloads run during preparation.
+
+Angel One caps writes across place, modify and cancel at nine per second per
+client code. QuantNest's single execution controller limits its own writes and
+reserves some of that capacity for exits and cancellations. Other systems with
+the same client code consume broker capacity too. Market requests can rest as
+protected limit orders. Confirm account identity, balances, order stream, and an
+authorized live acceptance order before enabling unattended strategies. Verify
+eligibility with Angel One before offering the integration to third-party clients.
+
+[Angel One static-IP setup](https://smartapi.angelone.in/exchange-regulations) ·
+[SmartAPI orders and limits](https://smartapi.angelone.in/docs/Orders)
 and [NSE guidance](https://archives.nseindia.com/content/circulars/INSP77559.pdf).
+
+### Zerodha Kite Connect live execution
+
+1. In the [Kite Connect developer console](https://developers.kite.trade/),
+   create a trading app for the broker account. Set its redirect URL to the
+   exact URL displayed under **Broker Integration → Connections → Zerodha**.
+   The default uses `BACKEND_URL` and the callback path shown above. Set
+   `BROKER_ZERODHA_REDIRECT_URI` in the selected mode's `backend.env` when a
+   different canonical URL is needed. Production requires HTTPS.
+2. Under the Kite developer **Profile**, register the execution service's
+   static public outbound IP. If the VM uses a NAT gateway, use the NAT
+   address. Kite validates the IP the request actually originates from.
+3. Save the app's API key and secret in QuantNest, then click **Connect**
+   and authorize it on Kite in the same browser. QuantNest verifies the
+   returned account, encrypts the secret and session, and requires a new
+   broker sign-in after the 6:00 AM IST cutoff.
+4. Allow outbound HTTPS to `api.kite.trade` and WSS to `ws.kite.trade`.
+   Keep the FYERS market-data setup for charts and strategy signals. Order
+   streaming uses Kite order updates when available. The Live reconciliation
+   job also reads Kite's order book. A Personal Kite app provides REST access.
+   Confirm order-stream access for the specific app before relying on it.
+5. Check the linked account and funds. The Zerodha account balance display uses the
+   equity ledger when present to avoid counting shared commodity funds twice.
+   For legacy separate ledgers, verify commodity buying power directly in Kite.
+   Confirm protected market orders are accepted for your specific contracts
+   before enabling unattended execution. Some option contracts require limit orders.
+
+QuantNest maps exchange tokens against Kite's current NSE, BSE, NFO, BFO, CDS
+and MCX catalogs before submitting orders. It checks derivative expiry, option
+side and strike, as well as the lot size. Catalog downloads and cache preparation
+run outside strategy evaluation. Placement acknowledgements are reconciled
+with cumulative broker fills. Confirm live acceptance using your own eligible
+account and obtain any required broker approval before offering the integration
+to third parties.
+
+[Kite API FAQ](https://support.zerodha.com/category/trading-and-markets/general-kite/kite-api/articles/kite-connect-api-faqs) ·
+[Kite orders](https://kite.trade/docs/connect/v3/orders/) ·
+[Zerodha single ledger](https://support.zerodha.com/category/console/segments/segment-addition/articles/single-ledger)
 
 ## 10. Razorpay: optional Public checkout activation
 

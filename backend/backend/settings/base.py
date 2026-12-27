@@ -133,6 +133,10 @@ BROKER_FYERS_REDIRECT_URI = config(
     "BROKER_FYERS_REDIRECT_URI",
     default=f"{BACKEND_URL.rstrip('/')}/api/v1/brokers/credentials/fyers/callback/",
 )
+BROKER_ZERODHA_REDIRECT_URI = config(
+    "BROKER_ZERODHA_REDIRECT_URI",
+    default=f"{BACKEND_URL.rstrip('/')}/api/v1/brokers/credentials/zerodha/callback/",
+)
 
 # PubSub channel layer on volatile redis-cache avoids polling lists & protects persistent Redis.
 CHANNEL_LAYERS = {
@@ -377,8 +381,11 @@ LOGGING = {
         "console": {"class": "logging.StreamHandler", "formatter": _LOG_FORMATTER},
     },
     "root": {"handlers": ["console"], "level": os.environ.get("QUANTNEST_LOG_LEVEL", "INFO")},
+    "filters": {"redact_broker_callback": {"()": "common.observability.RedactBrokerCallbackQuery"}},
     "loggers": {
         "django": {"handlers": ["console"], "level": "WARNING", "propagate": False},
+        **({"uvicorn.access": {"handlers": ["console"], "level": "INFO", "propagate": False,
+                              "filters": ["redact_broker_callback"]}} if DEBUG else {}),
     },
 }
 

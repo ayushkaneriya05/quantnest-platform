@@ -4,31 +4,46 @@ No Django models, Redis clients or broker calls are used here. The controller
 prepares inputs and persists outputs. A bounded turn prevents one busy symbol or
 session from monopolizing a worker; other workers run in separate CPU processes.
 """
+import hashlib
+import logging
+import time
 from collections import deque
 from copy import deepcopy
 from dataclasses import replace
-from datetime import datetime, timezone
-import hashlib
+from datetime import UTC, datetime
 from itertools import islice
-import logging
 from queue import Empty, Full
-import time
-
-logger = logging.getLogger(__name__)
 
 from common.enums import ExecutionCommandType, ExecutionMode, ExecutionSessionStatus, OrderIntent
 from marketdata.shared_memory import SharedMemoryManager
 
-from .engine import EvaluationUnit
 from .compiler import CandleHistoryConflict
+from .engine import EvaluationUnit
 from .ledger import acknowledge, position_view
 from .market import PreparedSymbol, complete, observe
-from .messages import (Committed, Control, InstallAccount, InstallUnit, Persist, PositionUpdate,
-    EvaluationSaved, PrepareMarket, RejectedIntent, RemoveAccount, RemoveUnit, SaveControl, SaveSettlement, SessionSettled,
-    UnitFailure)
+from .messages import (
+    CommandFinished,
+    Committed,
+    Control,
+    EvaluationSaved,
+    InstallAccount,
+    InstallUnit,
+    Persist,
+    PositionUpdate,
+    PrepareMarket,
+    RejectedIntent,
+    RemoveAccount,
+    RemoveUnit,
+    SaveControl,
+    SaveSettlement,
+    SessionSettled,
+    UnitFailure,
+)
 from .owner import AccountOwner
 from .snapshots import active_account
-from .types import Intent, Tick
+from .types import Intent, Tick, key_text
+
+logger = logging.getLogger(__name__)
 
 ACTOR_BATCH = 8
 OBSERVATION_BATCH = 64
@@ -36,8 +51,10 @@ BUFFER_REPLACEMENT_CHECK_SECONDS = 0.05
 
 
 def partition(identity: tuple, workers: int) -> int:
-    """Stable across interpreter restarts; Python's randomized hash is unsuitable."""
-    return int.from_bytes(hashlib.blake2s(repr(tuple(identity)).encode(), digest_size=8).digest(), 'big') % workers
+    """Route startup enums and database strings to the same owner across processes."""
+    if workers == 1:
+        return 0
+    return int.from_bytes(hashlib.blake2s(key_text(identity).encode(), digest_size=8).digest(), 'big') % workers
 
 
 class Worker:
@@ -84,6 +101,15 @@ class Worker:
     def prepare_market(self, symbol):
         """Pause only this symbol's evaluators while the controller rebuilds it."""
         if symbol not in self.reprepare:
+            for (kind, key), _ in self.actors_by_symbol.get(symbol, ()):
+                if kind != 'unit':
+                    continue
+                program = self.units[key].program
+                if (program.selection is None or self.unit_sources[key]['signal'] == symbol or
+                        program.market_inputs['trade'][0]):
+                    break
+            else:
+                return  # Account matching and unselected tick-only strikes need no feature graph.
             self.reprepare.add(symbol)
             self.graphs.pop(symbol, None)
             self._put(self.output, PrepareMarket(self.index, symbol), timeout=1.0)
@@ -122,7 +148,7 @@ class Worker:
         # Automatic routes preload candidate features in evaluator workers, but
         # account matching only needs contracts with admitted exposure/orders.
         self.subscribe(result.order.contract.symbol, ('account', owner.account.key))
-        self._put(self.output, Persist(result, command_id))
+        self._put(self.output, Persist(result, command_id, time.monotonic_ns()))
         self.send(result.order.unit, PositionUpdate(result.order.unit, position_view(owner.account, result.order.unit)))
         self.finish_stops(owner.account)
 
@@ -227,33 +253,29 @@ class Worker:
                     unit.reset_observations()
                 self.recovering.discard(message.key)
                 return
+            if message.key not in self.recovering:
+                return
             if sources['signal'] != sources['trade']:
-                # Each stream has its own saved cursor. Quotes are rebuilt from
-                # observed ticks; a saved LTP is never treated as a new event.
+                # Replay a checkpoint only when its original stream is available.
+                # A missing buffer may reappear with a different generation.
                 for role, source in sources.items():
                     cursor = unit.source_cursors.get(role)
-                    if message.key in self.recovering and source in self.buffers and cursor:
-                        if cursor[0] == self.generations[source]:
-                            self.cursors[(('unit', message.key), source)] = (cursor[1], unit.source_clocks.get(role, 0.0))
-                            self.read_cursor[source] = min(self.read_cursor[source], cursor[1] // 2)
-                        else:
-                            unit.reset_observations()
-                            unit.source_quotes.pop(role, None)
-                            unit.source_cursors.pop(role, None)
-                            unit.source_clocks.pop(role, None)
+                    if cursor and source in self.buffers and cursor[0] == self.generations[source]:
+                        self.cursors[(('unit', message.key), source)] = (cursor[1], unit.source_clocks.get(role, 0.0))
+                        self.read_cursor[source] = min(self.read_cursor[source], cursor[1] // 2)
+                    else:
+                        unit.reset_observations()
+                        unit.discard_source(role)
                 return
-            if message.key in self.recovering and symbol in self.buffers:
-                if unit.generation == self.generations[symbol]:
-                    self.cursors[(('unit', message.key), symbol)] = (unit.sequence, unit.clock)
-                    self.read_cursor[symbol] = min(self.read_cursor[symbol], unit.sequence // 2)
-                else:
-                    # Sequence numbers belong to one feed generation. A restart
-                    # must not rewind the new feed using an old checkpoint.
-                    unit.reset_observations()
-                    unit.sequence = self.read_cursor[symbol] * 2
-                    unit.generation = self.generations[symbol]
-                    unit.clock = 0.0
-                    self.recovering.discard(message.key)
+            if symbol in self.buffers and unit.generation == self.generations[symbol]:
+                self.cursors[(('unit', message.key), symbol)] = (unit.sequence, unit.clock)
+                self.read_cursor[symbol] = min(self.read_cursor[symbol], unit.sequence // 2)
+            else:
+                unit.reset_observations()
+                unit.sequence = self.read_cursor.get(symbol, 0) * 2
+                unit.generation = self.generations.get(symbol, 0)
+                unit.clock = 0.0
+                self.recovering.discard(message.key)
         elif isinstance(message, RemoveUnit):
             self.evaluation_errors.discard(message.unit)
             self.units.pop(message.unit, None)
@@ -341,12 +363,16 @@ class Worker:
                 if message.intent == OrderIntent.EXIT:
                     entries = [order for order in owner.account.working.values()
                         if order.unit == message.unit and order.intent == OrderIntent.ENTRY]
-                    for order in entries:
-                        if not order.cancel_requested:
+                    if entries:
+                        view = position_view(owner.account, message.unit)
+                        if (message.version != owner.account.versions.get(message.unit[1])
+                                or message.position_revision != view.revision or message.binding != view.binding
+                                or not view.quantity or message.side == view.side):
+                            raise ValueError('Position changed before this exit could cancel the remaining entry.')
+                        for order in entries:
                             result = owner.cancel(order.identity, reason='Protective exit requested.')
                             if result is not None:
                                 self.publish(owner, result)
-                    if entries:
                         raise ValueError('Cancelling the remaining entry quantity before a full exit.')
                 if message.binding is None:
                     raise ValueError('An order intent must identify its signal and traded contract.')
@@ -354,7 +380,7 @@ class Worker:
                 program = owner.programs.get(message.unit)
                 if (message.intent == OrderIntent.ENTRY and program is not None
                         and program.square_off_time is not None and
-                        program.square_off_due(datetime.now(timezone.utc), since=message.at,
+                        program.square_off_due(datetime.now(UTC), since=message.at,
                                                calendar=owner.calendars[contract.symbol])):
                     raise ValueError('The daily square-off cutoff has passed.')
                 result = owner.accept(message, contract)
@@ -371,7 +397,8 @@ class Worker:
         """External actions enter the same serialized account owner as rule intents."""
         owner = self.owners.get(command.account)
         if owner is None:
-            logger.warning('Control command %s (%s) arrived for uninstalled account=%s', command.identity, command.kind, command.account)
+            self._put(self.output, CommandFinished(command.identity, command.account,
+                                                  'Execution account is no longer installed.'))
             return
         state, payload, kind = owner.account, command.payload, command.kind
         try:
@@ -397,22 +424,28 @@ class Worker:
                 return
             if kind == ExecutionCommandType.BROKER:
                 result = owner.broker_observation(**payload)
-                self.publish(owner, result, command.identity)
+                if result is None:
+                    self.finish_order_command(command, state.working.get(payload['identity']))
+                else:
+                    self.publish(owner, result, command.identity)
                 return
             if kind == ExecutionCommandType.CANCEL:
                 result = owner.cancel(payload['identity'], reason=payload.get('reason', ''))
                 if result is not None:
                     self.publish(owner, result, command.identity)
-                    return
+                else:
+                    self.finish_order_command(command, state.working.get(payload['identity']))
+                return
             elif kind == ExecutionCommandType.CLOSE:
                 unit_raw = payload['unit']
                 unit_key = (ExecutionMode(unit_raw[0]), int(unit_raw[1]), str(unit_raw[2]), str(unit_raw[3]))
                 reason = str(payload.get('reason') or 'MANUAL_CLOSE')
-                transitions = owner.close_position(unit_key, datetime.now(timezone.utc), self.last_tick, reason=reason)
+                transitions = owner.close_position(unit_key, datetime.now(UTC), self.last_tick, reason=reason)
                 for idx, tr in enumerate(transitions):
                     self.publish(owner, tr, command.identity if idx == len(transitions) - 1 else None)
-                if transitions:
-                    return
+                if not transitions:
+                    self._put(self.output, CommandFinished(command.identity, command.account))
+                return
             elif kind == ExecutionCommandType.AMEND:
                 transition = owner.amend_order(payload)
                 self.publish(owner, transition, command.identity)
@@ -442,54 +475,86 @@ class Worker:
             if kind == ExecutionCommandType.BROKER and payload.get('quantity', 0) > 0:
                 order = state.orders.get(payload.get('identity'))
                 if order is not None:
-                    state.statuses[order.unit[1]] = ExecutionSessionStatus.ERROR
+                    if state.statuses.get(order.unit[1]) not in (ExecutionSessionStatus.STOPPING, ExecutionSessionStatus.STOPPED):
+                        state.statuses[order.unit[1]] = ExecutionSessionStatus.ERROR
                     self._put(self.output, UnitFailure(order.unit, str(exc), state.versions.get(order.unit[1], order.version)), timeout=1.0)
-            self._put(self.output, SaveControl(command.identity, deepcopy(active_account(state)), str(exc)), timeout=1.0)
+            self._put(self.output, CommandFinished(command.identity, command.account, str(exc)), timeout=1.0)
 
-    def read_market(self, symbol):
+    def finish_order_command(self, command, order):
+        cancellation = (order.identity, order.broker_id) if order and order.cancel_requested and order.broker_id else None
+        self._put(self.output, CommandFinished(command.identity, command.account, cancellation=cancellation))
+
+    def read_market(self, symbol: str):
         now_mono = time.monotonic()
         if now_mono < self.read_retry_at.get(symbol, 0.0):
             return
         buffer = self.buffers[symbol]
+        replacement = None
+        restarted = False
         try:
             # Reads stay on the current mmap. Check file identity periodically for
             # the rare case where a writer replaces the buffer during a resize.
             if now_mono >= self.buffer_check_at.get(symbol, 0.0):
                 if buffer.is_stale():
                     replacement = SharedMemoryManager(symbol, '1m')
-                    buffer.close()
-                    buffer = self.buffers[symbol] = replacement
+                    restarted = replacement.stream_id != buffer.stream_id
                 self.buffer_check_at[symbol] = now_mono + BUFFER_REPLACEMENT_CHECK_SECONDS
-            rows, lost, revision, generation = buffer.read_observations(self.read_cursor[symbol], OBSERVATION_BATCH)
+            after = 0 if restarted else self.read_cursor[symbol]
+            rows, lost, revision, generation, gap = (replacement or buffer).read_observations(after, OBSERVATION_BATCH)
         except (FileNotFoundError, TimeoutError):
+            if replacement is not None:
+                replacement.close()
+                self.buffer_check_at.pop(symbol, None)
             if symbol not in self.read_retry_at:
                 logger.warning('Market buffer temporarily unavailable symbol=%s, retrying', symbol)
             self.read_retry_at[symbol] = time.monotonic() + 0.1
             return
+        if replacement is not None:
+            self.buffers[symbol] = replacement
+            buffer.close()
         self.read_retry_at.pop(symbol, None)
+        # A resize preserves sequence numbers. A recreated ring starts from one,
+        # even if enough new ticks have arrived to overtake the previous cursor.
+        if restarted or (lost and (not len(rows) or rows[0][0] <= after)):
+            lost = True
+            self.events[symbol].clear()
+            self.last_tick.pop(symbol, None)
+            self.read_cursor[symbol] = 0
+            for identity in self.actors_by_symbol.get(symbol, ()):
+                self.cursors[identity] = (0, 0.0)
         prepared = self.markets.get(symbol)
-        changed = prepared is not None and revision != prepared.revisions['1m']
+        changed = prepared is not None and symbol not in self.reprepare and revision != prepared.revisions['1m']
         generation_changed = generation != self.generations[symbol]
         if lost or generation_changed or changed:
             self.prepare_market(symbol)
             self.generations[symbol] = generation
-            for (kind, key), _ in self.actors_by_symbol.get(symbol, ()):
+            if generation_changed or lost:
+                self.last_tick.pop(symbol, None)
+            for identity in self.actors_by_symbol.get(symbol, ()):
+                (kind, key), _ = identity
                 if kind != 'unit':
                     continue
+                # Keep outstanding account matches ordered, but never use a
+                # queued pre-disconnect tick as a fresh strategy observation.
+                if gap:
+                    self.cursors[identity] = max(self.cursors[identity], (gap * 2 + 1, float('inf')))
                 unit = self.units[key]
+                sources = self.unit_sources[key]
+                signal = sources['signal']
                 if unit.program.selection is not None:
                     unit.route_quotes.pop(symbol, None)
-                    active = (self.unit_sources[key]['signal'], unit.program.candidates[unit.program.binding[1]])
-                    if symbol not in active:
+                    trade = unit.active_trade_symbol
+                    if symbol not in (signal, trade):
                         continue  # An unused candidate cannot invalidate this route's signal state.
+                else:
+                    trade = sources['trade']
                 unit.reset_observations()
-                if generation_changed:
-                    unit.route_quotes.pop(symbol, None)
-                    for role, source in self.unit_sources[key].items():
+                if generation_changed or lost:
+                    # Auto routes subscribe by contract ID, but the evaluator
+                    # stores the selected quote and checkpoint under "trade".
+                    for role, source in (('signal', signal), ('trade', trade)):
                         if source == symbol:
-                            unit.source_quotes.pop(role, None)
-                            unit.source_cursors.pop(role, None)
-                            unit.source_clocks.pop(role, None)
+                            unit.discard_source(role)
                 if lost:
                     unit.status = ExecutionSessionStatus.ERROR
                     self._put(self.output, UnitFailure(key, 'Observed ticks were lost; review and resume the session.', unit.program.version), timeout=1.0)
@@ -498,7 +563,7 @@ class Worker:
         for sequence, event, _, price, volume in rows:
             appended = True
             seq_int = int(sequence)
-            tick = Tick(symbol, seq_int * 2, datetime.fromtimestamp(float(event), timezone.utc),
+            tick = Tick(symbol, seq_int * 2, datetime.fromtimestamp(float(event), UTC),
                         float(price), float(volume), generation)
             if prepared is not None and symbol not in self.reprepare and seq_int > prepared.cursor:
                 try:
@@ -507,9 +572,10 @@ class Worker:
                 except CandleHistoryConflict:
                     self.prepare_market(symbol)
             events.append(tick)
-            self.last_tick[symbol] = tick
+            if seq_int > gap:
+                self.last_tick[symbol] = tick
             self.read_cursor[symbol] = seq_int
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         last = self.last_tick.get(symbol)
         if prepared is not None and symbol not in self.reprepare and len(rows) < OBSERVATION_BATCH:
             try:
@@ -539,13 +605,14 @@ class Worker:
             return False
         kind, key = actor
         has_more_in_stream = len(ready) == ACTOR_BATCH and evs[-1].cursor > ready[-1].cursor
+        merge_peers = ()
         if kind == 'unit':
             unit = self.units[key]
             sources = self.unit_sources[key]
             # For option-selector routes (up to 512 candidates), merge ONLY against
             # the active pair {signal, selected_trade} — O(1) instead of O(K^2 * E)!
             if unit.program.selection is not None:
-                active_trade = unit.program.candidates.get(unit.program.binding[1]) if unit.program.binding else None
+                active_trade = unit.active_trade_symbol
                 merge_peers = ({sources['signal'], active_trade} - {symbol, None}) if symbol in (sources['signal'], active_trade) else ()
             else:
                 merge_peers = set(sources.values()) - {symbol}
@@ -566,6 +633,10 @@ class Worker:
                 if len(trimmed) < len(ready):
                     has_more_in_stream = True
                 ready = trimmed
+                if not ready:
+                    # The peer must consume its older observation first. Its
+                    # next advance will wake this actor, even after a warmup.
+                    return False
         for tick in ready:
             if kind == 'account':
                 if tick.closed_at is None:
@@ -615,12 +686,17 @@ class Worker:
                 self.recovering.discard(key)
         if has_more_in_stream:
             self._mark_ready(identity)
+        for source in merge_peers:
+            events = self.events.get(source)
+            peer = actor, source
+            if events and events[-1].cursor > self.cursors.get(peer, (0, 0.0)):
+                self._mark_ready(peer)
         return bool(ready)
 
     def step(self):
         if time.monotonic() >= self.square_off_check_at:
             self.square_off_check_at = time.monotonic() + 1
-            now = datetime.now(timezone.utc)
+            now = datetime.now(UTC)
             for owner in self.owners.values():
                 if owner.programs and (owner.account.positions or owner.account.working):
                     for result in owner.square_off(now, self.last_tick):
@@ -674,7 +750,7 @@ class Worker:
 
 def run_worker(index, inboxes, output, stop):
     worker = Worker(index, inboxes, output)
-    idle_wait = 0.00005  # 50 us adaptive spin/backoff -> <100 us wake latency, ~0% idle CPU.
+    idle_wait = 0.00005  # Back off while idle and reset on the next unit of work.
     try:
         while not stop.is_set():
             if worker.step():

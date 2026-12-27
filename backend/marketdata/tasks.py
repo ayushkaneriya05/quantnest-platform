@@ -1,10 +1,10 @@
 """Scheduled maintenance uses the same history ingestion as interactive requests."""
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from celery import shared_task
-
 from instruments.models import Instrument
+
 from .calendar import MarketSessionCalendar, day_start
 from .contracts import HistoryRequest
 from .history import ensure_history
@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 
 @shared_task(name="marketdata.reconcile_daily_market_data")
 def reconcile_daily_market_data():
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     results = {"changed": 0, "failed": []}
     requirements = LiveMarketDataRegistry.get_state().get("requirements", {})
     symbols = [symbol for symbol, sources in requirements.items() if sources]

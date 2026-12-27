@@ -1,8 +1,7 @@
-from django.db import transaction
-from django.dispatch import receiver
-
 from common.channels import publish_trading_update
 from common.enums import NotificationType, TerminalOrderStatus
+from django.db import transaction
+from django.dispatch import receiver
 from notifications.services import NotificationService
 
 from .serializers import OrderSerializer

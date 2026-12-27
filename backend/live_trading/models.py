@@ -13,7 +13,6 @@ from common.enums import (
 from common.models import BaseTimestampModel
 from django.conf import settings
 from django.db import models
-from execution.models import RouteOwnership
 from django.db.models import (
     Count,
     DecimalField,
@@ -26,6 +25,7 @@ from django.db.models import (
 )
 from django.db.models.functions import Coalesce, Greatest
 from django.utils import timezone
+from execution.models import RouteOwnership
 from execution.order_reports import ACTIVE
 
 
@@ -243,7 +243,7 @@ class LiveOrder(BaseTimestampModel, RouteOwnership):
     broker_updated_at = models.DateTimeField(null=True, blank=True)
     executed_at = models.DateTimeField(null=True, blank=True)
     cancelled_at = models.DateTimeField(null=True, blank=True)
-    
+
     # New fields for broker reconciliation
     reconciliation_status = models.CharField(
         max_length=20,
@@ -293,7 +293,7 @@ class LivePosition(BaseTimestampModel, RouteOwnership):
     unrealized_pnl = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0'))
     opened_at = models.DateTimeField(default=timezone.now)
     last_updated = models.DateTimeField(auto_now=True)
-    
+
     class Meta:
         db_table = "live_position"
         unique_together = ["allocation", "route_id", "leg_id"]
@@ -314,22 +314,22 @@ class LiveTrade(BaseTimestampModel, RouteOwnership):
     exit_order = models.ForeignKey(LiveOrder, on_delete=models.SET_NULL, null=True, blank=True, related_name="closed_trades")
     side = models.CharField(max_length=10, choices=Side.choices)
     quantity = models.PositiveIntegerField()
-    
+
     # Entry
     entry_price = models.DecimalField(max_digits=12, decimal_places=4)
     entry_time = models.DateTimeField()
-    
+
     # Exit
     exit_price = models.DecimalField(max_digits=12, decimal_places=4)
     exit_time = models.DateTimeField()
-  
+
     exit_reason = models.TextField(blank=True)
-    
+
     # P&L (broker handles costs, but we track for analytics)
     gross_pnl = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0'))
     realized_pnl = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0'))
     settled_pnl = models.DecimalField(max_digits=24, decimal_places=8, default=Decimal('0'))
-    
+
     # Duration
     holding_duration_seconds = models.PositiveIntegerField(default=0)
 

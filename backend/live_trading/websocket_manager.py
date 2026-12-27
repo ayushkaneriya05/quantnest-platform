@@ -4,12 +4,12 @@ import threading
 import time
 from functools import partial
 
+from brokers.services import BrokerService
 from django.core.cache import cache
 from django.db import close_old_connections
 from django.utils import timezone
-
-from brokers.services import BrokerService
 from execution.order_reports import ACTIVE
+
 from .order_processor import apply_order_observation, reconcile_orders
 
 logger = logging.getLogger(__name__)
@@ -43,6 +43,7 @@ class WebSocketConnectionManager:
 
     def sync_connections(self):
         from brokers.models import BrokerCredential, BrokerSession
+
         from live_trading.models import LiveOrder, LivePosition, TradingSession
 
         close_old_connections()
@@ -83,7 +84,7 @@ class WebSocketConnectionManager:
                     self.stop_connection(credential_id)
                 health = {"status": "authentication_required", "broker_session_id": None,
                           "reconnect_attempts": 0, "last_error": "No valid broker session"}
-            elif connection and getattr(connection, "is_healthy", connection.is_connected and connection.is_subscribed) and not renewed:
+            elif connection and connection.is_healthy and connection.auth_session_id == session_id:
                 health.update(status="connected", last_heartbeat=timezone.now().isoformat())
                 if now - health.get("connected_since", now) >= 120:
                     health["reconnect_attempts"] = 0
@@ -101,6 +102,8 @@ class WebSocketConnectionManager:
                         connection = BrokerService.create_order_stream(credential)
                         connection.on_order_update(partial(_handle_order_update, credential))
                         connection.connect()
+                        if not connection.is_healthy or connection.auth_session_id != session_id:
+                            raise ValueError("The broker order stream closed or its session changed during startup.")
                         self.connections[credential_id] = connection
                         health.update(status="connected", connected_since=time.time(),
                                       last_heartbeat=timezone.now().isoformat(), last_error=None)

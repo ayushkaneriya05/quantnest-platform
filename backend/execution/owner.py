@@ -2,21 +2,43 @@
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime
-from decimal import Decimal, ROUND_HALF_UP
-import logging
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
 from common.enums import ExecutionMode, ExecutionSessionStatus, OrderIntent, OrderStatus, OrderType, Side
+
 from execution.order_reports import OrderState, observe_order
 
-from .ledger import (ACTIVE_STATUSES, accept_intent, apply_fill, available, cancel_order,
-    hold_until_commit, margin, order_transition, position_view, reject_order)
+from .ledger import (
+    ACTIVE_STATUSES,
+    accept_intent,
+    apply_fill,
+    available,
+    cancel_order,
+    hold_until_commit,
+    margin,
+    order_transition,
+    position_view,
+    reject_order,
+)
 from .matching import OrderBook
-from .snapshots import active_account
-from .types import Account, Contract, DAILY_SQUARE_OFF, Fill, Intent, MONEY, Order, Position, Tick, Transition, UnitKey, ZERO
+from .types import (
+    DAILY_SQUARE_OFF,
+    MONEY,
+    ZERO,
+    Account,
+    Contract,
+    Fill,
+    Intent,
+    Order,
+    Position,
+    Tick,
+    Transition,
+    UnitKey,
+    key_text,
+)
 
-logger = logging.getLogger(__name__)
 MAX_LIVE_EXIT_RETRIES = 3
 LIVE_EXIT_RETRY_COOLDOWN_SECONDS = 15.0
 
@@ -26,7 +48,7 @@ class AccountOwner:
         self.account = account
         self.books: dict[str, OrderBook] = {}
         self.exit_rejections: dict[UnitKey, tuple[int, int, str]] = {}
-        self.exit_attempts: dict[tuple, tuple[int, float]] = {}
+        self.exit_attempts = {}
         self.programs: dict[UnitKey, Any] = {}
         self.calendars: dict[str, Any] = {}
         self.contracts: dict[int, Contract] = {}
@@ -55,7 +77,8 @@ class AccountOwner:
             if not bucket:
                 del self.positions_by_symbol[symbol]
 
-    def _positions_for_symbol(self, symbol: str) -> list[tuple[UnitKey, Position]]:
+    def _positions_for_tick(self, tick: Tick) -> list[tuple[UnitKey, Position]]:
+        symbol = tick.symbol
         keys = self.positions_by_symbol.get(symbol)
         if not keys:
             return []
@@ -65,7 +88,7 @@ class AccountOwner:
             pos = self.account.positions.get(key)
             if pos is None or not pos.quantity or pos.contract.symbol != symbol:
                 stale.append(key)
-            else:
+            elif tick.event_time >= (pos.last_fill_at or pos.opened_at):
                 result.append((key, pos))
         for key in stale:
             keys.discard(key)
@@ -177,48 +200,48 @@ class AccountOwner:
     def refresh_configuration(self, payload: dict[str, Any]) -> list[Transition]:
         """Validate and apply session/terminal configuration updates, returning cancelled entries."""
         state = self.account
-        for session, config in payload['sessions'].items():
-            missing = [key for key in state.positions if key[1] == session and key not in payload['programs']]
-            if missing:
+        for key, position in state.positions.items():
+            session = key[1]
+            config = payload['sessions'].get(session)
+            if config is None:
+                continue
+            program = payload['programs'].get(key)
+            if program is None:
                 raise ValueError('The selected version must retain instruments with open positions.')
             if config['version'] != state.versions.get(session):
-                for key, position in state.positions.items():
-                    if key[1] != session:
-                        continue
-                    program = payload['programs'][key]
-                    if not program.permits_binding(position.binding):
-                        raise ValueError('Close positions before changing their signal or traded instrument.')
-                    if program.initial_risk is not None and position.stop_distance <= 0:
-                        raise ValueError(
-                            'This position has no frozen initial risk. Close it before deploying a version with an explicit risk basis.'
-                        )
-                    if position.setup_state or any(group.setup for group in program.groups):
-                        raise ValueError('Close positions before changing a version that uses captured setup values.')
+                if not program.permits_binding(position.binding):
+                    raise ValueError('Close positions before changing their signal or traded instrument.')
+                if program.initial_risk is not None and position.stop_distance <= 0:
+                    raise ValueError(
+                        'This position has no frozen initial risk. Close it before deploying a version with an explicit risk basis.'
+                    )
+                if position.setup_state or any(group.setup for group in program.groups):
+                    raise ValueError('Close positions before changing a version that uses captured setup values.')
+        for session, config in payload['sessions'].items():
             if config['capital'] is not None:
                 current = state.allocation_principal.get(session, config['capital'])
                 delta = config['capital'] - current
                 if delta < 0 and -delta > available(state, session):
                     raise ValueError('Capital is committed to positions or working orders.')
         if 'terminal' in payload:
-            candidate = deepcopy(active_account(state))
             config = payload['terminal']
-            candidate.profiles[state.key[1]] = config['profile']
-            candidate.futures_margin_pct = config['futures_margin_pct']
-            candidate.short_option_margin_pct = config['short_option_margin_pct']
-            for position in candidate.positions.values():
-                position.margin = margin(candidate, position.contract, position.quantity, position.average)
-            if candidate.working and (
+            candidate = replace(state, orders={}, futures_margin_pct=config['futures_margin_pct'],
+                                short_option_margin_pct=config['short_option_margin_pct'])
+            if state.working and (
                 state.futures_margin_pct != candidate.futures_margin_pct
                 or state.short_option_margin_pct != candidate.short_option_margin_pct
             ):
                 raise ValueError('Finish working orders before changing margin settings.')
-            if sum((p.margin for p in candidate.positions.values()), ZERO) > candidate.balance:
+            # Validate all new margins before mutating any owned position.
+            margins = {key: margin(candidate, p.contract, p.quantity, p.average)
+                       for key, p in state.positions.items()}
+            if sum(margins.values(), ZERO) > state.balance:
                 raise ValueError('The selected margin settings exceed available capital.')
-            state.profiles = candidate.profiles
+            state.profiles[state.key[1]] = config['profile']
             state.futures_margin_pct = candidate.futures_margin_pct
             state.short_option_margin_pct = candidate.short_option_margin_pct
-            for key, position in candidate.positions.items():
-                state.positions[key].margin = position.margin
+            for key, amount in margins.items():
+                state.positions[key].margin = amount
         for session, config in payload['sessions'].items():
             state.versions[session], state.statuses[session] = config['version'], config['status']
             state.profiles[session], state.slippage[session] = config['profile'], config['slippage']
@@ -277,7 +300,7 @@ class AccountOwner:
             return results
         quote = quotes.get(position.contract.symbol)
         price = Decimal(str(quote.price)) if quote is not None else position.average
-        identity = str(uuid5(NAMESPACE_URL, f'quantnest:manual-close:{unit}:{position.revision}:{self.account.revision}'))
+        identity = str(uuid5(NAMESPACE_URL, f'quantnest:manual-close:{key_text(unit)}:{position.revision}:{self.account.revision}'))
         intent = Intent(
             identity,
             self.account.key,
@@ -306,6 +329,8 @@ class AccountOwner:
         """Simulations cancel locally; live orders wait for broker confirmation."""
         order = self.account.orders[identity]
         if self.account.live and order.status in ACTIVE_STATUSES:
+            if order.cancel_requested:
+                return None
             order.cancel_requested = True
             result = order_transition(self.account, order)
         else:
@@ -366,36 +391,32 @@ class AccountOwner:
             return
         day = calendar.session_bounds(at)[0].date()
         version = self.account.versions[key[1]]
-        # Allow bounded retries on transiently rejected live square-off / session-stop exits so a live
-        # position is never spammed per-tick nor left unhedged after one transient error.
-        retry_key = (key, version, position.revision, day, reason)
-        attempt, last_attempt_ts = self.exit_attempts.get(retry_key, (0, 0.0))
+        retry_key = key, reason
+        context = version, position.revision, day
+        previous, next_attempt, last_attempt_ts = self.exit_attempts.get(retry_key, (None, 0, 0.0))
+        if previous != context:
+            next_attempt, last_attempt_ts = 0, 0.0
         now_ts = at.timestamp()
+        max_attempt = MAX_LIVE_EXIT_RETRIES if self.account.live else 0
+        if next_attempt > max_attempt or now_ts - last_attempt_ts < LIVE_EXIT_RETRY_COOLDOWN_SECONDS:
+            return
         slug = 'session-stop' if reason == 'SESSION_STOP' else 'daily-close'
-        base_identity = str(uuid5(NAMESPACE_URL, f'quantnest:{slug}:{key}:{version}:{position.revision}:{day}'))
-        if attempt == 0 and base_identity in self.account.orders:
-            prev_order = self.account.orders[base_identity]
-            if prev_order.status != OrderStatus.REJECTED or not self.account.live:
+        prefix = f'quantnest:{slug}:{key_text(key)}:{version}:{position.revision}:{day}'
+        for attempt in range(next_attempt, max_attempt + 1):
+            identity = str(uuid5(NAMESPACE_URL, f'{prefix}:r{attempt}' if attempt else prefix))
+            historical = self.account.orders.get(identity)
+            if historical is None:
+                break
+            if historical.status != OrderStatus.REJECTED:
                 return
-            attempt = 1
-        if attempt > 0:
-            if not self.account.live or attempt > MAX_LIVE_EXIT_RETRIES:
-                return
-            if now_ts - last_attempt_ts < LIVE_EXIT_RETRY_COOLDOWN_SECONDS:
-                return
-            identity = str(uuid5(NAMESPACE_URL, f'quantnest:{slug}:{key}:{version}:{position.revision}:{day}:r{attempt}'))
-            if identity in self.account.orders:
-                prev_retry = self.account.orders[identity]
-                if prev_retry.status != OrderStatus.REJECTED:
-                    return
-                attempt += 1
-                if attempt > MAX_LIVE_EXIT_RETRIES:
-                    logger.error('Exit retries exhausted reason=%s account=%s unit=%s', reason, self.account.key, key)
-                    return
-                identity = str(uuid5(NAMESPACE_URL, f'quantnest:{slug}:{key}:{version}:{position.revision}:{day}:r{attempt}'))
+            last_attempt_ts = max(last_attempt_ts, historical.eligible_at.timestamp())
         else:
-            identity = base_identity
-        self.exit_attempts[retry_key] = (attempt + 1, now_ts)
+            self.exit_attempts[retry_key] = context, max_attempt + 1, last_attempt_ts
+            return
+        if now_ts - last_attempt_ts < LIVE_EXIT_RETRY_COOLDOWN_SECONDS:
+            self.exit_attempts[retry_key] = context, attempt, last_attempt_ts
+            return
+        self.exit_attempts[retry_key] = context, attempt + 1, now_ts
         intent = Intent(identity, self.account.key, key, version, position.revision,
             sequence, at, Side.SELL if position.quantity > 0 else Side.BUY,
             reason, price, intent=OrderIntent.EXIT, generation=generation,
@@ -435,9 +456,12 @@ class AccountOwner:
 
     def observe(self, tick: Tick) -> tuple[list[Transition], bool]:
         """Matching consumes observed ticks; broker accounts consume reports instead."""
+        symbol_positions = self._positions_for_tick(tick)
+        book = self.books.get(tick.symbol)
+        if not symbol_positions and (book is None or not book.orders):
+            return [], False
         results = []
         price = Decimal(str(tick.price))
-        symbol_positions = self._positions_for_symbol(tick.symbol)
         for _, position in symbol_positions:
             position.mark_excursion(price)
             position.peak = (max(position.peak, tick.price) if position.quantity > 0
@@ -480,7 +504,7 @@ class AccountOwner:
                     cancel_res = self.cancel(order.identity, reason='Position protection triggered.')
                     if cancel_res is not None:
                         results.append(cancel_res)
-                identity = str(uuid5(NAMESPACE_URL, f'quantnest:protection:{key}:{position.revision}:{tick.generation}:{tick.sequence}'))
+                identity = str(uuid5(NAMESPACE_URL, f'quantnest:protection:{key_text(key)}:{position.revision}:{tick.generation}:{tick.sequence}'))
                 intent = Intent(identity, self.account.key, key, 0, position.revision,
                     tick.sequence, tick.event_time, Side.SELL if long else Side.BUY,
                     'STOP_LOSS' if stop else 'TARGET', price, intent=OrderIntent.EXIT,
@@ -488,6 +512,7 @@ class AccountOwner:
                 result = self.protective_exit(intent, position.contract)
                 if result is not None:
                     results.append(result)
+        # Position management above may have installed the first working order on this symbol.
         book = self.books.get(tick.symbol)
         if book is None:
             return results, False
@@ -521,19 +546,28 @@ class AccountOwner:
     def broker_observation(self, identity: str, *, broker_id: str, status: str,
                            quantity: int, average: Decimal, at, error='', ordered_at=None,
                            exchange_order_id='', updated_at=None,
-                           restored_order: Order | None = None) -> Transition:
+                           restored_order: Order | None = None) -> Transition | None:
         """Normalize a cumulative report before applying its incremental fill once."""
-        if identity not in self.account.orders:
+        order = self.account.orders.get(identity)
+        if order is None:
             if restored_order is None:
                 raise ValueError(f'Unknown or evicted order {identity} without checkpoint.')
-            self.account.orders[identity] = deepcopy(restored_order)
-        order = self.account.orders[identity]
+            order = restored_order
         if broker_id and order.broker_id and order.broker_id != broker_id:
             raise ValueError('Broker identity differs from the owned order.')
         previous = OrderState(order.quantity, order.filled, order.filled_value, order.status)
         change = observe_order(previous, status=status, filled=quantity, average=average)
         if change.error:
             raise ValueError(change.error)
+        if quantity < previous.filled:
+            return None
+        if (change.state == previous and (not broker_id or order.broker_id == broker_id)
+                and (ordered_at is None or ordered_at == order.broker_ordered_at)
+                and (updated_at is None or order.broker_updated_at is not None and updated_at <= order.broker_updated_at)
+                and (not exchange_order_id or exchange_order_id == order.exchange_order_id) and error == order.error):
+            return None  # Repeated observations do not need a new financial revision.
+        if identity not in self.account.orders:
+            order = self.account.orders[identity] = deepcopy(order)
         # Validate/apply the fill before accepting report metadata. A rejected
         # observation must leave the owned order untouched for reconciliation.
         result = None

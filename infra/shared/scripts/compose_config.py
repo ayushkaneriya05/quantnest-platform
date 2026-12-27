@@ -1,12 +1,24 @@
 """Resolve an explicit QuantNest deployment-mode Compose stack."""
-from pathlib import Path
-import os
 import json
+import os
+import shutil
 import subprocess
+from pathlib import Path
 
 DEPLOYMENT_MODES = ("development", "public", "private")
 DEVELOPMENT_PROFILES = ("market-data", "research", "live")
-DATA_SERVICES = ("postgres", "pgbouncer", "redis", "redis-cache")
+DATA_SERVICES = ("postgres", "pgbouncer", "redis", "redis-runtime", "redis-cache")
+
+
+def run_tool(command, **options):
+    """Resolve the operator-installed CLI before changing the working directory."""
+    name, *args = command
+    if name not in ("docker", "age"):
+        raise ValueError(f"Unsupported deployment tool: {name}")
+    executable = shutil.which(name)
+    if not executable:
+        raise RuntimeError(f"Install {name} before running this command.")
+    return subprocess.run([executable, *args], shell=False, **options)  # noqa: S603 - allowlisted CLI, separate arguments
 
 
 def compose_command(root, mode, *arguments, profiles=()):
@@ -34,7 +46,7 @@ def compose_command(root, mode, *arguments, profiles=()):
 
 def compose_configuration(root, mode, *, profiles=()):
     """Read effective configuration privately; never print its resolved secrets."""
-    result = subprocess.run(
+    result = run_tool(
         compose_command(root, mode, "config", "--format", "json", profiles=profiles),
         cwd=root, capture_output=True, text=True, timeout=30, check=True,
     )
@@ -43,7 +55,7 @@ def compose_configuration(root, mode, *, profiles=()):
 
 def running_application_services(root, mode):
     """Backups require a quiet database/media boundary, including worker processes."""
-    result = subprocess.run(
+    result = run_tool(
         compose_command(root, mode, "--profile", "*", "ps", "--status", "running", "--services"),
         cwd=root, capture_output=True, text=True, timeout=30, check=True,
     )

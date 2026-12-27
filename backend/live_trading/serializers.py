@@ -1,8 +1,17 @@
 from decimal import Decimal
-from rest_framework import serializers
 
-from .models import ExecutionLog, LiveOrder, LivePosition, LiveStrategyAllocation, LiveTrade, SlippageRecord, TradingSession
+from rest_framework import serializers
 from strategies.serializers import StrategyVersionListSerializer
+
+from .models import (
+    ExecutionLog,
+    LiveOrder,
+    LivePosition,
+    LiveStrategyAllocation,
+    LiveTrade,
+    SlippageRecord,
+    TradingSession,
+)
 
 
 class TradingSessionSerializer(serializers.ModelSerializer):

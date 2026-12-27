@@ -5,7 +5,8 @@ import os
 import sys
 import tempfile
 import time
-from datetime import datetime, time as dt_time, timedelta
+from datetime import datetime, timedelta
+from datetime import time as dt_time
 from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -16,20 +17,20 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from common.enums import CandleTimeframe, ExecutionMode, InstrumentType, OperandType, OrderType, Side
-from execution.features import Feature
-from execution.owner import AccountOwner
-from execution.types import Account, Candle, Contract, Intent, Tick
-from marketdata.calendar import MarketSessionCalendar
-from marketdata.shared_memory import SharedMemoryManager
-
-
-def _pct(samples_us: list[float]) -> tuple[float, float, float]:
-    arr = np.array(samples_us, dtype=np.float64)
-    return float(np.percentile(arr, 50)), float(np.percentile(arr, 95)), float(np.percentile(arr, 99))
-
-
 def main():
+    from common.enums import CandleTimeframe, ExecutionMode, InstrumentType, OperandType, OrderType, Side
+    from execution.features import Feature
+    from execution.owner import AccountOwner
+    from execution.types import Account, Candle, Contract, Intent, Tick
+    from execution.worker import partition
+    from marketdata.calendar import MarketSessionCalendar
+    from marketdata.shared_memory import SharedMemoryManager
+
+    for mode in (ExecutionMode.TERMINAL, ExecutionMode.PAPER, ExecutionMode.LIVE):
+        for suffix in ((1,), (1, "route", "leg")):
+            assert partition((mode, *suffix), 8) == partition((mode.value, *suffix), 8)
+
+
     with tempfile.TemporaryDirectory() as tmp:
         os.environ["QUANTNEST_RUNTIME_DIR"] = tmp
         writer = SharedMemoryManager("NSE:NIFTY50-INDEX", CandleTimeframe.M1, max_size=2048, create=True)
@@ -55,6 +56,14 @@ def main():
             reader.read_observations(seq - 1, 64)
             rw_us.append((time.perf_counter_ns() - t0) / 1000.0)
 
+        # Keep integrity checks outside the timed loops. A fast but stale
+        # reader must not produce a successful benchmark.
+        rows, lost, _, generation, gap = reader.read_observations(seq - 1, 64)
+        assert not lost and rows.shape[0] == 1 and rows[0, 0] == seq and gap == 0
+        writer.mark_gap()
+        rows, lost, _, resumed, gap = reader.read_observations(seq, 64)
+        assert not lost and not len(rows) and resumed > generation and gap == seq
+        assert reader.latest_tick() is None
         reader.close()
         writer.close()
 
@@ -110,11 +119,15 @@ def main():
         owner.observe(tick)
         obs_us.append((time.perf_counter_ns() - t0) / 1000.0)
 
-    print("QuantNest Phase 2 Hot-Path Micro-Benchmarks (microseconds):")
-    print(f"  SHM v5 lock-free idle poll : p50={_pct(idle_us)[0]:.2f} us  p95={_pct(idle_us)[1]:.2f} us  p99={_pct(idle_us)[2]:.2f} us")
-    print(f"  SHM v5 tick write+read RT  : p50={_pct(rw_us)[0]:.2f} us  p95={_pct(rw_us)[1]:.2f} us  p99={_pct(rw_us)[2]:.2f} us")
-    print(f"  10 O(1) indicators / bar   : p50={_pct(ind_us)[0]:.2f} us  p95={_pct(ind_us)[1]:.2f} us  p99={_pct(ind_us)[2]:.2f} us")
-    print(f"  AccountOwner.observe (50p) : p50={_pct(obs_us)[0]:.2f} us  p95={_pct(obs_us)[1]:.2f} us  p99={_pct(obs_us)[2]:.2f} us")
+    print("QuantNest hot-path latency (microseconds)")
+    for label, samples in (
+        ("Shared memory idle poll", idle_us),
+        ("Shared memory write + read", rw_us),
+        ("10 indicators per bar", ind_us),
+        ("AccountOwner.observe (50 positions)", obs_us),
+    ):
+        p50, p95, p99 = np.percentile(samples, [50, 95, 99])
+        print(f"  {label:<36} p50={p50:.2f}  p95={p95:.2f}  p99={p99:.2f}")
 
 
 if __name__ == "__main__":

@@ -9,7 +9,6 @@ from django.http import JsonResponse
 from django.urls import URLPattern, URLResolver, get_resolver
 from rest_framework import serializers
 
-
 _PATH_CONVERTER_RE = re.compile(r"<(?:(?P<converter>[^:>]+):)?(?P<name>[^>]+)>")
 _REGEX_PARAM_RE = re.compile(r"\(\?P<(?P<name>[^>]+)>[^)]+\)")
 

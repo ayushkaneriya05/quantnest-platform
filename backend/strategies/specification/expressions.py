@@ -1,5 +1,6 @@
 """Expression vocabulary and limits; numerical implementations stay in execution."""
 from copy import deepcopy
+
 from .configuration import SOURCE_ROLES
 
 MAX_NODES = 512

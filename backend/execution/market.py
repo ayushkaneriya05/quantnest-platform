@@ -1,6 +1,7 @@
 """Prepare shared features once, then advance them with local market observations."""
+from copy import deepcopy
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import cast
 
 from common.enums import CandleTimeframe
@@ -23,6 +24,14 @@ class PreparedSymbol:
     revisions: dict[str, int]
 
 
+def required_depths(programs) -> dict[str, int]:
+    depths = {}
+    for program in programs:
+        for source, count in program.sources.items():
+            depths[source] = max(depths.get(source, 0), count)
+    return depths
+
+
 def prepare_symbol(symbol: str, programs: list[Program]) -> PreparedSymbol:
     """Keep ORM connections local to the controller's preparation thread."""
     from django.db import close_old_connections
@@ -34,16 +43,21 @@ def prepare_symbol(symbol: str, programs: list[Program]) -> PreparedSymbol:
         close_old_connections()
 
 
+def _warmup_candles(frame):
+    for stamp, opening, high, low, close, volume, available in frame.loc[:, [*OHLCV, "available_at"]].itertuples(name=None):
+        yield Candle(stamp.to_pydatetime(), datetime.fromtimestamp(available, UTC),
+                     opening, high, low, close, volume)
+
+
 def _prepare_symbol(symbol: str, programs: list[Program]) -> PreparedSymbol:
     """Background preparation only: batch frames are discarded after node warmup."""
     if not programs:
         raise ValueError('Feature preparation needs at least one strategy program.')
-    calendar = programs[0].calendar
-    depths, timeframes = {}, set()
-    for program in programs:
-        timeframes.update(program.counts)
-        for source, count in program.sources.items():
-            depths[source] = max(depths.get(source, 0), count)
+    # Different contract warmups share the compiled calendar. Holiday loading
+    # and period caches belong to this graph, never to a concurrent warmup.
+    calendar = deepcopy(programs[0].calendar)
+    depths = required_depths(programs)
+    timeframes = {timeframe for program in programs for timeframe in program.counts}
     from marketdata.live_feed import LiveMarketDataRegistry
     if not LiveMarketDataRegistry.is_ready(symbol, depths, LiveMarketDataRegistry.get_state()):
         raise ValueError('Waiting for confirmed subscriptions and prepared market history.')
@@ -55,7 +69,7 @@ def _prepare_symbol(symbol: str, programs: list[Program]) -> PreparedSymbol:
         for source in depths or {CandleTimeframe.M1: 1}:
             buffers[source] = SharedMemoryManager(symbol, source)
         snapshots = {source: buffer.snapshot(depths.get(source, 1)) for source, buffer in buffers.items()}
-        now = datetime.fromtimestamp(snapshots[CandleTimeframe.M1].captured_at, timezone.utc)
+        now = datetime.fromtimestamp(snapshots[CandleTimeframe.M1].captured_at, UTC)
         if not depths:
             # A newly listed/illiquid option can have no candles and still
             # supply valid ticks. Subscribe now; never invent warmup prices.
@@ -66,9 +80,7 @@ def _prepare_symbol(symbol: str, programs: list[Program]) -> PreparedSymbol:
             minute = snapshots[CandleTimeframe.M1]
             return PreparedSymbol(symbol, graph, {}, minute.sequence, minute.generation,
                                   {CandleTimeframe.M1: minute.history_revision})
-        sources = {source: candle_frame([dict(zip((*OHLCV, 'time'), row)) for row in snapshot.rows
-                                        if row[0] > 0 and row[5] > 0])
-                   for source, snapshot in snapshots.items()}
+        sources = {source: candle_frame(snapshot.rows) for source, snapshot in snapshots.items()}
         dates = [cast(datetime, frame.index[0]).date() for frame in sources.values() if not frame.empty]
         if not dates:
             raise ValueError('Waiting for market history to populate the observation buffer.')
@@ -91,22 +103,17 @@ def _prepare_symbol(symbol: str, programs: list[Program]) -> PreparedSymbol:
                                        source=source, include_open=True)
             live_bucket = observed_bucket_start(today, tf, calendar.zone)
             prefix = None
-            for row in history.itertuples():
-                opened = row.Index.to_pydatetime()
-                closed = datetime.fromtimestamp(row.available_at, timezone.utc)
-                item = Candle(opened, closed, row.open, row.high, row.low, row.close, row.volume)
-                if source == CandleTimeframe.D1 and opened == live_bucket:
+            for item in _warmup_candles(history):
+                if source == CandleTimeframe.D1 and item.opened_at == live_bucket:
                     prefix = item
-                elif closed <= now:
+                elif item.closed_at <= now:
                     graph.append(tf, item)
             minute_frame = sources[CandleTimeframe.M1]
             active = aggregate_live_candles(minute_frame.loc[minute_frame.index >= today], tf, calendar, now)
-            for row in active.itertuples():
-                opened = row.Index.to_pydatetime()
-                item = Candle(opened, datetime.fromtimestamp(row.available_at, timezone.utc),
-                              row.open, row.high, row.low, row.close, row.volume)
+            for item in _warmup_candles(active):
                 if prefix is not None:
-                    item = replace(combine(prefix, item), opened_at=opened, closed_at=item.closed_at)
+                    item = replace(item, open=prefix.open, high=max(prefix.high, item.high),
+                                   low=min(prefix.low, item.low), volume=prefix.volume + item.volume)
                     prefix = None
                 if item.closed_at <= now:
                     graph.append(tf, item)
@@ -124,11 +131,6 @@ def _prepare_symbol(symbol: str, programs: list[Program]) -> PreparedSymbol:
     finally:
         for buffer in buffers.values():
             buffer.close()
-
-
-def combine(previous: Candle, current: Candle) -> Candle:
-    return replace(previous, high=max(previous.high, current.high), low=min(previous.low, current.low),
-                   close=current.close, volume=previous.volume+current.volume)
 
 
 def complete(symbol: PreparedSymbol, at: datetime) -> bool:
@@ -152,6 +154,15 @@ def observe(symbol: PreparedSymbol, tick: Tick) -> None:
     # already contains this tick; background preparation rebuilds its features.
     candles = {}
     for tf in symbol.graph.counts:
+        previous = symbol.forming.get(tf)
+        if previous is not None and previous.opened_at <= tick.event_time < previous.closed_at:
+            # Reuse the exchange boundaries until this bucket closes.
+            candles[tf] = replace(previous, high=max(previous.high, tick.price),
+                                  low=min(previous.low, tick.price), close=tick.price,
+                                  volume=previous.volume + tick.volume)
+            continue
+        if previous is not None and tick.event_time < previous.opened_at:
+            raise CandleHistoryConflict(f'Late tick precedes the forming {tf} candle for {symbol.symbol}.')
         opened = calendar.bucket_start(tick.event_time, tf)
         closed = calendar.candle_close(opened, tf)
         completed = symbol.graph.completed.get(tf)
@@ -160,6 +171,4 @@ def observe(symbol: PreparedSymbol, tick: Tick) -> None:
         candles[tf] = Candle(opened, closed, tick.price, tick.price, tick.price, tick.price, tick.volume)
     # Validate all timeframes before modifying any of their forming candles.
     complete(symbol, tick.event_time)
-    for tf, current in candles.items():
-        previous = symbol.forming.get(tf)
-        symbol.forming[tf] = combine(previous, current) if previous else current
+    symbol.forming.update(candles)

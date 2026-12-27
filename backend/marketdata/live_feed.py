@@ -4,16 +4,15 @@ import logging
 import threading
 import time
 import uuid
+from datetime import UTC, datetime, timedelta
 from typing import cast
+
 import pandas as pd
-from datetime import datetime, timedelta, timezone
-
-from django.conf import settings
-from django.core.cache import cache
-
 from common.redis import runtime_redis
+from django.conf import settings
 from instruments.models import Instrument
-from .contracts import HistoryRequest, OHLCV, normalize_symbol
+
+from .contracts import OHLCV, HistoryRequest, normalize_symbol
 from .streaming import MarketDataStreamer
 
 logger = logging.getLogger(__name__)
@@ -58,15 +57,13 @@ class LiveMarketDataRegistry:
                      and all(prepared.get("depths", {}).get(source, 0) >= depth for source, depth in required.items())))
 
     @classmethod
-    def resolve_demand(cls, subscribed, invalid):
+    def resolve_demand(cls, subscribed, invalid, execution, exposure):
         """Resolve one feed snapshot. {} means ticks only."""
-        from execution.demand import market_requirements
         from .providers import provider
 
         client = runtime_redis()
         client.zremrangebyscore(cls.client_key, "-inf", time.time() - 75)
         browser = {json.loads(value)[0] for value in cast(list[str], client.zrange(cls.client_key, 0, -1))}
-        execution, exposure = market_requirements()
         available = set(Instrument.objects.filter(sym_ticker__in=browser, is_active=True).values_list("sym_ticker", flat=True))
         ordered = sorted((execution.keys() | available) - invalid, key=lambda symbol: (
             0 if symbol in exposure else 1 if symbol in execution else 2,
@@ -178,20 +175,6 @@ class MarketObservationClient:
         self._sync_wakeup.set()
         self._history_wakeup.set()
 
-    def _notify_disconnect(self):
-        if not self._disconnect_notice.is_set():
-            return
-        self._disconnect_notice.clear()
-        if not cache.add("market_feed_disconnect_notification", True, 600):
-            return
-        from live_trading.models import TradingSession
-        from notifications.services import NotificationService
-        from common.enums import NotificationType
-        for user_id in TradingSession.objects.filter(status="RUNNING").values_list("user_id", flat=True).distinct():
-            NotificationService.notify(user_id=user_id, title="Live market data feed disconnected",
-                message="Live strategies need the feed to reconnect and publish observations before new entries can resume.",
-                type=NotificationType.CRITICAL, data={"module": "marketdata"})
-
     def _publish_state(self):
         with self._state_lock:
             state = {
@@ -206,7 +189,8 @@ class MarketObservationClient:
         runtime_redis().set(LiveMarketDataRegistry.key("state"),
                             value, ex=LiveMarketDataRegistry.state_ttl)
 
-    def start_subscription_sync(self):
+    def start_subscription_sync(self, *, market_requirements, on_disconnect):
+        """Wire application demand and alerts on the control thread, away from ticks."""
         if self._sync_thread and self._sync_thread.is_alive():
             return
         def subscriptions():
@@ -214,9 +198,11 @@ class MarketObservationClient:
             while not self._sync_stop.is_set():
                 try:
                     close_old_connections()
-                    self.sync_subscriptions()
+                    self.sync_subscriptions(market_requirements)
                     self._publish_state()
-                    self._notify_disconnect()
+                    if self._disconnect_notice.is_set():
+                        self._disconnect_notice.clear()
+                        on_disconnect()
                 except Exception:
                     logger.exception("Market subscription reconciliation failed")
                 finally:
@@ -253,21 +239,21 @@ class MarketObservationClient:
             for values in (self._prepared, self._markers, self._retry_history, self._calendars, self._history_padding):
                 values.pop(symbol, None)
 
-    def sync_subscriptions(self):
+    def sync_subscriptions(self, market_requirements):
         from .shared_memory import SharedMemoryManager
         if not self._connected.is_set():
             return
         revision = runtime_redis().get(LiveMarketDataRegistry.key("demand_revision"))
         if time.monotonic() >= self._next_demand or revision != self._demand_revision:
             new_targets, new_rejected, new_browser = LiveMarketDataRegistry.resolve_demand(
-                self._subscribed_symbols, self._invalid_symbols)
+                self._subscribed_symbols, self._invalid_symbols, *market_requirements())
             with self._state_lock:
                 self._targets, self._rejected, self._browser_symbols = new_targets, new_rejected, new_browser
             self._demand_revision, self._next_demand = revision, time.monotonic() + 15
         # Silent-stall watchdog: if connected with active subscriptions and no ticks arrive for 120s
         # during an active session, force a clean reconnect instead of hanging silently.
         if self._subscribed_symbols and self._last_tick_at > 0 and (time.monotonic() - self._last_tick_at) > 120.0:
-            now_utc = datetime.now(timezone.utc)
+            now_utc = datetime.now(UTC)
             any_open = any(cal.is_open(now_utc) for _, _, cal in tuple(self._calendars.values()))
             if any_open:
                 logger.warning("Market feed silent for >120s while market is open; forcing reconnect")
@@ -327,6 +313,7 @@ class MarketObservationClient:
 
     def prepare_history(self):
         import numpy as np
+
         from .calendar import MarketSessionCalendar
         from .candles import read_source_data
         from .history import completed_request, ensure_history, revision_key
@@ -338,7 +325,10 @@ class MarketObservationClient:
                        if depths and symbol in self._subscribed_symbols}
             generation = self._generation
             connected_at = self._connected_at
-        revisions = dict(zip(targets, cast(list[str | None], runtime_redis().mget([revision_key(symbol) for symbol in targets])))) if targets else {}
+        revisions = {}
+        if targets:
+            values = runtime_redis().mget([revision_key(symbol) for symbol in targets])
+            revisions = dict(zip(targets, cast(list[str | None], values), strict=True))
         for symbol, required in targets.items():
             if self._sync_stop.is_set():
                 return
@@ -351,7 +341,7 @@ class MarketObservationClient:
                 continue
             acquire, retry_delay = True, 30
             try:
-                now = datetime.now(timezone.utc)
+                now = datetime.now(UTC)
                 cached = self._calendars.get(symbol)
                 if cached is None or time.monotonic() - cached[0] >= 60:
                     instrument = Instrument.objects.get(sym_ticker=symbol)
@@ -366,7 +356,7 @@ class MarketObservationClient:
                     continue
                 gap = market.source_gap
                 if gap and "1m" in required:
-                    reconnected = datetime.fromtimestamp(connected_at, timezone.utc)
+                    reconnected = datetime.fromtimestamp(connected_at, UTC)
                     recovery_end = reconnected.replace(second=0, microsecond=0) + timedelta(minutes=1)
                     if calendar.is_open(reconnected) and now < recovery_end:
                         continue  # Fetch the interrupted minute only after it has completed.
@@ -422,7 +412,10 @@ class MarketObservationClient:
                     with self._state_lock:
                         if self._sync_stop.is_set() or self._generation != generation or self._targets.get(symbol) != required:
                             continue
-                    for source, rows in prepared.items():
+                    # Execution watches the minute revision to trigger a rebuild.
+                    # Publish the daily history before making that revision visible.
+                    for source in sorted(prepared, key=lambda name: name == "1m"):
+                        rows = prepared[source]
                         managers = self.shm_managers if source == "1m" else self.daily_managers
                         buffer = managers.get(symbol)
                         if buffer is None:

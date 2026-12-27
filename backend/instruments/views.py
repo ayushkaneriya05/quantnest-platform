@@ -3,13 +3,13 @@ Views for the instruments app.
 """
 from typing import cast
 
+from common.enums import Exchange, InstrumentType
+from common.pagination import StandardPagination
+from common.validation import validate_data, validate_value
 from rest_framework import filters, permissions, serializers, viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
 
-from common.enums import Exchange, InstrumentType
-from common.pagination import StandardPagination
-from common.validation import validate_data, validate_value
 from .models import Instrument
 from .search import search_instruments
 from .serializers import InstrumentSerializer
@@ -47,10 +47,12 @@ class InstrumentViewSet(viewsets.ReadOnlyModelViewSet):
     def selection_preview(self, request):
         """Explain current policy resolution, without placing or reserving an order."""
         from decimal import Decimal
+
         from django.shortcuts import get_object_or_404
         from django.utils import timezone
         from marketdata.calendar import MarketSessionCalendar
         from marketdata.quotes import read_quote
+
         from .selection import SelectionPolicy, prepare_current_selector
         if not isinstance(request.data, dict) or set(request.data) != {'underlying_id', 'policy'}:
             raise serializers.ValidationError('Provide underlying_id and policy.')

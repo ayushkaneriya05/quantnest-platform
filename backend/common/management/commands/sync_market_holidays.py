@@ -1,6 +1,6 @@
 """Sync NSE segment holidays, mirrored to BSE and MCX calendars."""
-from datetime import date, datetime, time
 import logging
+from datetime import date, datetime, time
 
 import numpy as np
 import pandas_market_calendars as mcal

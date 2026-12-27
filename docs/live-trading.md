@@ -42,8 +42,8 @@ the operator's separate instance, not a public customer Live offering.
 | Market data/history and exchange/segment calendar | Correct prices, warmup, bar clocks and session availability |
 | Execution, market-data, broker-events, API and supporting stores | Each handles a separate part of the lifecycle |
 
-FYERS and Kotak Neo are supported. Each adapter owns its authentication, request
-format, report normalization and order stream. Both use the same strategy engine,
+FYERS, Kotak Neo, Angel One and Zerodha are supported. Each adapter owns its
+authentication, request format, report normalization and order stream. All use the same strategy engine,
 owned-order correlation and reconciliation.
 
 Broker approval, account/API eligibility, network access and any applicable use
@@ -70,6 +70,13 @@ and register TOTP. Enter your UCC, registered mobile number and Trade API access
 token in Broker Integration. Supply a fresh TOTP and MPIN to connect or reconnect.
 The API process and the process placing orders must use the same approved public
 egress IP. [Kotak Neo setup](https://github.com/Kotak-Neo/Kotak-Neo/blob/main/docs/getting-started.md)
+
+For Zerodha, create a Kite Connect trading app and register the callback URL
+shown in Broker Integration. Register the server's static outbound IP in your
+Kite developer profile. Enter the API key and secret in QuantNest, then authorize
+on Kite. The strategy engine uses the shared market-data feed and Zerodha routes
+the orders. Refer to the operator guide for market protection, mapping, order
+reconciliation and the reauthorization cutoff. [Zerodha setup](../infra/shared/INTEGRATIONS.md#zerodha-kite-connect-live-execution)
 and [Static IP requirements](https://github.com/Kotak-Neo/Kotak-Neo/blob/main/docs/static-ip-whitelisting.md).
 
 QuantNest passes the selected instrument's database ID to the broker dispatcher.
@@ -173,6 +180,9 @@ sequenceDiagram
 
 1. `market-data` writes canonical observations to local buffers. Completed source
    bars advance the prepared graph; LTP inputs read live observations.
+   The controller checks confirmed feed readiness in the background before
+   scheduling a graph warmup. Automatic routes keep candidate quotes available
+   and prepare candle features for the contracts whose history the feed requests.
 2. The shared evaluator runs only on available dependencies, without ORM, network
    or broker access in the numerical tick path.
 3. The unit emits an intent carrying ownership, selected contract, current position
@@ -181,8 +191,9 @@ sequenceDiagram
    funds and allocation, then accepts/reserves or rejects with a reason.
 5. The controller persists the financial transition and owned `LiveOrder` before
    broker I/O. It exists durably in an unresolved/`UNKNOWN` submission state.
-6. `controller.broker_call()` validates authentication before placement. A definite
-   local auth failure becomes a rejected observation because no order was sent.
+6. `live_trading.order_dispatch.submit_order()` checks that the committed order is still unlinked and
+   unresolved. `BrokerService.place_order()` checks the broker session before calling the adapter.
+   A definite local auth failure becomes a rejected observation.
 7. `BrokerService.place_order()` calls the adapter with symbol, side, quantity,
    market order type, product type and tag **`QN{LiveOrder.pk}`**.
 8. Placement acknowledgement binds broker order ID/state. It is not treated as
@@ -238,8 +249,9 @@ Report 2: 15 cumulative units, average 101.00 -> 5 new units at 103.00
 The second delta price is `(15×101 − 10×100) / 5 = 103`. Applying 15 units again or
 using 101 as the second fill would corrupt the position and cash.
 
-Duplicate observations do not fill twice. Regressive/contradictory quantities,
-turnover or terminal states require reconciliation rather than silent rewriting.
+Repeated observations with identical order state and metadata complete without
+another financial checkpoint. Older cumulative quantities leave the order
+unchanged. Contradictory quantities, turnover or terminal states require reconciliation.
 Filled/cancelled/rejected terminal outcomes release the appropriate remaining
 reservation through the committed transition. Partial fills remain owned exposure
 even if the unfilled remainder is later cancelled.
@@ -282,8 +294,8 @@ do not remove timezone information when correlating logs.
 | Action | Behavior and constraints |
 | --- | --- |
 | Pause | Stop new entries, retain protective/exit handling and owned exposure; pending unfulfilled setup state is reset as applied |
-| Resume | Revalidate version/strategy/scope, broker session/funds and current budget, then request runtime refresh |
-| Stop without close | API default `close_positions: false`; stop entries/cancel entry work while keeping owned positions managed |
+| Resume | Prepare the saved version and refresh broker funds. Verify the same version and broker connection before applying the change |
+| Stop without close | Blocks new entries and cancels pending entry orders. Open positions keep their exit rules and market data, including after an execution restart |
 | Stop & close | Explicit `close_positions: true`; close through real broker orders and wait for confirmed fills |
 | Change fixed allocation | Sync funds, validate total account budget and committed margin/reservations, then queue the owner change |
 | Change saved version | Validate same-strategy snapshot, open owners/contracts and pending orders before asynchronous application |
@@ -293,6 +305,11 @@ Stopping a process or session does not prove broker positions are flat. With clo
 requested, a submitted exit can remain partial/unresolved while the broker is
 unavailable. Repeated Stop without close is idempotent for STOPPING/STOPPED;
 explicit close can request the remaining cleanup.
+
+Daily square-off and Stop & close allow up to three retries after the initial
+Live exit is rejected. Recovery reads the recorded attempts and keeps at least
+15 seconds between exit attempts. An unresolved exit waits for broker
+reconciliation.
 
 The API's 2xx response acknowledges the user action, not a completed broker fill
 or instant version install. Requested/applied version, command errors, open orders
@@ -453,7 +470,7 @@ closing a browser tab does not intentionally stop them.
 
 Backend paths below are relative to `backend/`. Start at
 [`live_trading/services.py`](../backend/live_trading/services.py), follow
-[`controller.broker_call`](../backend/execution/controller.py), then
+[`live_trading.order_dispatch`](../backend/live_trading/order_dispatch.py), then
 [`order_processor.py`](../backend/live_trading/order_processor.py) for broker reports.
 
 | File/symbol | Responsibility |
@@ -463,11 +480,11 @@ Backend paths below are relative to `backend/`. Start at
 | `live_trading/views.py`, `serializers.py`, `models.py` | HTTP commands, scoped lists and financial projections |
 | `execution/preparation.py`, `compiler.py`, `engine.py`, `worker.py` | Shared prepared-market numerical decisions |
 | `execution/owner.py`, `ledger.py` | Account ordering, reservation and fill-delta accounting |
-| `execution/controller.broker_call` | Durable-before-send broker transport boundary |
+| `live_trading/order_dispatch.py` | Broker submission and cancellation after the controller commits the owned order |
 | `execution/repository.py`, `recovery.py` | Transactional projections, checkpoints and recovery |
 | `live_trading/order_processor.find_owned_order`, `apply_order_observation`, `reconcile_orders` | Common stream/REST matching and command ingestion |
 | `live_trading/websocket_manager.py`, `tasks.py` | Required broker streams and periodic recovery/funds tasks |
-| `brokers/base.py`, `services.py`, `fyers.py`, `websocket/` | Common normalized interfaces and provider-specific authentication/wire formats |
+| `brokers/base.py`, `services.py`, `adapters/<broker>/` | Common adapter contract and broker-specific sign-in, routing, and order streams |
 | `common/valuation.py`, shared `useLivePositionsPnL.js` | Consistent full-scope display valuation |
 | `frontend/src/features/live/` | Portfolio, deployments, orders, positions, performance and logs |
 

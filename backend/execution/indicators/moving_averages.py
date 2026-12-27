@@ -6,6 +6,7 @@ from math import ceil, exp, floor, isfinite, nan, sqrt
 from typing import Any
 
 from common.enums import OperandType
+
 from execution.types import Candle
 
 from .base import BaseIndicatorPlugin, IndicatorState, ParamSpec
@@ -150,7 +151,7 @@ class _AlmaState(IndicatorState):
         self._window.update(source_value)
         if not self._window.ready():
             return nan
-        return sum(v * w for v, w in zip(self._window.values, self._weights))
+        return sum(v * w for v, w in zip(self._window.values, self._weights, strict=True))
 
 
 @register_indicator

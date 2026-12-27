@@ -1,11 +1,8 @@
-from rest_framework import serializers
 from common.costs import get_charges_breakdown
-from .models import (
-    PaperAccount, PaperPosition, PaperOrder, PaperTrade,
-    Portfolio, FundTransaction,
-    PaperTradingSession
-)
+from rest_framework import serializers
 from strategies.serializers import StrategyVersionListSerializer
+
+from .models import FundTransaction, PaperAccount, PaperOrder, PaperPosition, PaperTrade, PaperTradingSession, Portfolio
 
 
 class PortfolioSerializer(serializers.ModelSerializer):
@@ -144,7 +141,7 @@ class PaperPositionSerializer(serializers.ModelSerializer):
     current_value = serializers.DecimalField(max_digits=15, decimal_places=2, read_only=True)
     invested_value = serializers.DecimalField(max_digits=15, decimal_places=2, read_only=True)
     unrealized_pnl_pct = serializers.SerializerMethodField()
-    
+
     class Meta:
         model = PaperPosition
         fields = [
@@ -166,7 +163,7 @@ class PaperOrderSerializer(serializers.ModelSerializer):
     strategy_name = serializers.CharField(source='strategy.name', read_only=True)
     is_filled = serializers.BooleanField(read_only=True)
     is_pending = serializers.BooleanField(read_only=True)
-    
+
     class Meta:
         model = PaperOrder
         fields = [
@@ -189,7 +186,7 @@ class PaperTradeSerializer(serializers.ModelSerializer):
     strategy_name = serializers.CharField(source='strategy.name', read_only=True)
     is_winner = serializers.BooleanField(read_only=True)
     charges_breakdown = serializers.SerializerMethodField()
-    
+
     class Meta:
         model = PaperTrade
         fields = [

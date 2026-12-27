@@ -1,37 +1,44 @@
 import logging
-from common.validation import validate_value
+from decimal import Decimal
 from typing import Any, cast
 
-logger = logging.getLogger(__name__)
-from rest_framework.request import Request
-from decimal import Decimal
-
-from django.db import transaction
-from django.db.models import Count, Exists, OuterRef, Prefetch, Q, Sum, Subquery, IntegerField
-from django.db.models.functions import Coalesce
-from django.utils import timezone
-from rest_framework import permissions, status, viewsets
-from rest_framework.decorators import action
-from rest_framework.response import Response
-from common.pagination import StandardPagination
-from rest_framework.exceptions import ValidationError
-from rest_framework.fields import IntegerField as IdentifierField
 from brokers.models import BrokerSession
 from common.enums import OrderStatus
+from common.pagination import StandardPagination
+from common.validation import validate_value
+from django.db import transaction
+from django.db.models import Count, Exists, IntegerField, OuterRef, Prefetch, Q, Subquery, Sum
+from django.db.models.functions import Coalesce
+from django.utils import timezone
 from execution.order_reports import ACTIVE
+from rest_framework import permissions, status, viewsets
+from rest_framework.decorators import action
+from rest_framework.exceptions import ValidationError
+from rest_framework.fields import IntegerField as IdentifierField
+from rest_framework.request import Request
+from rest_framework.response import Response
 
-from .models import ExecutionLog, LiveOrder, LivePosition, LiveStrategyAllocation, LiveTrade, SlippageRecord, TradingSession
+from .models import (
+    ExecutionLog,
+    LiveOrder,
+    LivePosition,
+    LiveStrategyAllocation,
+    LiveTrade,
+    SlippageRecord,
+    TradingSession,
+)
 from .serializers import (
     ExecutionLogSerializer,
     LiveOrderSerializer,
     LivePositionSerializer,
-    LiveTradeSerializer,
     LiveStrategyAllocationSerializer,
+    LiveTradeSerializer,
     SlippageRecordSerializer,
     TradingSessionSerializer,
 )
 from .services import LiveExecutionService
 
+logger = logging.getLogger(__name__)
 
 class TradingSessionViewSet(viewsets.ReadOnlyModelViewSet):
     request: Request
@@ -262,6 +269,7 @@ class LivePositionViewSet(viewsets.ReadOnlyModelViewSet):
     @action(detail=False, methods=["post"], url_path="check-drift")
     def check_drift(self, request):
         from brokers.models import BrokerCredential
+
         from .tasks import _check_broker_position_drift
 
         cred_id = request.data.get("broker_credential_id")
@@ -287,6 +295,7 @@ class LivePositionViewSet(viewsets.ReadOnlyModelViewSet):
     @action(detail=False, methods=["post"], url_path="acknowledge-drift")
     def acknowledge_drift(self, request):
         from django.utils import timezone
+
         from .models import LivePositionDrift
 
         cred_id = cast(int, validate_value(IdentifierField(min_value=1), request.data.get("broker_credential_id")))

@@ -225,6 +225,8 @@ class Feature(PublishedFeature):
         self._rollover_values: deque[float] | None = deque(maxlen=capacity) if self._has_rollover else None
 
     def at(self, at: datetime, shift: int = 0) -> float:
+        if not shift and not self._is_anchored and self._times and self._times[-1] <= at:
+            return self._values[-1]
         if shift or not self._is_anchored:
             return super().at(at, shift)
         idx = self._index_at_or_before(at)

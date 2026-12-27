@@ -1,17 +1,22 @@
 """Backtest creation, queue submission and user updates."""
-from copy import deepcopy
-from datetime import datetime, time, timedelta
 import hashlib
 import json
+import logging
+from copy import deepcopy
+from datetime import datetime, time, timedelta
 from zoneinfo import ZoneInfo
+
+from common.channels import publish_channel_message
+from common.enums import BacktestStatus
 from django.core.cache import cache
 from django.db import transaction
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
-from common.channels import publish_channel_message
-from common.enums import BacktestStatus
 from strategies.services import StrategySnapshotService
+
 from .models import BacktestRun
+
+logger = logging.getLogger(__name__)
 
 
 def publish_backtest_update(run, **details):
@@ -44,6 +49,7 @@ def notify_backtest_result(run):
     """A notification failure must not change a completed simulation's outcome."""
     from common.enums import NotificationType
     from notifications.services import NotificationService
+
     from .models import BacktestMetrics
     status = run.status
     if status not in {BacktestStatus.COMPLETED, BacktestStatus.FAILED, BacktestStatus.CANCELLED}:
@@ -106,8 +112,8 @@ def create_backtest(serializer, user, *, approved_snapshot=None, charge_profile_
     snapshot_current = approved_snapshot is None
     if snapshot_current:
         approved_snapshot = StrategySnapshotService._serialize_strategy(strategy)
-    from strategies.services import StrategyDeploymentService
     from common.costs import snapshot_charge_profile
+    from strategies.services import StrategyDeploymentService
     draft = BacktestRun(config_snapshot=approved_snapshot, parameters=serializer.validated_data.get('parameters', {}))
     try:
         StrategyDeploymentService.validate_snapshot(backtest_configuration(draft), 'backtest')
@@ -151,8 +157,9 @@ def estimate_source_workload(config, start_date, end_date, *, maximum=None):
     """Bound source-candle work with short-TTL caching for repeated estimate discovery."""
     if end_date < start_date or (end_date - start_date).days > 3660:
         raise ValidationError("Choose a valid test range of up to ten years.")
-    from .preparation import build_plan
     from marketdata.contracts import ProviderError
+
+    from .preparation import build_plan
     cache_digest = hashlib.sha256(
         json.dumps(
             {"config": config, "start": start_date.isoformat(), "end": end_date.isoformat(), "max": maximum},
@@ -179,5 +186,5 @@ def estimate_source_workload(config, start_date, end_date, *, maximum=None):
     try:
         cache.set(cache_key, payload, timeout=300)
     except Exception:
-        pass
+        logger.debug("Backtest preview cache write failed", exc_info=True)
     return payload

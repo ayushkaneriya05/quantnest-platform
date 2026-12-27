@@ -1,3 +1,4 @@
+import { BrokerLabel } from "@/shared/components/BrokerLogo";
 import PropTypes from "prop-types";
 import { Link } from "react-router-dom";
 import { AlertTriangle, ArrowUpRight, ChevronDown, RefreshCw } from "lucide-react";
@@ -117,7 +118,7 @@ export function OverviewAttention({ data, liveEnabled, reconnectingId, onReconne
           <AlertTriangle size={15} className={`mt-0.5 shrink-0 ${critical ? "text-loss" : "text-warning"}`} aria-hidden="true" />
           <div className="min-w-0 text-xs">
             <p className="font-medium">{title}</p>
-            {description && <p className="mt-0.5 truncate text-muted-foreground" title={description}>{description}</p>}
+            {description && <p className="mt-0.5 truncate text-muted-foreground" title={description}>{broker ? <BrokerLabel broker={broker.broker_name}>{description}</BrokerLabel> : description}</p>}
           </div>
         </div>
         {broker ? <Button size="sm" variant="outline" disabled={reconnectingId === broker.id} onClick={() => onReconnect(broker)}>

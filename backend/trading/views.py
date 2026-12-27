@@ -2,36 +2,42 @@ from datetime import date
 from itertools import chain
 from typing import Any, cast
 from zoneinfo import ZoneInfo
-from rest_framework.request import Request
-from common.validation import validate_value, validate_data
+
+from common.costs import get_charges_breakdown
 from common.enums import (
-    Exchange, InstrumentType, TerminalOrderType, TerminalOrderStatus,
-    TerminalPositionAction, Side, Timezone,
+    Exchange,
+    InstrumentType,
+    Side,
+    TerminalOrderStatus,
+    TerminalOrderType,
+    TerminalPositionAction,
+    Timezone,
 )
+from common.list_filters import date_range_filter
+from common.pagination import StandardPagination
+from common.validation import validate_data, validate_value
 from django.db.models import Q
 from django.utils import timezone
 from rest_framework import generics, status, views
 from rest_framework.permissions import IsAuthenticated
+from rest_framework.request import Request
 from rest_framework.response import Response
-from common.pagination import StandardPagination
-from common.list_filters import date_range_filter
-from common.costs import get_charges_breakdown
 
-from .models import Account, Position, Order, TradeHistory, ClosedPositionLog, Watchlist
+from .models import Account, ClosedPositionLog, Order, Position, TradeHistory, Watchlist
 from .serializers import (
-    InstrumentSerializer,
-    WatchlistSerializer,
     AccountSerializer,
-    PositionSerializer,
-    OrderSerializer,
-    TradeHistorySerializer,
     ClosedPositionLogSerializer,
+    InstrumentSerializer,
+    OrderSerializer,
+    PositionSerializer,
+    TradeHistorySerializer,
+    WatchlistSerializer,
 )
 from .services import (
-    TradingTerminalService,
     TradingAccountService,
     TradingInstrumentService,
     TradingOrderService,
+    TradingTerminalService,
     TradingWatchlistService,
 )
 
@@ -201,10 +207,10 @@ class CancelOrdersView(views.APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
-        from django.db import transaction
-        from rest_framework import serializers
         from common.enums import ExecutionCommandType, ExecutionMode
+        from django.db import transaction
         from execution.repository import enqueue
+        from rest_framework import serializers
 
         class CancelInput(serializers.Serializer):
             ids = serializers.ListField(child=serializers.IntegerField(min_value=1), max_length=1000)
@@ -232,8 +238,9 @@ class OrderPreviewView(views.APIView):
 
     def post(self, request):
         from decimal import Decimal
-        from marketdata.quotes import read_quote
+
         from execution.preparation import contract_from_instrument
+        from marketdata.quotes import read_quote
         serializer = OrderSerializer(data=request.data, context={'request': request})
         data = dict(validate_data(serializer))
         instrument = data.pop('instrument')
@@ -246,9 +253,12 @@ class OrderPreviewView(views.APIView):
             return Response({'available': False, 'reason': 'Waiting for a price observation.'})
         order = Order(account=account, instrument=instrument, **data)
         contract = contract_from_instrument(instrument)
+        from marketdata.calendar import MarketSessionCalendar
+        calendar = MarketSessionCalendar.for_instrument(instrument)
         try:
             contract.validate(order.quantity,
-                (order.price, order.trigger_price, order.stop_loss, order.take_profit), timezone.now())
+                (order.price, order.trigger_price, order.stop_loss, order.take_profit),
+                timezone.now().astimezone(calendar.zone))
         except ValueError as exc:
             from rest_framework.exceptions import ValidationError
             raise ValidationError(str(exc)) from None
@@ -266,15 +276,15 @@ class OrderView(generics.ListCreateAPIView):
     def get_queryset(self) -> Any:
         account = TradingAccountService.get_or_create_account(self.request.user)
         queryset = Order.objects.filter(account=account).select_related('instrument').order_by('-created_at', '-pk')
-        
+
         status_filter = self.request.query_params.get('status')
         symbol_filter = self.request.query_params.get('symbol')
-        
+
         if status_filter:
             queryset = queryset.filter(status__iexact=status_filter)
         if symbol_filter:
             queryset = queryset.filter(Q(instrument__sym_ticker__icontains=symbol_filter) | Q(instrument__symbol__icontains=symbol_filter))
-            
+
         return filter_history_dates(queryset, self.request, 'created_at')
 
     def get_serializer_context(self):
@@ -301,16 +311,16 @@ class TradeHistoryView(generics.ListAPIView):
     def get_queryset(self) -> Any:
         account = TradingAccountService.get_or_create_account(self.request.user)
         queryset = TradeHistory.objects.filter(order__account=account).select_related('order', 'order__instrument').order_by('-timestamp', '-pk')
-        
+
         symbol_filter = self.request.query_params.get('symbol')
         side_filter = self.request.query_params.get('side') # BUY/SELL
-        
+
         if symbol_filter:
             queryset = queryset.filter(Q(order__instrument__sym_ticker__icontains=symbol_filter) | Q(order__instrument__symbol__icontains=symbol_filter))
-        
+
         if side_filter:
             queryset = queryset.filter(order__transaction_type__iexact=side_filter)
-            
+
         return filter_history_dates(queryset, self.request, 'timestamp')
 
 class ClosedPositionLogView(generics.ListAPIView):
@@ -322,11 +332,11 @@ class ClosedPositionLogView(generics.ListAPIView):
     def get_queryset(self) -> Any:
         account = TradingAccountService.get_or_create_account(self.request.user)
         queryset = ClosedPositionLog.objects.filter(account=account).select_related('instrument').order_by('-exit_time', '-pk')
-        
+
         symbol_filter = self.request.query_params.get('symbol')
         if symbol_filter:
             queryset = queryset.filter(Q(instrument__sym_ticker__icontains=symbol_filter) | Q(instrument__symbol__icontains=symbol_filter))
-            
+
         return filter_history_dates(queryset, self.request, 'exit_time')
 
 class TerminalSnapshotView(views.APIView):
@@ -342,8 +352,8 @@ class TerminalStatusView(views.APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        from django.conf import settings
         from common.redis import runtime_redis
+        from django.conf import settings
         from marketdata.live_feed import LiveMarketDataRegistry
 
         workers, feed_lease = cast(list[str | None], runtime_redis().mget([

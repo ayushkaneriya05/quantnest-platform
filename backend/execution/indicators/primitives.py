@@ -199,10 +199,10 @@ class OhlcRingBuffer:
         self._count = 0
         self._pos = 0
 
-    def append(self, o: float, h: float, l: float, c: float) -> None:
+    def append(self, o: float, h: float, low: float, c: float) -> None:
         self._o[self._pos] = o
         self._h[self._pos] = h
-        self._l[self._pos] = l
+        self._l[self._pos] = low
         self._c[self._pos] = c
         self._pos = (self._pos + 1) % self.capacity
         if self._count < self.capacity:

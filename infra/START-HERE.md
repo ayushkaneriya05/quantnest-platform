@@ -219,6 +219,15 @@ are not current features. See [Live boundaries](../docs/live-trading.md#release-
 
 ### Capacity, recovery and beta
 
+Run a paper soak across ten complete trading sessions before a wider release.
+Use fixed stocks, fixed derivatives and automatic contract selection. Record the
+strategy versions, symbols, expected signals from a separate replay, actual
+entries and exits, charges, downtime, restart counts and any commands left
+unapplied. Include session-boundary and disconnect checks in paper or isolated
+fixtures. Investigate unexplained missing or duplicate orders before moving to
+the next deployment stage. Use the [diagnostics runbook](shared/scripts/README.md#3-diagnostics-and-everyday-commands)
+to capture runtime and latency evidence.
+
 1. Measure tick receipt to evaluation, signal, admission, durable write and UI
    delivery separately; record broker transport/fill latency separately. Include
    p50/p95/p99, CPU, memory, instruments, sessions, rule count and warmup size.

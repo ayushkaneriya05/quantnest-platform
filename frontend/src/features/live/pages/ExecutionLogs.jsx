@@ -1,3 +1,4 @@
+import { BrokerLabel } from "@/shared/components/BrokerLogo";
 import { usePagination, useQueryState } from "@/shared/hooks/usePagination";
 import { useStableCallback } from "@/shared/hooks/useStableCallback";
 import RefreshButton from "@/shared/components/RefreshButton";
@@ -13,13 +14,13 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/shared/components/ui/tabs";
 import { useNotifications } from "@/shared/hooks/useNotifications";
 import { useSetPageActions } from "@/shared/hooks/useSetPageActions";
-import { useLiveTradingWebSocket } from "@/shared/hooks/useLiveTradingWebSocket";
+import { useExecutionStream } from "@/shared/hooks/useExecutionStream";
 import { liveTradingApi } from "@/shared/services/liveTradingApi";
 import { formatNumber, formatCurrency } from "@/shared/utils/formatters";
 import Pagination from "@/shared/components/Pagination";
 import WorkspaceState from "@/shared/components/WorkspaceState";
 import LiveSyncStatus from "@/features/live/components/LiveSyncStatus.jsx";
-import { formatBrokerAccount, formatDateTime as formatLiveDateTime } from "@/shared/utils/formatters";
+import { formatDateTime as formatLiveDateTime } from "@/shared/utils/formatters";
 
 const emptyPage = { count: 0, next: null, previous: null, results: [] };
 const eventTone = (event) => {
@@ -73,7 +74,7 @@ export default function ExecutionLogs() {
     return () => { clearInterval(poll); clearTimeout(timers.current); pending.current?.abort(); };
   }, [loadData, notify]);
   const handleLiveUpdate = useCallback(() => { clearTimeout(timer.current); timer.current = setTimeout(loadData, 200); }, [loadData]);
-  const { isConnected } = useLiveTradingWebSocket(handleLiveUpdate);
+  const { isConnected } = useExecutionStream("live", handleLiveUpdate);
   const refresh = useCallback(() => { setRefreshing(true); return loadData(); }, [loadData]);
   const actions = useMemo(() => <div className="flex items-center gap-3"><div className="hidden sm:block"><LiveSyncStatus isConnected={isConnected} /></div><RefreshButton onClick={refresh} label="Refresh execution logs" disabled={refreshing} loading={refreshing} /></div>, [isConnected, refresh, refreshing]);
   useSetPageActions(actions);
@@ -110,7 +111,7 @@ export default function ExecutionLogs() {
               </Select>
             </CardHeader>
             {loading ? <CardContent className="py-10 text-center text-muted-foreground"><GlobalLoader inline text="Loading order events…" /></CardContent> : logs.results.length === 0 ? <CardContent className="py-12 text-center text-muted-foreground">No matching execution events.</CardContent> : <>
-              <CardContent className="divide-y divide-border p-0">{logs.results.map((log) => <div key={log.id} className="flex flex-wrap items-start justify-between gap-3 p-3"><div className="min-w-[220px]"><div className="flex items-center gap-2"><span className="font-semibold text-foreground">{log.order_symbol || "Order"}</span><Badge variant="outline" className={eventTone(log.event_type)}>{log.event_type}</Badge></div><p className="mt-1 text-xs text-muted-foreground">{formatBrokerAccount(log.broker_name, log.broker_label)}</p><p className="mt-1 text-sm text-muted-foreground">{log.message || "No additional broker message"}</p></div><div className="flex items-center gap-3 text-xs text-muted-foreground"><span className="inline-flex items-center gap-1"><Clock3 className="h-3.5 w-3.5" />{Number(log.latency_ms || 0)} ms</span><span>{formatLiveDateTime(log.created_at)}</span><span className="font-mono">Order #{log.order}</span></div></div>)}</CardContent>
+              <CardContent className="divide-y divide-border p-0">{logs.results.map((log) => <div key={log.id} className="flex flex-wrap items-start justify-between gap-3 p-3"><div className="min-w-[220px]"><div className="flex items-center gap-2"><span className="font-semibold text-foreground">{log.order_symbol || "Order"}</span><Badge variant="outline" className={eventTone(log.event_type)}>{log.event_type}</Badge></div><p className="mt-1 text-xs text-muted-foreground"><BrokerLabel broker={log.broker_name} account={log.broker_label} /></p><p className="mt-1 text-sm text-muted-foreground">{log.message || "No additional broker message"}</p></div><div className="flex items-center gap-3 text-xs text-muted-foreground"><span className="inline-flex items-center gap-1"><Clock3 className="h-3.5 w-3.5" />{Number(log.latency_ms || 0)} ms</span><span>{formatLiveDateTime(log.created_at)}</span><span className="font-mono">Order #{log.order}</span></div></div>)}</CardContent>
             </>}
 
               <Pagination {...logs} page={logPages.page} pageSize={logPages.pageSize} loading={loading} onPageChange={logPages.setPage} onPageSizeChange={logPages.setPageSize} label="Order lifecycle pages" />
@@ -120,7 +121,7 @@ export default function ExecutionLogs() {
           <Card className="overflow-hidden border-border bg-card/50">
             <CardHeader className="space-y-0 border-b border-border px-4 py-2"><p className="text-xl text-foreground font-semibold">Slippage</p></CardHeader>
             {loading ? <CardContent className="py-10 text-center text-muted-foreground"><GlobalLoader inline text="Loading execution quality…" /></CardContent> : slippage.results.length === 0 ? <CardContent className="flex items-center justify-center gap-2 py-12 text-muted-foreground"><ShieldAlert className="h-4 w-4 text-brand" />No completed slippage records.</CardContent> : <>
-              <CardContent className="divide-y divide-border p-0">{slippage.results.map((row) => <div key={row.id} className="flex flex-wrap items-center justify-between gap-3 p-3"><div><p className="font-medium text-foreground">{row.order_symbol || "Order"}</p><p className="mt-1 text-xs text-muted-foreground">{formatBrokerAccount(row.broker_name, row.broker_label)}</p><p className="mt-1 text-xs text-muted-foreground">Expected {formatCurrency(Number(row.expected_price))} · Actual {formatCurrency(Number(row.actual_price))} · {formatLiveDateTime(row.created_at)}</p></div><div className="text-right"><p className="font-semibold text-foreground">{formatNumber(Number(row.slippage_pct))}%</p><p className="text-xs text-muted-foreground">Total impact {formatCurrency(Number(row.slippage_amount))}</p></div></div>)}</CardContent>
+              <CardContent className="divide-y divide-border p-0">{slippage.results.map((row) => <div key={row.id} className="flex flex-wrap items-center justify-between gap-3 p-3"><div><p className="font-medium text-foreground">{row.order_symbol || "Order"}</p><p className="mt-1 text-xs text-muted-foreground"><BrokerLabel broker={row.broker_name} account={row.broker_label} /></p><p className="mt-1 text-xs text-muted-foreground">Expected {formatCurrency(Number(row.expected_price))} · Actual {formatCurrency(Number(row.actual_price))} · {formatLiveDateTime(row.created_at)}</p></div><div className="text-right"><p className="font-semibold text-foreground">{formatNumber(Number(row.slippage_pct))}%</p><p className="text-xs text-muted-foreground">Total impact {formatCurrency(Number(row.slippage_amount))}</p></div></div>)}</CardContent>
             </>}
 
               <Pagination {...slippage} page={slipPages.page} pageSize={slipPages.pageSize} loading={loading} onPageChange={slipPages.setPage} onPageSizeChange={slipPages.setPageSize} label="Slippage pages" />

@@ -3,9 +3,10 @@ from decimal import Decimal
 
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
-from redis.exceptions import RedisError
-from common.enums import Side
 from marketdata.quotes import read_quotes
+from redis.exceptions import RedisError
+
+from common.enums import Side
 
 
 def position_totals(queryset, *, include_history=False):

@@ -1,20 +1,18 @@
-from common.validation import validate_data
 import csv
 
+from common.pagination import StandardPagination
 from django.http import HttpResponse
 from rest_framework.decorators import action
-from common.pagination import StandardPagination
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.viewsets import ViewSet
+from trade_journal.serializers import request_filters
+from trade_journal.services import SOURCES, trade_queryset
 
 from .overview import execution_review_summary, workspace_overview
-from .services import SOURCES, TradeFiltersSerializer, execution_report, execution_review_context, trade_queryset, trade_rows
+from .services import execution_report, execution_review_context, trade_rows, trade_values
 
 
-def request_filters(request):
-    serializer = TradeFiltersSerializer(data=request.query_params.dict())
-    return validate_data(serializer)
 class ExecutionReportViewSet(ViewSet):
     permission_classes = [IsAuthenticated]
 
@@ -44,8 +42,8 @@ class ExecutionReportViewSet(ViewSet):
         filters = request_filters(request)
         qs = trade_queryset(request.user, filters).order_by("-exit_time", "-id")
         paginator = StandardPagination()
-        page = paginator.paginate_queryset(qs.values_list("id", flat=True), request)
-        return paginator.get_paginated_response(trade_rows(qs.filter(pk__in=page), filters["source"], request.user))
+        page = paginator.paginate_queryset(trade_values(qs), request)
+        return paginator.get_paginated_response(trade_rows(page, filters["source"], request.user))
 
     @action(detail=False, methods=["get"])
     def export(self, request):

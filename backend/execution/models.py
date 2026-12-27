@@ -6,10 +6,9 @@ tables are committed together by the writer, never by the tick evaluation loop.
 import uuid
 from typing import TYPE_CHECKING
 
+from common.enums import ExecutionCommandType, ExecutionMode, SettlementKind
 from django.db import models
 from django.utils import timezone
-
-from common.enums import ExecutionMode, ExecutionCommandType, SettlementKind
 
 
 class AccountCheckpoint(models.Model):

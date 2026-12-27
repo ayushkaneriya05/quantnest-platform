@@ -2,6 +2,10 @@
 import uuid
 
 from allauth.account.models import EmailConfirmation, EmailConfirmationHMAC
+from dj_rest_auth.app_settings import api_settings as auth_settings
+from dj_rest_auth.jwt_auth import unset_jwt_cookies
+from dj_rest_auth.registration.views import RegisterView
+from dj_rest_auth.views import LoginView, PasswordChangeView, PasswordResetConfirmView, PasswordResetView
 from django.contrib.auth import get_user_model
 from django.core import signing
 from django.core.cache import cache
@@ -9,24 +13,26 @@ from django.db import transaction
 from django.middleware.csrf import get_token
 from django.utils import timezone
 from django_otp.plugins.otp_totp.models import TOTPDevice
-from dj_rest_auth.app_settings import api_settings as auth_settings
-from dj_rest_auth.jwt_auth import unset_jwt_cookies
-from dj_rest_auth.registration.views import RegisterView
-from dj_rest_auth.views import LoginView, PasswordChangeView, PasswordResetConfirmView, PasswordResetView
 from rest_framework import throttling
 from rest_framework.exceptions import AuthenticationFailed, NotFound, ValidationError
+from rest_framework.generics import GenericAPIView
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from rest_framework.generics import GenericAPIView
 from rest_framework_simplejwt.exceptions import TokenError
-from rest_framework_simplejwt.utils import get_md5_hash_password
 from rest_framework_simplejwt.settings import api_settings as jwt_settings
+from rest_framework_simplejwt.utils import get_md5_hash_password
 
 from .authentication import SafeJWTAuthentication
 from .models import BackupCode, UserSession
 from .serializers import CustomPasswordResetSerializer, CustomRegisterSerializer
-from .sessions import issue_login_response, refresh_session, refresh_session_connections, revoke_sessions, token_session_id
+from .sessions import (
+    issue_login_response,
+    refresh_session,
+    refresh_session_connections,
+    revoke_sessions,
+    token_session_id,
+)
 from .tokens import CustomRefreshToken
 
 MAX_2FA_CHALLENGE_ATTEMPTS = 5
@@ -139,7 +145,7 @@ class TwoFactorVerifyView(AuthActionMixin, APIView):
         try:
             challenge = signing.loads(request.data.get("login_token", ""), salt="2fa-login", max_age=300)
         except (signing.BadSignature, TypeError):
-            raise ValidationError("Invalid or expired login challenge. Please sign in again.")
+            raise ValidationError("Invalid or expired login challenge. Please sign in again.") from None
         if not isinstance(challenge, dict) or not code:
             raise ValidationError("A login challenge and verification code are required.")
         nonce = challenge.get("nonce")
@@ -180,7 +186,7 @@ class CustomTokenRefreshView(AuthActionMixin, APIView):
         try:
             return refresh_session(request, token)
         except TokenError:
-            raise AuthenticationFailed("Your session has ended. Please sign in again.")
+            raise AuthenticationFailed("Your session has ended. Please sign in again.") from None
 
 
 class ConfirmEmailAPIView(AuthActionMixin, APIView):

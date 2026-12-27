@@ -2,11 +2,11 @@
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 
+from common.enums import InstrumentType
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.utils.timezone import is_aware
 
-from common.enums import InstrumentType
 from .models import ContractSpecification, Instrument
 
 TERMS = ('lot_size', 'tick_size', 'qty_multiplier', 'qty_freeze', 'strike_price', 'expiry_date')

@@ -1,18 +1,18 @@
 """Resolve Kotak's trading symbols by exchange segment and exchange token."""
 import csv
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import PurePosixPath
 from threading import Lock
 from typing import NamedTuple
 from urllib.parse import urlsplit
-from zoneinfo import ZoneInfo
 
 from common.enums import FyersSegment
 from django.core.cache import cache
-from django.utils import timezone
 
-IST = ZoneInfo("Asia/Kolkata")
+from ...catalog import IST, DailyOrderCatalog
+
 SEGMENTS = {
     ("NSE", FyersSegment.CAPITAL_MARKET): "nse_cm",
     ("BSE", FyersSegment.CAPITAL_MARKET): "bse_cm",
@@ -23,9 +23,8 @@ SEGMENTS = {
     ("MCX", FyersSegment.COMMODITY_DERIVATIVES): "mcx_fo",
 }
 EXCHANGES = {value: key for key, value in SEGMENTS.items()}
-_MASTERS = {}
+_catalog = DailyOrderCatalog("kotak-neo:scrips:v4", index_symbols=True)
 _LOCKS = {segment: Lock() for segment in EXCHANGES}
-_DAY_TTL = 86400
 _MIN_REFRESH_GAP = 60
 
 
@@ -110,13 +109,6 @@ def quantity_terms(lot_size, multiplier, scrip):
     return lot_size, scrip.lot_size
 
 
-def convert_quantity(quantity, from_lot, to_lot):
-    converted, remainder = divmod(quantity * to_lot, from_lot)
-    if remainder:
-        raise ValueError("Kotak Neo quantity cannot be converted exactly to whole order units.")
-    return converted
-
-
 def parse_scrips(lines, segment):
     by_token = {}
     duplicates = set()
@@ -147,34 +139,43 @@ def parse_scrips(lines, segment):
     return by_token
 
 
-def master(adapter, session, segment, *, required_token=None):
-    day = timezone.localdate(timezone=IST)
-    cached = _MASTERS.get(segment)
-    if cached and cached[0] == day and (required_token is None or required_token in cached[1][0]):
-        return cached[1]
+def warm_catalog(adapter, session, segments):
+    day = _catalog.today()
+    missing = [segment for segment in segments if _catalog.load(day, segment) is None]
+    if missing:
+        urls = adapter.scrip_paths(session)
+        with ThreadPoolExecutor(max_workers=min(4, len(missing))) as pool:
+            list(pool.map(lambda segment: master(adapter, session, segment, urls=urls), missing))
+
+
+def master(adapter, session, segment, *, required_token=None, urls=None):
+    day = _catalog.today()
+    entry = _catalog.load(day, segment)
+    if entry is not None and (required_token is None or required_token in entry[0]):
+        return entry
     with _LOCKS[segment]:
-        cached = _MASTERS.get(segment)
-        if cached and cached[0] == day and (required_token is None or required_token in cached[1][0]):
-            return cached[1]
-        key = f"kotak-neo:scrips:v3:{day}:{segment}"
-        rows = cache.get(key)
+        entry = _catalog.cached(day, segment)
+        if entry is not None and (required_token is None or required_token in entry[0]):
+            return entry
+        key = _catalog.key(day, segment)
         refresh_key = f"{key}:fetch"
-        missing = rows is not None and required_token is not None and required_token not in rows
-        if rows is None or (missing and cache.add(refresh_key, True, _MIN_REFRESH_GAP)):
-            rows = _download(adapter, session, segment)
-            cache.set(key, rows, _DAY_TTL)
-            cache.set(refresh_key, True, _MIN_REFRESH_GAP)
-        by_symbol = {}
-        for token, scrip in rows.items():
-            # Keep an ambiguous symbol distinct from a missing one.
-            by_symbol[scrip.symbol] = None if scrip.symbol in by_symbol else token
-        result = rows, by_symbol
-        _MASTERS[segment] = (day, result)
-        return result
+        if entry is not None:
+            rows = cache.get(key)
+            if rows is not None and required_token in rows:
+                return _catalog.remember(day, segment, rows)
+            if not cache.add(refresh_key, True, _MIN_REFRESH_GAP):
+                return entry
+        rows = _download(adapter, session, segment, urls)
+        if not rows:
+            raise ValueError("Kotak Neo returned an empty instrument master.")
+        _catalog.publish(day, {segment: rows})
+        cache.set(refresh_key, True, _MIN_REFRESH_GAP)
+        return _catalog.remember(day, segment, rows)
 
 
-def _download(adapter, session, segment):
-    urls = adapter.scrip_paths(session)
+def _download(adapter, session, segment, urls):
+    if urls is None:
+        urls = adapter.scrip_paths(session)
     filenames = {f"{segment}.csv", f"{segment}-v1.csv"}
     for url in urls:
         try:
@@ -207,9 +208,6 @@ def order_scrip(adapter, session, instrument):
 
 def cached_symbol(segment, token):
     """The websocket may use the display symbol. Validate native symbols when available."""
-    cached = _MASTERS.get(segment)
-    if cached and cached[0] == timezone.localdate(timezone=IST):
-        scrip = cached[1][0].get(token)
-        if scrip:
-            return scrip.symbol
-    return None
+    entry = _catalog.cached(_catalog.today(), segment)
+    scrip = entry[0].get(token) if entry else None
+    return scrip.symbol if scrip else None

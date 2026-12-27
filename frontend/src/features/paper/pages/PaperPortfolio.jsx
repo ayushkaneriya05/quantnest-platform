@@ -22,7 +22,7 @@ import PaperOrderBook from "@/features/paper/components/PaperOrderBook.jsx";
 import PaperTradeHistory from "@/features/paper/components/PaperTradeHistory.jsx";
 import SettlementHistory from '@/shared/components/SettlementHistory';
 import { formatCurrency } from "@/shared/utils/formatters";
-import { usePaperTradingUpdate, usePaperTradingWebSocket } from "@/shared/hooks/usePaperTradingWebSocket";
+import { usePaperRefresh } from "@/shared/hooks/useExecutionStream";
 
 const PORTFOLIO_TABS = [
   { value: "overview", label: "Overview", icon: BarChart3 },
@@ -83,27 +83,26 @@ export default function PaperPortfolio() {
     if (await fetchData(false)) setRefreshRevision((value) => value + 1);
   });
 
-  usePaperTradingWebSocket();
-  const lastMessage = usePaperTradingUpdate();
   const { notify } = useNotifications();
   const { setPageHeader, clearPageHeader } = usePageActions();
   const [activeTab, setActiveTab] = useQueryState("section", "overview", { resetPage: false });
   const [loading, setLoading] = useState(true);
   const [refreshRevision, setRefreshRevision] = useState(0);
   const [accounts, setAccounts] = useState([]);
-  const settlementRefresh = useMemo(() => ({ event: lastMessage, revision: refreshRevision }), [lastMessage, refreshRevision]);
+  const settlementRefresh = useMemo(() => ({ revision: refreshRevision }), [refreshRevision]);
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedAccount = searchParams.get("account_id");
   const selectedAccount = requestedAccount || accounts[0]?.id.toString() || "";
 
   const accountRequest = useRef(0);
   const fetchData = useCallback(async (showLoading = true) => {
+    const request = ++accountRequest.current;
     try {
       if (showLoading) setLoading(true);
-      const request = ++accountRequest.current;
       let identity = requestedAccount;
       if (!identity) {
         const choices = await api.get('/common/choices/', { params: { resource: 'paper-accounts' } });
+        if (request !== accountRequest.current) return false;
         identity = choices.data.results[0]?.id;
       }
       const loaded = identity ? await paperApi.getAccount(identity) : null;
@@ -111,10 +110,10 @@ export default function PaperPortfolio() {
       setAccounts(loaded ? [loaded.data] : []);
       return true;
     } catch (error) {
-      notify.error(getApiErrorMessage(error, "Failed to load paper trading data"));
+      if (request === accountRequest.current) notify.error(getApiErrorMessage(error, "Failed to load paper trading data"));
       return false;
     } finally {
-      setLoading(false);
+      if (request === accountRequest.current) setLoading(false);
     }
   }, [notify, requestedAccount]);
 
@@ -123,11 +122,10 @@ export default function PaperPortfolio() {
     return () => { guard.current++; };
   }, [fetchData]);
 
-  useEffect(() => {
-    if (!lastMessage) return undefined;
-    const timer = setTimeout(() => fetchData(false), 150);
-    return () => clearTimeout(timer);
-  }, [lastMessage, fetchData]);
+  usePaperRefresh(() => {
+    setRefreshRevision((value) => value + 1);
+    fetchData(false);
+  });
 
   const handleAccountChange = useStableCallback((accountId) => {
     const next = new URLSearchParams(searchParams);
@@ -161,8 +159,6 @@ export default function PaperPortfolio() {
   }, [activeTab, setActiveTab, selectedAccount, accounts, loading, setPageHeader, handleRefresh, handleAccountChange]);
 
   useEffect(() => clearPageHeader, [clearPageHeader]);
-
-
 
   if (loading) {
     return (

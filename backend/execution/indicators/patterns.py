@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from common.enums import CandlePatternType, OperandType
+
 from execution.types import Candle
 
 from .base import BaseIndicatorPlugin, IndicatorState, ParamSpec
@@ -73,8 +74,8 @@ class _TalibPatternState(IndicatorState):
 
     def update(self, bar: Candle, source_value: float) -> float:
         self._ring.append(bar.open, bar.high, bar.low, bar.close)
-        o, h, l, c = self._ring.arrays()
-        result = int(self._pattern_fn(o, h, l, c)[-1])
+        o, h, low, c = self._ring.arrays()
+        result = int(self._pattern_fn(o, h, low, c)[-1])
         if self._pattern_name in (CandlePatternType.ENGULFING_BULLISH, CandlePatternType.HARAMI_BULLISH):
             return float(result == 100)
         if self._pattern_name in (CandlePatternType.ENGULFING_BEARISH, CandlePatternType.HARAMI_BEARISH):

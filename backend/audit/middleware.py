@@ -1,6 +1,7 @@
 import uuid
 
 from common.observability import set_request_id
+
 from .services import audit_request
 
 

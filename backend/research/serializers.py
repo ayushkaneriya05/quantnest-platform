@@ -1,6 +1,5 @@
-from rest_framework import serializers
-
 from common.enums import CandleTimeframe, ComparisonOperator, OperandType
+from rest_framework import serializers
 from strategies.specification.operands import operand_types
 from strategies.validation import validate_operand_parameters
 

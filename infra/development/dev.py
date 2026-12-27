@@ -7,16 +7,16 @@ import argparse
 import base64
 import hashlib
 import json
-from pathlib import Path
 import secrets
 import subprocess
 import sys
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DIRECTORY = ROOT / "infra" / "development"
 sys.path.insert(0, str(ROOT / "infra" / "shared" / "scripts"))
 
-from compose_config import compose_command  # noqa: E402
+from compose_config import compose_command, run_tool  # noqa: E402
 from deploy import deploy  # noqa: E402
 from diagnostics import READINESS_CHECKS, diagnose  # noqa: E402
 
@@ -115,7 +115,7 @@ def main():
     prepare_environment()
     if args.prepare_only:
         return
-    result = subprocess.run(["docker", "info", "--format", "{{.OSType}}"], capture_output=True, text=True)
+    result = run_tool(["docker", "info", "--format", "{{.OSType}}"], capture_output=True, text=True)
     if result.returncode or result.stdout.strip() != "linux":
         raise RuntimeError("Start/unpause Docker Desktop with its Linux engine, then run this command again.")
     profiles = selected_profiles()
@@ -135,7 +135,7 @@ def main():
     else:
         arguments = ("stop",) if args.action == "stop" else ("logs", "--follow", "--tail", "80")
         # Include a previously enabled service even after its key/scope is removed.
-        subprocess.run(compose_command(ROOT, "development", "--profile", "*", *arguments), cwd=ROOT, check=True)
+        run_tool(compose_command(ROOT, "development", "--profile", "*", *arguments), cwd=ROOT, check=True)
 
 
 if __name__ == "__main__":
@@ -143,4 +143,4 @@ if __name__ == "__main__":
         main()
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         print(f"Development setup failed: {error}", file=sys.stderr)
-        raise SystemExit(1)
+        raise SystemExit(1) from None

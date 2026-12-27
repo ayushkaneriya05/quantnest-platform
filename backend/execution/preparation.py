@@ -4,15 +4,15 @@ These functions run during admission, warmup or history repair. They are never
 called by numerical evaluation, matching or financial transition functions.
 """
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
 from common.enums import ExchangeInstrumentType
 from marketdata.calendar import MarketSessionCalendar
 
-from .types import Candle, Contract
 from .settlements import SettlementPrice
+from .types import Candle, Contract
 
 if TYPE_CHECKING:
     from instruments.models import Instrument
@@ -59,12 +59,12 @@ def candles_from_frame(frame, *, intraday: bool) -> list[Candle]:
     closes = frame['close'].to_numpy(dtype=float, copy=False)
     volumes = frame['volume'].to_numpy(dtype=float, copy=False)
     return [
-        Candle(ts, datetime.fromtimestamp(int(available), timezone.utc), float(o), float(h), float(l), float(c), float(v),
-               datetime.fromtimestamp(int(first), timezone.utc) if intraday else ts,
-               datetime.fromtimestamp(int(last), timezone.utc) + timedelta(minutes=1) if intraday else None)
-        for ts, o, h, l, c, v, available, first, last in zip(
+        Candle(ts, datetime.fromtimestamp(int(available), UTC), float(o), float(h), float(low), float(c), float(v),
+               datetime.fromtimestamp(int(first), UTC) if intraday else ts,
+               datetime.fromtimestamp(int(last), UTC) + timedelta(minutes=1) if intraday else None)
+        for ts, o, h, low, c, v, available, first, last in zip(
             timestamps, opens, highs, lows, closes, volumes,
-            frame['available_at'], frame['source_start'], frame['source_end'])
+            frame['available_at'], frame['source_start'], frame['source_end'], strict=True)
     ]
 
 
@@ -85,23 +85,38 @@ class CompiledMarkets:
     calendars: dict
     programs: dict
     bindings: dict
-    inputs: dict
 
     @property
     def trade_ids(self):
         return {identity for program in self.programs.values()
                 for identity in (program.candidates if program.selection is not None else (program.binding[1],))}
 
+    def history_inputs(self):
+        """Build per-instrument projections only when planning historical data."""
+        inputs = {identity: [] for identity in self.instruments}
+        for route, program in self.programs.items():
+            binding = self.bindings[route]
+            signal, trade = binding['signal'], binding['trade']
+            if program.selection is None and signal == trade:
+                inputs[signal].append(program)
+                continue
+            inputs[signal].append(program.for_source('signal'))
+            projection = program.for_source('trade')
+            for identity in program.candidates if program.selection is not None else (trade,):
+                inputs[identity].append(projection)
+        return inputs
+
 
 def compile_markets(config: dict, version: int, *, as_of=None, retained=None, selections=None) -> CompiledMarkets:
-    """Resolve fixed bindings or candidate catalogs and compile projections once.
+    """Resolve fixed bindings or candidate catalogs and compile route programs.
 
     History, runtime demand and replay use this same binding map. A signal-only
     index gets a data graph, never an order book or a financial position.
     """
     from instruments.models import Instrument
     from instruments.services import InstrumentResolver
-    from .compiler import compile_strategy
+
+    from .compiler import route_compiler
     watches = config['watchlist_instruments']
     bindings = {(watch['route_id'], watch['leg_id']): InstrumentResolver.input_bindings(watch) for watch in watches}
     ids = {identity for binding in bindings.values() for identity in binding.values()}
@@ -146,27 +161,15 @@ def compile_markets(config: dict, version: int, *, as_of=None, retained=None, se
             cal = MarketSessionCalendar.for_instrument(item)
             shared_calendars[cal_key] = cal
         calendars[identity] = cal
-    programs, inputs = {}, {identity: [] for identity in instruments}
+    programs = {}
+    bind = route_compiler(config, version, live=as_of is None)
     for watch in watches:
         route = watch['route_id'], watch['leg_id']
         binding = bindings[route]
         identity = binding['trade']
-        program = compile_strategy(config, version, calendar=calendars[identity], signal_calendar=calendars[binding['signal']])
-        if as_of is None:
-            program = program.for_live()
-        program = replace(program, binding=(binding['signal'], identity))
-        if route in prepared_selections:
-            selector, candidates = prepared_selections[route]
-            program = replace(program, selection=selector,
-                candidates={key: item.sym_ticker for key, item in candidates.items()})
-        programs[route] = program
-        if program.selection is not None:
-            inputs[binding['signal']].append(program.for_source('signal'))
-            for source in program.candidates:
-                inputs[source].append(program.for_source('trade'))
-        elif binding['signal'] == identity:
-            inputs[identity].append(program)
-        else:
-            for role, source in binding.items():
-                inputs[source].append(program.for_source(role))
-    return CompiledMarkets(instruments, calendars, programs, bindings, inputs)
+        selector, candidates = prepared_selections.get(route, (None, {}))
+        programs[route] = bind(
+            calendars[identity], calendars[binding['signal']], (binding['signal'], identity),
+            selection=selector, candidates={key: item.sym_ticker for key, item in candidates.items()},
+        )
+    return CompiledMarkets(instruments, calendars, programs, bindings)

@@ -1,34 +1,24 @@
 import os
-from typing import cast
-os.environ.setdefault("DJANGO_SETTINGS_MODULE", "backend.settings")
-import django
-django.setup()
-from django.core.asgi import get_asgi_application
+
 from channels.routing import ProtocolTypeRouter, URLRouter
 from channels.security.websocket import OriginValidator
 from django.conf import settings
-import marketdata.routing
-import live_trading.routing
-import paper_trading.routing
-import backtesting.routing
-import notifications.routing
-import research.routing
-from .middleware.jwt_auth import JWTAuthMiddleware
-from backend.middleware.ingress import TrustedWebSocketIngress
+from django.core.asgi import get_asgi_application
 
-
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "backend.settings")
+# Initialize the app registry before importing model-backed consumers.
 django_asgi_app = get_asgi_application()
+
+def websocket_application():
+    from .middleware.ingress import TrustedWebSocketIngress
+    from .middleware.jwt_auth import JWTAuthMiddleware
+    from .routing import websocket_urlpatterns
+
+    router = JWTAuthMiddleware(URLRouter(websocket_urlpatterns))
+    return TrustedWebSocketIngress(OriginValidator(router, settings.CORS_ALLOWED_ORIGINS))
+
 
 application = ProtocolTypeRouter({
     "http": django_asgi_app,
-    "websocket": TrustedWebSocketIngress(OriginValidator(JWTAuthMiddleware(
-        URLRouter(
-            cast(list, marketdata.routing.websocket_urlpatterns +
-            live_trading.routing.websocket_urlpatterns +
-            paper_trading.routing.websocket_urlpatterns +
-            backtesting.routing.websocket_urlpatterns +
-            notifications.routing.websocket_urlpatterns +
-            research.routing.websocket_urlpatterns)
-        )
-    ), settings.CORS_ALLOWED_ORIGINS)),
+    "websocket": websocket_application(),
 })

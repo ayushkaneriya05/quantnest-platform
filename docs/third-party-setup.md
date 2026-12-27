@@ -233,7 +233,7 @@ Customers reply through workspace Support; staff reply in Admin. Brevo SMTP send
 
 ## 9. FYERS data and broker execution
 
-Live deployments support FYERS and Kotak Neo. The FYERS market-data connection
+Live deployments support FYERS, Kotak Neo, Angel One and Zerodha. The FYERS market-data connection
 supplies both. See the [Live trading guide](live-trading.md#connect-the-broker-and-prepare-funds)
 for the Kotak Neo connection flow and [infrastructure setup](../infra/shared/INTEGRATIONS.md#kotak-neo-live-execution)
 for static egress IP and migration requirements.
@@ -362,14 +362,16 @@ another order is sent for that request.
 
 | File | Responsibility |
 | --- | --- |
-| `backend/brokers/base.py` | Broker-neutral interface, local session validity, verification, JSON conversion, API log storage |
-| `backend/brokers/services.py` | One adapter registry; customer connection, activation, account metadata, session and funds-snapshot orchestration |
-| `backend/brokers/base_websocket.py` | Common connection state and normalized order callbacks |
-| `backend/brokers/adapters/fyers.py` | FYERS individual-app OAuth and broker REST operations |
-| `backend/brokers/adapters/fyers_websocket.py` | FYERS SDK connection, `OnOrders` subscription and order normalization |
-| `backend/brokers/adapters/kotak_neo.py` | Kotak Neo TOTP and MPIN sign-in and broker REST operations |
-| `backend/brokers/adapters/kotak_instruments.py` | Maps exchange tokens to Kotak Neo trading symbols and validates contract quantities |
-| `backend/brokers/adapters/kotak_websocket.py` | Kotak Neo order WebSocket and order-event normalization |
+| `backend/brokers/registry.py` | Selects adapters and provides public broker metadata |
+| `backend/brokers/base.py`, `services.py` | Shared adapter contract, session verification, account connection, and funds snapshots |
+| `backend/brokers/transport.py` | Shared REST connection pool with automatic write retries disabled |
+| `backend/brokers/orders.py` | Common quantity checks, cumulative fill validation, and configurable broker rate limits |
+| `backend/brokers/catalog.py` | Deployment preparation and the daily instrument cache |
+| `backend/brokers/base_websocket.py` | Connection lifecycle and order callbacks for broker streams |
+| `backend/brokers/adapters/{fyers,kotak_neo,angel_one,zerodha}/adapter.py` | Broker authentication, account API, order routing, and REST/stream normalization |
+| `backend/brokers/adapters/<broker>/order_stream.py` | Broker-specific handshake, event filtering, and account checks |
+| `backend/brokers/adapters/<broker>/instruments.py` | Catalog parsing and exchange-token matching for Kotak Neo, Angel One, and Zerodha |
+| `backend/brokers/adapters/fyers/auth.py` | FYERS OAuth shared with the market-data connection |
 | `backend/marketdata/providers.py` | Select the configured market-data provider |
 | `backend/marketdata/fyers.py` | FYERS quote/history/status APIs and market socket transport/normalization |
 | `backend/marketdata/live_feed.py` | Provider-neutral subscriptions, history preparation, memory buffers and UI publication |
@@ -378,7 +380,9 @@ another order is sent for that request.
 
 Every broker adapter returns these common shapes:
 
-1. `connection_details()` returns the registered installation callback URL for setup. `generate_auth_url(state)` accepts signed browser state from the common connection view. The adapter's `configuration_serializer` validates that broker's credential fields; the common API selects it by `broker_name`.
+1. `connection_details()` returns the setup metadata for the broker. OAuth adapters
+   expose the exact callback URL and accept signed browser state. PIN adapters use
+   the shared in-app flow. Each adapter validates its own credential fields.
 2. `get_profile()` returns `name`, `account_reference`, `email`, `mobile`.
    The customer UI and credential verification consume those keys directly.
 3. `get_funds()` returns `cash_balance`, `available_margin`, `used_margin`,
@@ -389,22 +393,21 @@ Every broker adapter returns these common shapes:
 4. `get_orderbook()` returns canonical order dictionaries. Its order stream emits
    the same dictionary: broker/exchange IDs, tag, symbol, product, side, quantities,
    cumulative average price, local status, rejection text and ISO broker clocks.
-5. `place_order(payload, session)` accepts QuantNest's instrument, side, quantity,
-   MARKET order type, product and unique order tag. It returns canonical broker ID,
-   exchange ID, status and message. An acknowledgement is not a fill.
-6. `create_order_stream()` returns a `BaseBrokerWebSocket` implementation. Connect,
-   disconnect, subscription and order callback registration have one interface.
+5. `place_order(payload, session)` accepts the instrument, side, quantity, order
+   type, product, and tag. The shared service records ambiguous write responses as
+   `UNKNOWN`. Only a broker report with fill evidence updates positions.
+6. `create_order_stream()` returns a stream with connect, disconnect, health,
+   and order callback methods. FYERS uses its SDK. The other brokers share a
+   reader and provide the vendor-specific handshake and event fields.
 
 To integrate another broker:
 
-1. Add its class in `backend/brokers/adapters/<broker>.py`, subclassing
-   `BaseBrokerAdapter`. Implement its authentication, profile, funds, submission,
-   cancellation, orderbook and stream factory. Keep its SDK, key mappings,
-   timestamps, product/status codes and request limits inside that integration.
-2. Implement its stream adapter beside the REST adapter in `backend/brokers/adapters/`.
-   Keep subscription names and SDK callbacks in the stream adapter and normalize events before emitting them.
-3. Register the class and its public metadata with `register_broker` from
-   `brokers.registry`. Load the registration at startup in every process.
+1. Add `backend/brokers/adapters/<broker>/adapter.py` and subclass
+   `BaseBrokerAdapter` or `CatalogBrokerAdapter`. Keep the broker's request
+   and response formats in that package, including quantity and product mappings.
+2. Add `order_stream.py`. Use the shared WebSocket reader for JSON streams
+   and normalize reports through the same adapter method used for REST.
+3. Add the adapter and catalog entry in `brokers.registry`.
    Configure the broker's own callback. Return an unsaved `BrokerSession` from
    the exchange and use that candidate in `get_profile(session=...)`. The service
    verifies account ownership before rotating the active token in one transaction.
@@ -558,7 +561,7 @@ read-only. Duplicate raw CRUD, `auth-url`, `create-session`, and manual
 `exchange-auth-code` endpoints were removed so callers cannot bypass the flow.
 Session history, normalized profile/funds and orderbook read APIs remain.
 
-FYERS setup lives in `FyersAppDialog.jsx`; its App ID and App Secret validation
+FYERS and Zerodha setup share `BrokerOAuthDialog.jsx`. FYERS App ID and App Secret validation
 lives in `FyersConfigurationSerializer` beside `FyersAdapter`. The
 `brokerSetupDialogs` registry in `BrokerConnections.jsx` selects a setup form by
 broker name. FYERS instructions, callback guidance and session-expiry details

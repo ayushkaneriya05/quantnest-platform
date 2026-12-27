@@ -1,11 +1,11 @@
 """Pure matching shared by historical, Paper and Terminal simulation."""
-from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
-from collections import deque
 import heapq
+from collections import deque
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 
 from common.enums import OrderStatus, OrderType, Side
 
-from .types import ACTIVE_STATUSES, Fill, Order, Tick, ZERO
+from .types import ACTIVE_STATUSES, ZERO, Fill, Order, Tick
 
 
 def match_order(order: Order, tick: Tick) -> Fill | None:
@@ -16,7 +16,7 @@ def match_order(order: Order, tick: Tick) -> Fill | None:
         return None
     if tick.generation == order.generation and tick.sequence <= order.sequence:
         return None
-    price = Decimal(str(tick.price))
+    price = observed_price = Decimal(str(tick.price))
     buy = order.side == Side.BUY
     if order.order_type in (OrderType.STOP_MARKET, OrderType.STOP_LIMIT) and order.activated_at is None:
         if order.trigger is None:
@@ -24,23 +24,23 @@ def match_order(order: Order, tick: Tick) -> Fill | None:
         if not (price >= order.trigger if buy else price <= order.trigger):
             return None
         order.activated_at = tick.event_time
+    limit = None
     if order.order_type in (OrderType.LIMIT, OrderType.STOP_LIMIT):
-        if order.price is None:
+        limit = order.price
+        if limit is None:
             raise ValueError('A limit order requires a validated price.')
-        if not (price <= order.price if buy else price >= order.price):
+        if not (price <= limit if buy else price >= limit):
             return None
     adjustment = price * order.slippage_pct / 100
     price = price + adjustment if buy else price - adjustment
     # Adverse rounding respects the contract tick; limit orders never exceed their limit.
     rounding = ROUND_CEILING if buy else ROUND_FLOOR
     price = (price / order.contract.tick_size).to_integral_value(rounding=rounding) * order.contract.tick_size
-    if order.order_type in (OrderType.LIMIT, OrderType.STOP_LIMIT):
-        if order.price is None:
-            raise ValueError('A limit order requires a validated price.')
-        price = min(price, order.price) if buy else max(price, order.price)
+    if limit is not None:
+        price = min(price, limit) if buy else max(price, limit)
     if price <= ZERO:
         return None
-    return Fill(order.identity, order.remaining, price, tick.event_time, Decimal(str(tick.price)))
+    return Fill(order.identity, order.remaining, price, tick.event_time, observed_price)
 
 
 class OrderBook:

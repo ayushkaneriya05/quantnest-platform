@@ -3,21 +3,20 @@
 The worker never calls this module. A background writer commits the checkpoint
 and the application's existing order, position and trade records together.
 """
+import logging
+from collections.abc import Callable
 from datetime import date, datetime, time
 from decimal import Decimal
-import logging
 from uuid import UUID
-from collections.abc import Callable
-from django.db.models import Model
-
-from django.db import transaction
-from django.utils import timezone
 
 from common.enums import ExecutionMode, InstrumentType, OrderStatus, Side, TerminalOrderStatus, TerminalOrderType
+from django.db import transaction
+from django.db.models import Model
+from django.utils import timezone
 
 from .models import AccountCheckpoint, Command, OrderCheckpoint
 from .snapshots import active_account, decode, encode
-from .types import Account, Transition, ZERO
+from .types import ZERO, Account, Transition
 
 logger = logging.getLogger(__name__)
 CMD_WAKEUP_STREAM = 'quantnest:cmd:wakeup'
@@ -113,11 +112,11 @@ def reject_command(command, error):
     elif command.kind not in (ExecutionCommandType.BROKER, ExecutionCommandType.FUNDS):
         # Admission is asynchronous: report owner rejection to the user instead
         # of leaving a successful HTTP response as the only visible outcome.
-        from notifications.services import NotificationService
-        from common.enums import NotificationType
-        from trading.models import Account as TerminalAccount
-        from paper_trading.models import PaperAccount
         from brokers.models import BrokerCredential
+        from common.enums import NotificationType
+        from notifications.services import NotificationService
+        from paper_trading.models import PaperAccount
+        from trading.models import Account as TerminalAccount
         models: dict[str, type[Model]] = {ExecutionMode.TERMINAL: TerminalAccount, ExecutionMode.PAPER: PaperAccount,
                                         ExecutionMode.LIVE: BrokerCredential}
         model = models[command.mode]
@@ -129,7 +128,7 @@ def reject_command(command, error):
                 data={'module': command.mode, 'command_id': str(command.pk), 'action': command.kind},
                 dedupe_key=f'execution-command:{command.pk}:rejected'), robust=True)
     if command.kind == ExecutionCommandType.BALANCE and command.payload.get('wallet_debited'):
-        from paper_trading.models import Portfolio, FundTransaction
+        from paper_trading.models import FundTransaction, Portfolio
         wallet = Portfolio.objects.select_for_update().get(pk=command.payload['portfolio_id'])
         before, delta = wallet.current_capital, Decimal(command.payload['delta'])
         wallet.current_capital += delta
@@ -180,7 +179,7 @@ def persist_evaluations(messages):
 
 def _paper(result: Transition, state: Account):
     from paper_trading.models import PaperAccount, PaperOrder, PaperPosition, PaperTrade, PaperTradingSession
-    session = PaperTradingSession.objects.get(pk=result.order.unit[1])
+    session = PaperTradingSession.objects.only('strategy_id').get(pk=result.order.unit[1])
     order, position, trade = result.order, result.position, result.trade
     defaults = {
         'route_id': order.unit[2], 'leg_id': order.unit[3],
@@ -194,13 +193,12 @@ def _paper(result: Transition, state: Account):
     if result.fill is not None:
         defaults['executed_at'] = result.fill.at
     record, _ = PaperOrder.objects.update_or_create(request_id=order.identity, defaults=defaults)
-    owner_key = dict(account_id=state.key[1], route_id=order.unit[2], leg_id=order.unit[3])
-    owned = PaperPosition.objects.filter(**owner_key)
     if result.fill is not None:
+        owner_key: dict = dict(account_id=state.key[1], route_id=order.unit[2], leg_id=order.unit[3])
         if position is None:
-            owned.delete()
+            PaperPosition.objects.filter(**owner_key).delete()
         else:
-            PaperPosition.objects.update_or_create(account_id=state.key[1], route_id=order.unit[2], leg_id=order.unit[3],
+            PaperPosition.objects.update_or_create(**owner_key,
                 defaults={'instrument_id': order.contract.instrument_id, 'strategy_id': session.strategy_id,
                 'side': Side.BUY if position.quantity > 0 else Side.SELL, 'quantity': abs(position.quantity),
                 'avg_price': position.average, 'current_price': result.fill.price,
@@ -230,7 +228,7 @@ def _paper(result: Transition, state: Account):
 
 def _live(result: Transition, state: Account):
     from live_trading.models import ExecutionLog, LiveOrder, LivePosition, LiveTrade, SlippageRecord, TradingSession
-    session = TradingSession.objects.get(pk=result.order.unit[1])
+    session = TradingSession.objects.only('user_id', 'strategy_id', 'allocation_id').get(pk=result.order.unit[1])
     order, position, trade = result.order, result.position, result.trade
     ownership = dict(user_id=session.user_id, strategy_id=session.strategy_id,
         allocation_id=session.allocation_id, broker_credential_id=state.key[1])
@@ -250,9 +248,14 @@ def _live(result: Transition, state: Account):
         defaults['executed_at'] = result.fill.at
     if order.status == OrderStatus.CANCELLED:
         defaults['cancelled_at'] = order.broker_updated_at or timezone.now()
-    previous = LiveOrder.objects.filter(request_id=order.identity).values('status', 'filled_quantity').first()
-    record, created = LiveOrder.objects.update_or_create(request_id=order.identity, defaults=defaults)
-    if created or previous is None or previous['status'] != order.status or previous['filled_quantity'] != order.filled:
+    # Compare and update the same locked row so the log reflects the actual transition.
+    record, created = LiveOrder.objects.select_for_update().get_or_create(request_id=order.identity, defaults=defaults)
+    log_event = created or record.status != order.status or record.filled_quantity != order.filled
+    if not created:
+        for field, value in defaults.items():
+            setattr(record, field, value)
+        record.save(update_fields=[*defaults, 'updated_at'])
+    if log_event:
         latency_ms = 0
         if getattr(order, 'eligible_at', None) is not None:
             elapsed_ms = int((timezone.now() - order.eligible_at).total_seconds() * 1000)
@@ -270,13 +273,12 @@ def _live(result: Transition, state: Account):
             'expected_price': order.reference_price, 'actual_price': average,
             'slippage_pct': adverse / order.reference_price * 100,
             'slippage_amount': order.contract.value(adverse, order.filled)})
-    owner_key = dict(allocation_id=session.allocation_id, route_id=order.unit[2], leg_id=order.unit[3])
-    owned = LivePosition.objects.filter(**owner_key)
     if result.fill is not None:
+        owner_key: dict = dict(allocation_id=session.allocation_id, route_id=order.unit[2], leg_id=order.unit[3])
         if position is None:
-            owned.delete()
+            LivePosition.objects.filter(**owner_key).delete()
         else:
-            LivePosition.objects.update_or_create(allocation_id=session.allocation_id, route_id=order.unit[2], leg_id=order.unit[3],
+            LivePosition.objects.update_or_create(**owner_key,
                 defaults={**ownership, 'instrument_id': order.contract.instrument_id,
                 'product_type': position.product_type or order.product_type or order.contract.product,
                 'side': Side.BUY if position.quantity > 0 else Side.SELL, 'quantity': abs(position.quantity),
@@ -297,7 +299,8 @@ def _live(result: Transition, state: Account):
 
 def _terminal(result: Transition, state: Account):
     from common.enums import OrderType
-    from trading.models import Account as AccountRecord, Order, Position, TradeHistory, ClosedPositionLog
+    from trading.models import Account as AccountRecord
+    from trading.models import ClosedPositionLog, Order, Position, TradeHistory
     order, position, trade = result.order, result.position, result.trade
     kind = TerminalOrderType.STOP if order.order_type == OrderType.STOP_MARKET else order.order_type
     defaults = {'account_id': state.key[1], 'instrument_id': order.contract.instrument_id,
@@ -353,72 +356,72 @@ def persist_control(result):
     if command.applied_at is not None:
         return
     row = AccountCheckpoint.objects.select_for_update().get(mode=command.mode, account_id=command.account_id)
-    if not result.error:
-        if result.account.revision != row.revision + 1:
-            raise ValueError('Control command overtook an uncommitted financial transition.')
-        # result.account was already deserialized cleanly across the multiprocessing queue.
-        state = result.account
-        state.committed_revision = state.revision
-        state.pending_funds.clear()
-        state.uncommitted_funds = ZERO
-        row.state, row.revision = encode(active_account(state)), state.revision
-        row.save(update_fields=['state', 'revision', 'updated_at'])
-        from common.enums import ExecutionCommandType
-        if command.kind == ExecutionCommandType.REFRESH:
-            from paper_trading.models import PaperTradingSession
-            from live_trading.models import TradingSession
-            if command.mode != ExecutionMode.TERMINAL:
-                model = PaperTradingSession if command.mode == ExecutionMode.PAPER else TradingSession
-                for session_id, version in state.versions.items():
-                    session = model.objects.get(pk=session_id)
-                    session.applied_version_id, session.applied_at = version, timezone.now()
-                    session.save(update_fields=['applied_version', 'applied_at'])
-                if 'allocation_changes' in command.payload:
-                    from live_trading.models import LiveStrategyAllocation
-                    LiveStrategyAllocation.objects.filter(session__pk=command.payload['session_id']).update(
-                        **command.payload['allocation_changes'], is_over_allocated=False, breach_reason='', updated_at=timezone.now())
-            elif 'terminal_changes' in command.payload:
-                from trading.models import Account as AccountRecord
-                changes = dict(command.payload['terminal_changes'])
-                if 'charge_profile' in changes:
-                    changes['charge_profile_id'] = changes.pop('charge_profile')
-                changes['margin'] = terminal_account_values(state)['margin']
-                AccountRecord.objects.filter(pk=command.account_id).update(**changes)
-                from common.channels import publish_trading_update
-                from trading.serializers import AccountSerializer
-                account = AccountRecord.objects.get(pk=command.account_id)
-                publish_trading_update(f'user_{account.user_id}', 'ACCOUNT_UPDATE', dict(AccountSerializer(account).data))
-        elif command.kind == ExecutionCommandType.PROTECT:
-            from trading.models import Position
-            from trading.serializers import PositionSerializer
-            from trading.signals import position_changed
-            from .types import terminal_key
-            unit = terminal_key(command.account_id, command.payload['instrument_id'])
-            position = state.positions[unit]
-            Position.objects.filter(account_id=command.account_id, instrument_id=position.contract.instrument_id).update(
-                stop_loss=position.stop_loss, take_profit=position.take_profit)
-            record = Position.objects.select_related('account', 'instrument').get(
-                account_id=command.account_id, instrument_id=position.contract.instrument_id)
-            position_changed.send(sender=Position, user_id=record.account.user_id,
-                                  position_data=PositionSerializer(record).data)
-        elif command.kind == ExecutionCommandType.BALANCE and command.mode == ExecutionMode.PAPER:
-            from common.enums import TransactionType
-            from paper_trading.models import PaperAccount, CapitalAllocation, Portfolio, FundTransaction
-            PaperAccount.objects.filter(pk=command.account_id).update(current_balance=state.balance, updated_at=timezone.now())
-            if 'allocation_amount' in command.payload:
-                CapitalAllocation.objects.filter(pk=command.payload['allocation_id']).update(
-                    allocated_amount=command.payload['allocation_amount'], updated_at=timezone.now())
-            delta = Decimal(command.payload['delta'])
-            if delta < 0:
-                wallet = Portfolio.objects.select_for_update().get(pk=command.payload['portfolio_id'])
-                before = wallet.current_capital
-                wallet.current_capital -= delta
-                wallet.save(update_fields=['current_capital', 'updated_at'])
-                FundTransaction.objects.create(portfolio=wallet, transaction_type=TransactionType.DEALLOCATION,
-                    amount=-delta, balance_before=before, balance_after=wallet.current_capital,
-                    notes='Capital returned from deployment')
-    command.applied_at, command.error = timezone.now(), result.error
-    command.save(update_fields=['applied_at', 'error'])
+    if result.account.revision != row.revision + 1:
+        raise ValueError('Control command overtook an uncommitted financial transition.')
+    # result.account was already deserialized cleanly across the multiprocessing queue.
+    state = result.account
+    state.committed_revision = state.revision
+    state.pending_funds.clear()
+    state.uncommitted_funds = ZERO
+    row.state, row.revision = encode(active_account(state)), state.revision
+    row.save(update_fields=['state', 'revision', 'updated_at'])
+    from common.enums import ExecutionCommandType
+    if command.kind == ExecutionCommandType.REFRESH:
+        from live_trading.models import TradingSession
+        from paper_trading.models import PaperTradingSession
+        if command.mode != ExecutionMode.TERMINAL:
+            model = PaperTradingSession if command.mode == ExecutionMode.PAPER else TradingSession
+            applied_at = timezone.now()
+            sessions: list = [model(pk=pk, applied_version_id=version, applied_at=applied_at)
+                        for pk, version in state.versions.items()]
+            model.objects.bulk_update(sessions, ['applied_version', 'applied_at'])
+            if 'allocation_changes' in command.payload:
+                from live_trading.models import LiveStrategyAllocation
+                LiveStrategyAllocation.objects.filter(session__pk=command.payload['session_id']).update(
+                    **command.payload['allocation_changes'], is_over_allocated=False, breach_reason='', updated_at=timezone.now())
+        elif 'terminal_changes' in command.payload:
+            from trading.models import Account as AccountRecord
+            changes = dict(command.payload['terminal_changes'])
+            if 'charge_profile' in changes:
+                changes['charge_profile_id'] = changes.pop('charge_profile')
+            changes['margin'] = terminal_account_values(state)['margin']
+            AccountRecord.objects.filter(pk=command.account_id).update(**changes)
+            from common.channels import publish_trading_update
+            from trading.serializers import AccountSerializer
+            account = AccountRecord.objects.get(pk=command.account_id)
+            publish_trading_update(f'user_{account.user_id}', 'ACCOUNT_UPDATE', dict(AccountSerializer(account).data))
+    elif command.kind == ExecutionCommandType.PROTECT:
+        from trading.models import Position
+        from trading.serializers import PositionSerializer
+        from trading.signals import position_changed
+
+        from .types import terminal_key
+        unit = terminal_key(command.account_id, command.payload['instrument_id'])
+        position = state.positions[unit]
+        Position.objects.filter(account_id=command.account_id, instrument_id=position.contract.instrument_id).update(
+            stop_loss=position.stop_loss, take_profit=position.take_profit)
+        record = Position.objects.select_related('account', 'instrument').get(
+            account_id=command.account_id, instrument_id=position.contract.instrument_id)
+        position_changed.send(sender=Position, user_id=record.account.user_id,
+                              position_data=PositionSerializer(record).data)
+    elif command.kind == ExecutionCommandType.BALANCE and command.mode == ExecutionMode.PAPER:
+        from common.enums import TransactionType
+        from paper_trading.models import CapitalAllocation, FundTransaction, PaperAccount, Portfolio
+        PaperAccount.objects.filter(pk=command.account_id).update(current_balance=state.balance, updated_at=timezone.now())
+        if 'allocation_amount' in command.payload:
+            CapitalAllocation.objects.filter(pk=command.payload['allocation_id']).update(
+                allocated_amount=command.payload['allocation_amount'], updated_at=timezone.now())
+        delta = Decimal(command.payload['delta'])
+        if delta < 0:
+            wallet = Portfolio.objects.select_for_update().get(pk=command.payload['portfolio_id'])
+            before = wallet.current_capital
+            wallet.current_capital -= delta
+            wallet.save(update_fields=['current_capital', 'updated_at'])
+            FundTransaction.objects.create(portfolio=wallet, transaction_type=TransactionType.DEALLOCATION,
+                amount=-delta, balance_before=before, balance_after=wallet.current_capital,
+                notes='Capital returned from deployment')
+    command.applied_at = timezone.now()
+    command.save(update_fields=['applied_at'])
 
 
 @transaction.atomic

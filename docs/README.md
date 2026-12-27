@@ -6,6 +6,34 @@ and shared rule meanings. Authentication, site/workspace, Commercial and Support
 each own their current workflows. Retired plans and dated execution reviews are
 no longer separate implementation references.
 
+## Backend responsibilities
+
+| App | Owns | Boundary |
+| --- | --- | --- |
+| `strategies` | Strategy specification, authoring, validation, sharing and saved versions | A deployment or backtest uses a selected version. Editing a draft does not rewrite an active program. |
+| `instruments` | Instrument identity, contract specifications, derivative families, expiry and strike selection | Resolves what can be traded. Broker-specific routing belongs to the adapter. |
+| `marketdata` | Provider authorization, historical coverage, confirmed candles, live observations, calendars and chart delivery | Supplies market facts. It does not choose trades or update accounts. |
+| `execution` | Compilation, indicators, rule evaluation, sizing, simulated matching, financial transitions, checkpoints and recovery | The worker consumes local observations. The controller coordinates preparation, persistence and dispatch. |
+| `backtesting` | Historical workload estimates, run lifecycle and results | Uses execution replay over historical observations. Simulated intrabar events cannot establish real exchange fill timing. |
+| `trading` | Manual simulated Terminal, watchlists and account commands | Manual orders use simulated matching. No broker submission. |
+| `paper_trading` | Simulated portfolios, allocations, deployments and read models | Uses live observations and simulated fills. |
+| `live_trading` | Live allocations, deployments, order dispatch, broker observations and reconciliation | An order is persisted before submission. An uncertain response requires reconciliation. |
+| `brokers` | Credentials, sessions, adapter protocols, broker instruments, order normalization and charge profiles | Translates provider requests and responses. Execution applies the resulting financial changes. |
+| `trade_journal` | Common closed-trade query, source and account filters, reviews and tags | Reads the original trade records. A user review cannot change a fill. |
+| `analytics` | Overview, reports, exports and execution review evidence | Consumes the journal query. Keeps live and simulated balances separate. |
+| `research` | Research conversations, tools, screening, evidence and user-confirmed actions | Reads authorized data through existing services. Does not submit live orders. |
+| `users` | Identity, authentication, session checks and account lifecycle | Applies the same session rules to HTTP and authenticated streams. |
+| `commercial` | Product catalog, entitlements, usage and billing | Product credits are separate from trading capital. |
+| `customer_support` | Enquiries, tickets and support conversations | Uses scoped account context. |
+| `notifications` | Notification preferences, delivery and read state | Domain services decide when an event merits an alert. |
+| `audit` | Change history and actor attribution | Records changes without maintaining a second order ledger. |
+| `common` | Shared framework utilities, exchange configuration, valuation and cost calculations | Keep mode-specific decisions in the owning app. |
+
+`quantnest_runtime` wires the long-running services. The feed control thread receives
+subscription demand from `execution.demand` and disconnect handling from
+`live_trading`. Strategy evaluation does not query those services on each tick.
+The browser receives chart and quote updates separately from the execution stream.
+
 ## Strategy creation and use
 
 Start with [Strategy Studio: complete current guide](strategy-configuration.md).

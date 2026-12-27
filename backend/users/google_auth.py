@@ -9,6 +9,7 @@ from allauth.account import app_settings as account_settings
 from allauth.socialaccount.adapter import get_adapter
 from allauth.socialaccount.providers.google.views import GoogleOAuth2Adapter
 from allauth.socialaccount.providers.oauth2.client import OAuth2Client, OAuth2Error
+from backend.middleware.api_responses import error_envelope
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core import signing
@@ -19,7 +20,6 @@ from django.http import HttpResponseRedirect
 from django.urls import reverse
 from django.utils.crypto import constant_time_compare
 from django.utils.http import url_has_allowed_host_and_scheme
-from .configuration import auth_settings
 from requests import RequestException
 from rest_framework.exceptions import APIException, AuthenticationFailed, ValidationError
 from rest_framework.permissions import AllowAny
@@ -27,8 +27,8 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.utils import get_md5_hash_password
 
-from backend.middleware.api_responses import error_envelope
 from .auth_views import AuthActionMixin, LoginThrottle, login_response
+from .configuration import auth_settings
 
 logger = logging.getLogger(__name__)
 STATE_COOKIE = "quantnest-google-state"
@@ -57,7 +57,7 @@ def _read_cookie(request, name):
     try:
         return json.loads(request.get_signed_cookie(name, salt=name, max_age=FLOW_SECONDS))
     except (KeyError, signing.BadSignature, ValueError):
-        raise ValidationError("Google sign-in has expired or is invalid. Please start again.")
+        raise ValidationError("Google sign-in has expired or is invalid. Please start again.") from None
 
 
 def _use_once(payload):
@@ -110,7 +110,7 @@ class GoogleStartView(AuthActionMixin, APIView):
         try:
             provider = adapter.get_provider()
         except ObjectDoesNotExist:
-            raise ValidationError("Google sign-in is not configured. Please use your username and password.")
+            raise ValidationError("Google sign-in is not configured. Please use your username and password.") from None
         if not provider.app.client_id or not provider.app.secret:
             raise ValidationError("Google sign-in requires a client ID and secret in the backend Google SocialApp.")
         nonce = secrets.token_urlsafe(32)

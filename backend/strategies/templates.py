@@ -15,6 +15,7 @@ from common.enums import (
     RuleType,
     StrategyType,
 )
+
 from strategies.specification.configuration import new_document
 
 

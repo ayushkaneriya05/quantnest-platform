@@ -103,7 +103,7 @@ class UserProfileSerializer(serializers.ModelSerializer):
         except serializers.ValidationError:
             raise
         except (UnidentifiedImageError, OSError, ValueError):
-            raise serializers.ValidationError("Upload a valid PNG, JPEG or WebP image.")
+            raise serializers.ValidationError("Upload a valid PNG, JPEG or WebP image.") from None
         clean_bytes = clean.getvalue()
         if len(clean_bytes) > _MAX_AVATAR_BYTES:
             raise serializers.ValidationError("Upload a PNG, JPEG or WebP image no larger than 2 MiB.")

@@ -14,11 +14,11 @@ logger = logging.getLogger(__name__)
 def accept_run(user, data, raw_data):
     """Freeze owned context and admit one request before dispatching any work."""
     from commercial.usage import (
+        get_account_policy,
         hash_payload,
         queue_compute_work,
         reject_request,
         require_inventory_capacity,
-        get_account_policy,
         reserve_usage,
     )
     from django.shortcuts import get_object_or_404

@@ -7,15 +7,31 @@ Nothing in this module queries a database, reads a quote, or contacts a broker.
 from copy import deepcopy
 from dataclasses import replace
 from datetime import timedelta
+from decimal import ROUND_HALF_UP, Decimal
 from math import isfinite
-from decimal import Decimal, ROUND_HALF_UP
 
-from common.costs import TradingCostCalculator
 from brokers.charge_rates import resolve_charge_rates
+from common.costs import TradingCostCalculator
 from common.enums import ExecutionSessionStatus, InstrumentType, OrderIntent, OrderStatus, OrderType, ProductType, Side
 
 from .policies.sizing import get_sizing_policy
-from .types import ACTIVE_STATUSES, Account, ClosedTrade, Contract, DAILY_SQUARE_OFF, EntryLot, Fill, Intent, MONEY, Order, Position, PositionView, Transition, UnitKey, ZERO
+from .types import (
+    ACTIVE_STATUSES,
+    DAILY_SQUARE_OFF,
+    MONEY,
+    ZERO,
+    Account,
+    ClosedTrade,
+    Contract,
+    EntryLot,
+    Fill,
+    Intent,
+    Order,
+    Position,
+    PositionView,
+    Transition,
+    UnitKey,
+)
 
 # Tolerate bounded NTP/exchange clock skew so real live orders/fills never reject spuriously.
 LIVE_CLOCK_SKEW_TOLERANCE_SECONDS = 5.0

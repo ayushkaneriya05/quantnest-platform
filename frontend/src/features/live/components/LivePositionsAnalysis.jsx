@@ -1,3 +1,4 @@
+import { BrokerLabel } from "@/shared/components/BrokerLogo";
 import PropTypes from "prop-types";
 import { AlertCircle, XCircle } from "lucide-react";
 import { Card, CardContent, CardHeader } from "@/shared/components/ui/card";
@@ -5,7 +6,7 @@ import { Badge } from "@/shared/components/ui/badge";
 import { Button } from "@/shared/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/shared/components/ui/table";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/components/ui/select";
-import { formatNumber, formatBrokerAccount, formatDateTime, formatCurrency } from "@/shared/utils/formatters";
+import { formatNumber, formatDateTime, formatCurrency } from "@/shared/utils/formatters";
 import { useLivePositionsPnL } from "@/shared/hooks/useLivePositionsPnL";
 import Pagination from "@/shared/components/Pagination";
 
@@ -63,7 +64,7 @@ export default function LivePositionsAnalysis({
                     <div className="flex items-start justify-between gap-2">
                       <div>
                         <p className="font-semibold text-foreground">{position.instrument_symbol || "—"}</p>
-                        <p className="text-xs text-muted-foreground">{position.strategy_name || "Unassigned"} · {formatBrokerAccount(position.broker_name, position.broker_label)}</p>
+                        <p className="text-xs text-muted-foreground">{position.strategy_name || "Unassigned"} · <BrokerLabel broker={position.broker_name} account={position.broker_label} /></p>
                       </div>
                       <Badge variant="outline" className={isBuy ? "border-success/30 bg-success/10 text-success" : "border-loss/30 bg-loss/10 text-loss"}>{position.side || "—"}</Badge>
                     </div>
@@ -97,7 +98,7 @@ export default function LivePositionsAnalysis({
                   const isBuy = position.side === "BUY";
                   return <TableRow key={position.id} className="border-border">
                     <TableCell className="font-medium text-foreground">{position.instrument_symbol || "—"}</TableCell>
-                    <TableCell><div className="text-foreground">{position.strategy_name || "Unassigned strategy"}</div><div className="text-xs text-muted-foreground">{formatBrokerAccount(position.broker_name, position.broker_label)}</div></TableCell>
+                    <TableCell><div className="text-foreground">{position.strategy_name || "Unassigned strategy"}</div><div className="text-xs text-muted-foreground"><BrokerLabel broker={position.broker_name} account={position.broker_label} /></div></TableCell>
                     <TableCell><Badge variant="outline" className={isBuy ? "border-success/30 bg-success/10 text-success" : "border-loss/30 bg-loss/10 text-loss"}>{position.side || "—"}</Badge></TableCell>
                     <TableCell className="text-right text-foreground">{formatNumber(position.quantity, { maximumFractionDigits: 0 })}</TableCell>
                     <TableCell className="text-right text-foreground">{formatCurrency(Number(position.avg_price))}</TableCell>

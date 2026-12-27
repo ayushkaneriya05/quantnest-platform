@@ -66,7 +66,7 @@ class BackupCode(models.Model):
     def _hash_code(user_id: int, normalized: str) -> str:
         """Keyed HMAC-SHA256 bound to SECRET_KEY and user_id (resistant to offline DB-dump cracking)."""
         key = settings.SECRET_KEY.encode("utf-8")
-        message = f"quantnest:backup-code:v2:{user_id}:{normalized}".encode("utf-8")
+        message = f"quantnest:backup-code:v2:{user_id}:{normalized}".encode()
         return hmac.new(key, message, hashlib.sha256).hexdigest()
 
     @staticmethod

@@ -1,8 +1,9 @@
+import { BrokerLabel } from "@/shared/components/BrokerLogo";
 import PropTypes from "prop-types";
 import { Card, CardContent, CardHeader } from "@/shared/components/ui/card";
 import { Badge } from "@/shared/components/ui/badge";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/shared/components/ui/table";
-import { formatNumber, formatBrokerAccount, formatDateTime, formatCurrency } from "@/shared/utils/formatters";
+import { formatNumber, formatDateTime, formatCurrency } from "@/shared/utils/formatters";
 import Pagination from "@/shared/components/Pagination";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/components/ui/select";
 
@@ -40,7 +41,7 @@ export default function LiveTradesAnalysis({ trades = [], pagination, summary = 
                   const pnl = Number(trade.realized_pnl || 0);
                   return <TableRow key={trade.id} className="border-border">
                     <TableCell className="font-medium text-foreground">{trade.instrument_symbol || "—"}</TableCell>
-                    <TableCell><div className="text-foreground">{trade.strategy_name || "Unassigned strategy"}</div><div className="text-xs text-muted-foreground">{formatBrokerAccount(trade.broker_name, trade.broker_label)}</div></TableCell>
+                    <TableCell><div className="text-foreground">{trade.strategy_name || "Unassigned strategy"}</div><div className="text-xs text-muted-foreground"><BrokerLabel broker={trade.broker_name} account={trade.broker_label} /></div></TableCell>
                     <TableCell><Badge variant="outline" className={trade.side === "BUY" ? "border-success/30 text-success" : "border-loss/30 text-loss"}>{trade.side}</Badge></TableCell>
                     <TableCell className="text-right text-foreground">{formatNumber(trade.quantity, { maximumFractionDigits: 0 })}</TableCell>
                     <TableCell className="text-right text-foreground">{formatCurrency(trade.entry_price)}</TableCell>

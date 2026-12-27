@@ -8,8 +8,7 @@ import { journalApi } from "@/shared/services/journalApi";
 import { getApiErrorMessage } from "@/shared/utils/apiErrors";
 import { formatCurrency, formatNumber } from "@/shared/utils/formatters";
 import { usePlatform } from "@/shared/context/platform";
-import { usePaperTradingUpdate, usePaperTradingWebSocket } from "@/shared/hooks/usePaperTradingWebSocket";
-import { useLiveTradingWebSocket } from "@/shared/hooks/useLiveTradingWebSocket";
+import { useExecutionStream } from "@/shared/hooks/useExecutionStream";
 import { subscribeTerminalUpdates } from "@/shared/hooks/useWebSocket";
 
 export const modes = [
@@ -58,14 +57,8 @@ export function useReviewWorkspace(kind) {
     clearTimeout(refreshTimer.current);
     refreshTimer.current = setTimeout(() => setRefreshKey(value => value + 1), 200);
   }, []);
-  usePaperTradingWebSocket({ enabled: kind === "report" && filters.source === "PAPER" });
-  const paperUpdate = usePaperTradingUpdate();
-  const previousPaperUpdate = useRef(paperUpdate);
-  useEffect(() => {
-    if (paperUpdate !== previousPaperUpdate.current && kind === "report" && filters.source === "PAPER") onLedgerUpdate(paperUpdate);
-    previousPaperUpdate.current = paperUpdate;
-  }, [paperUpdate, kind, filters.source, onLedgerUpdate]);
-  useLiveTradingWebSocket(onLedgerUpdate, { enabled: kind === "report" && filters.source === "LIVE" });
+  useExecutionStream("paper", onLedgerUpdate, kind === "report" && filters.source === "PAPER");
+  useExecutionStream("live", onLedgerUpdate, kind === "report" && filters.source === "LIVE");
   useEffect(() => {
     if (kind === "report" && filters.source === "TERMINAL") return subscribeTerminalUpdates(onLedgerUpdate);
     return undefined;

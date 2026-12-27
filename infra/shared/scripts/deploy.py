@@ -2,10 +2,16 @@
 import argparse
 import base64
 from pathlib import Path
-import subprocess
 from urllib.parse import urlsplit
 
-from compose_config import DATA_SERVICES, DEPLOYMENT_MODES, DEVELOPMENT_PROFILES, compose_command, compose_configuration
+from compose_config import (
+    DATA_SERVICES,
+    DEPLOYMENT_MODES,
+    DEVELOPMENT_PROFILES,
+    compose_command,
+    compose_configuration,
+    run_tool,
+)
 
 
 def require_configured(environment, *names):
@@ -63,13 +69,13 @@ def deploy(root, mode, *, build=False, profiles=()):
     validate_configuration(configuration, mode)
 
     def run(*values):
-        return subprocess.run([*command, *values], cwd=root, check=True)
+        return run_tool([*command, *values], cwd=root, check=True)
 
     if build:
         run("build")
     run("run", "--rm", "--no-deps", "api", "python", "manage.py", "check", *(["--deploy", "--fail-level", "WARNING"] if mode != "development" else []))
     # Include previously enabled development profiles, even if this run disables them.
-    all_services = subprocess.run(
+    all_services = run_tool(
         [*command, "--profile", "*", "config", "--services"],
         cwd=root, capture_output=True, text=True, timeout=30, check=True,
     ).stdout.split()

@@ -1,12 +1,12 @@
 """Configure TimescaleDB hypertable, compression, partial index, and continuous aggregates."""
 from django.core.management.base import BaseCommand, CommandError
 from django.db import DatabaseError, connection, transaction
-
+from psycopg2 import sql
 
 _CONTINUOUS_AGGREGATES = (
-    ("marketdata_candle_5m", "5 minutes", "INTERVAL '30 days'", "INTERVAL '1 minute'", "INTERVAL '5 minutes'"),
-    ("marketdata_candle_15m", "15 minutes", "INTERVAL '60 days'", "INTERVAL '5 minutes'", "INTERVAL '15 minutes'"),
-    ("marketdata_candle_1h", "1 hour", "INTERVAL '180 days'", "INTERVAL '15 minutes'", "INTERVAL '1 hour'"),
+    ("marketdata_candle_5m", "5 minutes", "30 days", "1 minute", "5 minutes"),
+    ("marketdata_candle_15m", "15 minutes", "60 days", "5 minutes", "15 minutes"),
+    ("marketdata_candle_1h", "1 hour", "180 days", "15 minutes", "1 hour"),
 )
 
 
@@ -60,11 +60,11 @@ class Command(BaseCommand):
             with connection.cursor() as cursor:
                 for view_name, bucket, start_offset, end_offset, schedule_interval in _CONTINUOUS_AGGREGATES:
                     cursor.execute(
-                        f"""
+                        sql.SQL("""
                         CREATE MATERIALIZED VIEW IF NOT EXISTS {view_name}
                         WITH (timescaledb.continuous) AS
                         SELECT
-                            time_bucket('{bucket}', "time") AS bucket,
+                            time_bucket({bucket}, "time") AS bucket,
                             provider,
                             symbol,
                             first(open, "time") AS open,
@@ -76,16 +76,17 @@ class Command(BaseCommand):
                         WHERE timeframe = '1m' AND provider_confirmed = TRUE
                         GROUP BY bucket, provider, symbol
                         WITH NO DATA
-                        """
+                        """).format(view_name=sql.Identifier(view_name), bucket=sql.Literal(bucket))
                     )
                     cursor.execute(
-                        f"""
-                        SELECT add_continuous_aggregate_policy('{view_name}',
-                            start_offset => {start_offset},
-                            end_offset => {end_offset},
-                            schedule_interval => {schedule_interval},
-                            if_not_exists => TRUE)
                         """
+                        SELECT add_continuous_aggregate_policy(%s::regclass,
+                            start_offset => %s::interval,
+                            end_offset => %s::interval,
+                            schedule_interval => %s::interval,
+                            if_not_exists => TRUE)
+                        """,
+                        [view_name, start_offset, end_offset, schedule_interval],
                     )
         except DatabaseError as error:
             raise CommandError(

@@ -13,7 +13,7 @@ x-backend: &backend
     DB_DISABLE_SERVER_SIDE_CURSORS: "True"
     EXECUTION_WORKERS: "${EXECUTION_WORKERS:-4}"
     REDIS_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD}@redis:6379/0
-    RUNTIME_REDIS_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD}@redis:6379/3
+    RUNTIME_REDIS_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD}@redis-runtime:6379/3
     CACHE_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD}@redis-cache:6379/1
     MARKET_CACHE_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD}@redis-cache:6379/2
     RESEARCH_CACHE_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD}@redis-cache:6379/0
@@ -26,6 +26,7 @@ x-backend: &backend
     postgres: {condition: service_healthy}
     pgbouncer: {condition: service_healthy}
     redis: {condition: service_healthy}
+    redis-runtime: {condition: service_healthy}
     redis-cache: {condition: service_healthy}
   security_opt: [no-new-privileges:true]
   healthcheck: {disable: true}
@@ -93,6 +94,19 @@ services:
     networks: [private]
     security_opt: [no-new-privileges:true]
     mem_limit: "${REDIS_MEM_LIMIT:-1536m}"
+    healthcheck: {test: [CMD, redis-cli, ping], interval: 10s, timeout: 3s, retries: 5}
+    restart: unless-stopped
+    logging: {driver: json-file, options: {max-size: 10m, max-file: "3"}}
+
+  redis-runtime:
+    image: redis:7.4.6-bookworm
+    environment: {REDISCLI_AUTH: "${REDIS_PASSWORD:?Set REDIS_PASSWORD}", REDIS_PASSWORD: "${REDIS_PASSWORD:?Set REDIS_PASSWORD}"}
+    command: [sh, -c, 'printf "requirepass %s\n" "$$REDIS_PASSWORD" > /tmp/redis-auth.conf && exec redis-server /etc/redis/redis.conf --include /tmp/redis-auth.conf']
+    volumes:
+      - ../shared/redis/redis-runtime.conf:/etc/redis/redis.conf:ro
+    networks: [private]
+    security_opt: [no-new-privileges:true]
+    mem_limit: "${REDIS_RUNTIME_MEM_LIMIT:-512m}"
     healthcheck: {test: [CMD, redis-cli, ping], interval: 10s, timeout: 3s, retries: 5}
     restart: unless-stopped
     logging: {driver: json-file, options: {max-size: 10m, max-file: "3"}}

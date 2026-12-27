@@ -1,27 +1,26 @@
-from common.enums import OrderStatus
-from common.validation import validate_value
-from typing import Any, cast
-from rest_framework.request import Request
-from common.pagination import StandardPagination
-from common.list_filters import record_filters
-from django.db.models import Count, Q
-from rest_framework import viewsets, permissions, status
-from rest_framework.decorators import action
-from rest_framework.response import Response
-from django.db.models import Prefetch
 from decimal import Decimal
+from typing import Any, cast
+
+from common.enums import OrderStatus
+from common.list_filters import record_filters
+from common.pagination import StandardPagination
+from common.validation import validate_value
+from django.db.models import Count, Prefetch, Q
+from rest_framework import permissions, status, viewsets
+from rest_framework.decorators import action
 from rest_framework.fields import DecimalField
-from .models import (
-    PaperAccount, PaperPosition, PaperOrder, PaperTrade,
-    Portfolio, FundTransaction,
-    PaperTradingSession
-)
+from rest_framework.request import Request
+from rest_framework.response import Response
+
+from .models import FundTransaction, PaperAccount, PaperOrder, PaperPosition, PaperTrade, PaperTradingSession, Portfolio
 from .serializers import (
-    PaperAccountSerializer, PaperPositionSerializer,
-    PaperOrderSerializer, PaperTradeSerializer,
-    PortfolioSerializer,
     FundTransactionSerializer,
-    PaperTradingSessionSerializer
+    PaperAccountSerializer,
+    PaperOrderSerializer,
+    PaperPositionSerializer,
+    PaperTradeSerializer,
+    PaperTradingSessionSerializer,
+    PortfolioSerializer,
 )
 from .services import PaperExecutionService, PortfolioService
 
@@ -276,10 +275,11 @@ class PaperTradeViewSet(viewsets.ReadOnlyModelViewSet):
         for key in ('avg_pnl', 'total_pnl', 'avg_winner', 'avg_loser'):
             stats[key] = float(stats[key] or 0)
         stats['win_rate'] = stats['winning_trades'] / stats['total_trades'] * 100 if stats['total_trades'] else 0
+        from datetime import timedelta
+
+        from common.list_filters import date_range_filter
         from django.db.models.functions import TruncDate
         from django.utils import timezone
-        from datetime import timedelta
-        from common.list_filters import date_range_filter
         today = timezone.localdate()
         recent = qs.filter(**date_range_filter('exit_time', start_date=today - timedelta(days=29), end_date=today))
         daily = list(recent.annotate(date=TruncDate('exit_time')).values('date').annotate(pnl=Sum(field)).order_by('date'))

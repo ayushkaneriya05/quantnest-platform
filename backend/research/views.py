@@ -1,8 +1,8 @@
-from typing import Any, cast
-from rest_framework.request import Request
-from common.validation import validate_value, validate_data
 import hmac
+from typing import Any, cast
 
+from common.pagination import StandardPagination
+from common.validation import validate_data, validate_value
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core import signing
@@ -18,8 +18,8 @@ from rest_framework.decorators import (
     throttle_classes,
 )
 from rest_framework.exceptions import PermissionDenied, ValidationError
-from common.pagination import StandardPagination
 from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.request import Request
 from rest_framework.response import Response
 
 from .actions import confirm_action, propose_action
@@ -228,8 +228,9 @@ class ResearchRunViewSet(viewsets.ReadOnlyModelViewSet):
         from django.db.models import F, FloatField, Q
         from django.db.models.fields.json import KeyTextTransform
         from django.db.models.functions import Cast
-        from .models import ResearchEvidenceRow
         from rest_framework.fields import ChoiceField
+
+        from .models import ResearchEvidenceRow
         run = self.get_object()
         rows = ResearchEvidenceRow.objects.filter(run=run, evidence_id=evidence_id)
         query = request.query_params.get('search', '')[:100]
@@ -288,6 +289,7 @@ class ResearchActionViewSet(viewsets.ReadOnlyModelViewSet):
 @permission_classes([IsAuthenticated])
 def research_schema(request):
     from brokers.models import BrokerChargeProfile
+
     from .context import STOCK_UNIVERSES
 
     today = timezone.localdate()
@@ -337,7 +339,7 @@ def research_tool(request):
             max_age=settings.RESEARCH_TIMEOUT_SECONDS,
         )
     except signing.BadSignature:
-        raise PermissionDenied("Invalid or expired research run token.")
+        raise PermissionDenied("Invalid or expired research run token.") from None
     run = get_object_or_404(
         ResearchRun, pk=scope["run_id"], user_id=scope["user_id"], status=ResearchRun.Status.RUNNING
     )

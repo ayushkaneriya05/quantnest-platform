@@ -14,7 +14,6 @@ import { OverflowTooltip } from "@/shared/components/ui/tooltip";
 import { paperApi } from "@/shared/services/paperApi";
 import { getApiErrorMessage } from "@/shared/utils/apiErrors";
 import { useNotifications } from "@/shared/hooks/useNotifications";
-import { usePaperTradingUpdate } from "@/shared/hooks/usePaperTradingWebSocket";
 import { formatCurrency, formatDateTime, formatNumber } from "@/shared/utils/formatters";
 
 const ORDER_STATUS_STYLES = {
@@ -44,7 +43,6 @@ export default function PaperOrderBook({ selectedAccountId, refreshKey = 0 }) {
   });
 
   const { notify } = useNotifications();
-  const lastMessage = usePaperTradingUpdate();
   const [orders, setOrders] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -57,8 +55,6 @@ export default function PaperOrderBook({ selectedAccountId, refreshKey = 0 }) {
     const guard = request; return () => { guard.current++; };
   }, [selectedAccountId]);
 
-
-
   useEffect(() => {
     const timer = setTimeout(fetchData, 0);
     const guard = request;
@@ -66,18 +62,12 @@ export default function PaperOrderBook({ selectedAccountId, refreshKey = 0 }) {
   }, [fetchData, page, pageSize, selectedAccountId, refreshKey]);
 
   useEffect(() => {
-    if (lastMessage?.event_type === "ORDER_UPDATE") {
-      fetchData();
-    }
-  }, [lastMessage, fetchData]);
-
-  useEffect(() => {
     const controller = new AbortController();
     paperApi.getOrdersSummary({ account_id: selectedAccountId || undefined }, controller.signal)
       .then(response => { if (!controller.signal.aborted) setSummary(response.data); })
       .catch(error => { if (!controller.signal.aborted) notify.error(getApiErrorMessage(error, "Could not load summary.")); });
     return () => controller.abort();
-  }, [selectedAccountId, refreshKey, lastMessage, notify]);
+  }, [selectedAccountId, refreshKey, notify]);
   if (error) return <WorkspaceState error={error} onRetry={fetchData} />;
   if (loading && !metadata.page) return <GlobalLoader fullHeight={false} />;
 

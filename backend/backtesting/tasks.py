@@ -1,10 +1,12 @@
 import logging
+
 from celery import shared_task
-from django.utils import timezone
-from .models import BacktestRun, MonteCarloRun
-from .engine import BacktestEngine
-from .services import notify_backtest_result, publish_backtest_update
 from common.enums import BacktestStatus
+from django.utils import timezone
+
+from .engine import BacktestEngine
+from .models import BacktestRun, MonteCarloRun
+from .services import notify_backtest_result, publish_backtest_update
 
 logger = logging.getLogger(__name__)
 
@@ -46,9 +48,10 @@ def run_monte_carlo_task(mc_id):
     """
     Celery task to run Monte Carlo simulations.
     """
+    from commercial.usage import complete_usage
+
     from .monte_carlo import MonteCarloSimulator
     from .services import publish_monte_carlo_update
-    from commercial.usage import complete_usage
 
     now = timezone.now()
     if not MonteCarloRun.objects.filter(pk=mc_id, status=BacktestStatus.QUEUED).update(
@@ -83,9 +86,11 @@ def run_monte_carlo_task(mc_id):
 def reap_orphaned_runs_task():
     """Fail and refund RUNNING or abandoned PENDING/QUEUED backtest/Monte Carlo jobs."""
     from datetime import timedelta
+
+    from commercial.usage import complete_usage
     from django.conf import settings
     from django.db.models import Q
-    from commercial.usage import complete_usage
+
     from .services import publish_backtest_update, publish_monte_carlo_update
 
     now = timezone.now()

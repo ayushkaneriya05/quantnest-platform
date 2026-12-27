@@ -1,15 +1,18 @@
 """
 Instruments app - asset metadata, filtering, and option selection rules.
 """
-from django.db import models
+from decimal import Decimal
+
+from common.enums import (
+    Exchange,
+    ExchangeInstrumentType,
+    FyersSegment,
+    InstrumentType,
+)
+from common.models import BaseTimestampModel
 from django.core.exceptions import ValidationError
 from django.core.validators import MinValueValidator
-from decimal import Decimal
-from common.models import BaseTimestampModel
-from common.enums import (
-    Exchange, InstrumentType,
-    FyersSegment, ExchangeInstrumentType,
-)
+from django.db import models
 
 
 class Instrument(BaseTimestampModel):

@@ -1,8 +1,8 @@
+from common.channels import publish_trading_update
 from common.validation import serialize_object
 from django.db.models.signals import post_delete, post_save
 from django.dispatch import receiver
 
-from common.channels import publish_trading_update
 from .models import LiveOrder, LivePosition, TradingSession
 from .serializers import LiveOrderSerializer, LivePositionSerializer
 

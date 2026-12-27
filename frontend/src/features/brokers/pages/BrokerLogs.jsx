@@ -1,3 +1,4 @@
+import { BrokerLabel } from "@/shared/components/BrokerLogo";
 import Pagination from "@/shared/components/Pagination";
 import WorkspaceState from "@/shared/components/WorkspaceState";
 import { usePagination, useQueryState } from "@/shared/hooks/usePagination";
@@ -167,7 +168,7 @@ export default function BrokerLogs() {
                     {formatDateTime(log.created_at)}
                   </TableCell>
                   <TableCell className="text-foreground font-medium">
-                    {log.broker_name}
+                    <BrokerLabel broker={log.broker_name} />
                   </TableCell>
                   <TableCell className="text-brand font-mono text-xs">
                     {log.endpoint}

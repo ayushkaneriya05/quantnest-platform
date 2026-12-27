@@ -6,7 +6,7 @@ from typing import cast
 from django.conf import settings
 from fyers_apiv3.FyersWebsocket import order_ws
 
-from ..base_websocket import BaseBrokerWebSocket
+from ...base_websocket import BaseBrokerWebSocket
 
 logger = logging.getLogger(__name__)
 
@@ -16,6 +16,7 @@ class FyersOrderWebSocket(BaseBrokerWebSocket):
         super().__init__(adapter)
         self.socket = None
         self._transport_epoch = object()
+        self._subscribed = False
 
     def _has_open_transport(self) -> bool:
         if self.socket is None:
@@ -28,7 +29,7 @@ class FyersOrderWebSocket(BaseBrokerWebSocket):
 
     @property
     def is_healthy(self) -> bool:
-        return bool(self.is_connected and self.is_subscribed and self._has_open_transport())
+        return self._subscribed and self._has_open_transport()
 
     def connect(self) -> None:
         self.disconnect()
@@ -44,7 +45,7 @@ class FyersOrderWebSocket(BaseBrokerWebSocket):
             on_orders=lambda msg: self._on_order_message(msg) if self._transport_epoch is epoch else None,
             on_connect=lambda: self._on_connect() if self._transport_epoch is epoch else None,
             on_close=lambda msg: self._on_close(msg) if self._transport_epoch is epoch else None,
-            on_error=lambda msg: self._on_error(msg) if self._transport_epoch is epoch else None,
+            on_error=lambda msg: self._on_error(msg, session) if self._transport_epoch is epoch else None,
             reconnect=False,  # The supervised manager owns retries and authentication.
         )
         # The pinned SDK drops this broker event clock from its default parsed row.
@@ -53,47 +54,34 @@ class FyersOrderWebSocket(BaseBrokerWebSocket):
 
     def disconnect(self) -> None:
         self._transport_epoch = object()
-        socket = self.socket
+        self._subscribed = False
+        self.auth_session_id = None
+        socket, self.socket = self.socket, None
         if socket is None:
-            self.is_connected = self.is_subscribed = False
             return
         try:
             socket.close_connection()
         except AttributeError:
             logger.debug("FYERS order socket closed during startup credential=%s", self.credential.pk)
-        finally:
-            self.socket = None
-            self.is_connected = self.is_subscribed = False
-
     def _on_connect(self):
         # FyersOrderSocket.connect() sleeps 2s and calls on_connect unconditionally even if handshake failed or lagged.
-        if not self._has_open_transport():
-            self.is_connected = self.is_subscribed = False
-            return
-        self.is_connected = True
-        self.subscribe()
+        if self.socket is not None and self._has_open_transport():
+            self.socket.subscribe(data_type="OnOrders")
+            self._subscribed = True
 
     def _on_close(self, message):
-        self.is_connected = self.is_subscribed = False
+        self._subscribed = False
 
-    def _on_error(self, message):
-        self.is_connected = self.is_subscribed = False
-        if isinstance(message, dict) and message.get("code") in (-8, -15, -16, -17):
-            from brokers.models import BrokerSession
-            BrokerSession.objects.filter(pk=self.auth_session_id, credential=self.credential, is_valid=True).update(is_valid=False)
-            logger.error("FYERS order socket auth expired; invalidated broker session credential=%s", self.credential.pk)
+    def _on_error(self, message, session):
+        self._subscribed = False
+        if isinstance(message, dict) and message.get("code") in self.adapter.AUTH_ERROR_CODES:
+            self.adapter.invalidate_session(session)
         else:
-            logger.warning("FYERS order socket error credential=%s: %s", self.credential.pk, message)
-
-    def subscribe(self) -> None:
-        if not self.is_connected or self.socket is None:
-            raise RuntimeError("Connect the broker order stream before subscribing.")
-        self.socket.subscribe(data_type="OnOrders")
-        self.is_subscribed = True
+            logger.warning("FYERS order socket error credential=%s", self.credential.pk)
 
     def _on_order_message(self, message: dict) -> None:
         if message.get("s") == "ok" and message.get("orders"):
             try:
                 self._emit_order_update(self.adapter.normalize_order(message["orders"]))
-            except Exception:
-                logger.exception("Invalid FYERS order update credential=%s", self.credential.pk)
+            except (KeyError, TypeError, ValueError, ArithmeticError, OSError):
+                logger.warning("Invalid FYERS order update credential=%s", self.credential.pk)

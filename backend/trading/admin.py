@@ -1,5 +1,7 @@
 from django.contrib import admin
-from .models import Watchlist,TradeHistory,Account,Position,Order,ClosedPositionLog
+
+from .models import Account, ClosedPositionLog, Order, Position, TradeHistory, Watchlist
+
 
 @admin.register(Order)
 class OrderAdmin(admin.ModelAdmin):

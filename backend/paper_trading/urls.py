@@ -1,11 +1,12 @@
 """
 URL routing for the paper_trading app.
 """
-from django.urls import path, include
-from rest_framework.routers import DefaultRouter
-from . import views
-from execution.views import SettlementHistoryView
 from common.enums import ExecutionMode
+from django.urls import include, path
+from execution.views import SettlementHistoryView
+from rest_framework.routers import DefaultRouter
+
+from . import views
 
 router = DefaultRouter()
 router.register(r'sessions', views.PaperSessionViewSet, basename='paper-session')

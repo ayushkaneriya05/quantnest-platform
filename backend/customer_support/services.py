@@ -1,8 +1,9 @@
 """Customer record linking and support email."""
 from functools import partial
 from typing import cast
-from celery.app.task import Task
+
 from allauth.account.models import EmailAddress
+from celery.app.task import Task
 from django.conf import settings
 from django.db import transaction
 

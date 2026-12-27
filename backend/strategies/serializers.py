@@ -5,16 +5,21 @@ from datetime import time
 from decimal import Decimal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from common.enums import (
+    CandleTimeframe,
+    LogicalOperator,
+    MarketSession,
+    QuantityType,
+    QuantityUnit,
+    Side,
+    Timezone,
+    TradingDay,
+)
 from django.db import transaction
 from rest_framework import serializers
 
-from common.enums import (
-    CandleTimeframe,
-    LogicalOperator, MarketSession, QuantityType, QuantityUnit,
-    Side, Timezone, TradingDay,
-)
-from .specification.configuration import (SCHEDULE_FIELDS, SIZING_FIELDS, ENTRY_FIELDS, EXIT_FIELDS, default_trading_days)
-from .models import Strategy, StrategyVersion, StrategyTag
+from .models import Strategy, StrategyTag, StrategyVersion
+from .specification.configuration import ENTRY_FIELDS, EXIT_FIELDS, SCHEDULE_FIELDS, SIZING_FIELDS, default_trading_days
 
 
 class StrategyTagSerializer(serializers.ModelSerializer):
@@ -197,7 +202,7 @@ class StrategyVersionSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = StrategyVersion
-        fields = ['id', 'version_number', 'config_snapshot', 'change_notes', 
+        fields = ['id', 'version_number', 'config_snapshot', 'change_notes',
                   'created_by', 'created_by_username', 'created_at', 'changes', 'previous_version_number']
         read_only_fields = ['created_at']
 
@@ -215,7 +220,7 @@ class StrategyListSerializer(serializers.ModelSerializer):
     """Lightweight serializer for list views."""
     user_username = serializers.CharField(source='user.username', read_only=True)
     tags = StrategyTagSerializer(many=True, read_only=True)
-    
+
     class Meta:
         model = Strategy
         fields = [
@@ -230,7 +235,7 @@ class StrategyListSerializer(serializers.ModelSerializer):
 
 class StrategyCreateSerializer(StrategyDetailSerializer):
     """Creation fields sharing the transactional save and inventory admission."""
-    
+
     class Meta(StrategyDetailSerializer.Meta):
         model = Strategy
         fields = [

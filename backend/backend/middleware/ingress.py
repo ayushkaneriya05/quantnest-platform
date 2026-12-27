@@ -1,6 +1,7 @@
 """Trust ingress headers only after authenticating the configured edge proxy."""
 import hmac
 from ipaddress import ip_address
+
 from django.conf import settings
 from django.http import JsonResponse
 

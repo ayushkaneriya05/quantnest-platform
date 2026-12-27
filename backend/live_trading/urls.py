@@ -5,8 +5,8 @@ from .views import (
     ExecutionLogViewSet,
     LiveOrderViewSet,
     LivePositionViewSet,
-    LiveTradeViewSet,
     LiveStrategyAllocationViewSet,
+    LiveTradeViewSet,
     SlippageRecordViewSet,
     TradingSessionViewSet,
 )

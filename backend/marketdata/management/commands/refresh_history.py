@@ -1,10 +1,9 @@
 from datetime import date, datetime, time, timedelta
 
 from django.core.management.base import BaseCommand, CommandError
-
 from instruments.models import Instrument
 from marketdata.calendar import MarketSessionCalendar
-from marketdata.contracts import HistoryRequest, SOURCE_TIMEFRAMES
+from marketdata.contracts import SOURCE_TIMEFRAMES, HistoryRequest
 from marketdata.history import ensure_history
 
 

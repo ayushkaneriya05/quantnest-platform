@@ -4,18 +4,23 @@ Numerical leaves reuse the existing indicator graph. Boolean instructions run
 after *all* comparisons advance, so an AND/OR cannot hide a crossing event.
 """
 import ast
+import operator
 from collections.abc import Iterable
 from dataclasses import dataclass
 from math import isfinite, nan
-import operator
 from typing import cast
 
 from common.enums import ComparisonOperator, OperandType
-
-
 from strategies.specification.expressions import (
-    MAX_NODES, MAX_DEPTH, MAX_WINDOW, WINDOWS, VARIANCE_WINDOWS,
-    NUMERIC, LOGIC, MAX_ARITHMETIC_NODES, MAX_ARITHMETIC_DEPTH,
+    LOGIC,
+    MAX_ARITHMETIC_DEPTH,
+    MAX_ARITHMETIC_NODES,
+    MAX_DEPTH,
+    MAX_NODES,
+    MAX_WINDOW,
+    NUMERIC,
+    VARIANCE_WINDOWS,
+    WINDOWS,
 )
 
 # Functions are bound during compilation, never looked up through UI metadata

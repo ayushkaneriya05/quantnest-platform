@@ -1,6 +1,14 @@
 from django.contrib import admin
 
-from .models import ExecutionLog, LiveOrder, LivePosition, LiveStrategyAllocation, LiveTrade, SlippageRecord, TradingSession
+from .models import (
+    ExecutionLog,
+    LiveOrder,
+    LivePosition,
+    LiveStrategyAllocation,
+    LiveTrade,
+    SlippageRecord,
+    TradingSession,
+)
 
 
 @admin.register(TradingSession)

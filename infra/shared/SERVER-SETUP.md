@@ -10,7 +10,8 @@ All container memory/CPU/concurrency limits in `infra/private/compose.yaml` and 
 |---|---|---|---|
 | `postgres` (TimescaleDB 2.x / PG 16) | `4g` + `1g` shm | `POSTGRES_MEM_LIMIT`, `TS_TUNE_MEMORY`, `TS_TUNE_NUM_CPUS` | Primary OLTP + TimescaleDB hypertables & continuous aggregates |
 | `pgbouncer` | `256m` | `PGBOUNCER_POOL_SIZE` (40), `PGBOUNCER_MAX_CLIENTS` (500) | Transaction-mode connection pooler |
-| `redis` (persistent AOF) | `1536m` (`1gb` maxmemory) | `REDIS_MEM_LIMIT` | Celery broker, distributed leases, rate budgets, runtime wakeup stream |
+| `redis` (persistent AOF) | `1536m` (`1gb` maxmemory) | `REDIS_MEM_LIMIT` | Celery broker |
+| `redis-runtime` (volatile, no eviction) | `512m` (`256mb` maxmemory) | `REDIS_RUNTIME_MEM_LIMIT` | Ownership leases, rate limits, runtime wakeups and subscription state |
 | `redis-cache` (volatile LRU) | `1536m` (`1gb` maxmemory) | `REDIS_CACHE_MEM_LIMIT` | Channels PubSub, live quote cache, Django/research caches |
 | `runtime` (`tmpfs` RAM) | `2g` | `RUNTIME_TMPFS_SIZE` | Lock-free Seqlock v5 SHM tick & candle ring buffers |
 | `api` (Uvicorn ASGI) | `2g` | `API_WORKERS` (4), `API_MEM_LIMIT` | REST API + authenticated WebSockets |

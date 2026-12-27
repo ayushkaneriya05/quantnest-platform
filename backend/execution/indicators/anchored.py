@@ -7,6 +7,7 @@ from math import nan
 from typing import Any
 
 from common.enums import OperandType
+
 from execution.types import Candle
 
 from .base import BaseIndicatorPlugin, IndicatorState, ParamSpec

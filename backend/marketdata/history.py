@@ -2,20 +2,20 @@
 import logging
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import datetime, time, timedelta, timezone
+from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import cast
 
+from common.redis import runtime_redis
 from django.conf import settings
 from django.db import OperationalError, transaction
 from django.db.models import Q
 from django.utils import timezone as django_timezone
+from instruments.models import Instrument
 from redis.exceptions import LockError, RedisError
 
-from common.redis import runtime_redis
-from instruments.models import Instrument
 from .calendar import day_start
-from .contracts import HistoryRequest, HistoryResult, OHLCV, ProviderError, valid_candle
+from .contracts import OHLCV, HistoryRequest, HistoryResult, ProviderError, valid_candle
 from .models import Candle, HistoryCoverage
 
 logger = logging.getLogger(__name__)
@@ -51,7 +51,7 @@ def completed_request(request: HistoryRequest) -> HistoryRequest:
         end = end.replace(second=0, microsecond=0)
     else:
         start, end = day_start(start, zone), day_start(end, zone)
-    return replace(request, start=start.astimezone(timezone.utc), end=max(start, end).astimezone(timezone.utc))
+    return replace(request, start=start.astimezone(UTC), end=max(start, end).astimezone(UTC))
 
 
 def missing_history(request: HistoryRequest) -> list[tuple[datetime, datetime]]:
@@ -117,7 +117,7 @@ def _prepare_rows(request: HistoryRequest, candles: list[dict]) -> tuple[list[di
         except (InvalidOperation, TypeError, ValueError, OverflowError):
             rejected.add(int(stamp.timestamp()))
             continue
-        normalized = {"time": stamp.astimezone(timezone.utc), **prices, "volume": volume}
+        normalized = {"time": stamp.astimezone(UTC), **prices, "volume": volume}
         if stamp in unique and unique[stamp] != normalized:
             rejected.add(int(stamp.timestamp()))
         unique[stamp] = normalized
@@ -158,7 +158,7 @@ def _save_history(request: HistoryRequest, candles: list[dict], rejected: set[in
         for row in candles if existing.get(row["time"]) != (*[row[key] for key in OHLCV], True)
     ]
     invalidated = Candle.objects.filter(**source,
-        time__in=[datetime.fromtimestamp(stamp, timezone.utc) for stamp in rejected],
+        time__in=[datetime.fromtimestamp(stamp, UTC) for stamp in rejected],
         provider_confirmed=True).update(provider_confirmed=False) if rejected else 0
     if changed:
         Candle.objects.bulk_create(

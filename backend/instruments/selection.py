@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal, InvalidOperation
 
-from common.enums import ExpirySelection, StrikeSelection, InstrumentType, OptionType
+from common.enums import ExpirySelection, InstrumentType, OptionType, StrikeSelection
 from strategies.specification.configuration import POLICY_FIELDS
 
 
@@ -143,24 +143,35 @@ class PreparedSelector:
                 for strike in grid[max(0, index-1):index+2]}
 
 
+def contract_family(underlying, policy):
+    """Share provider identity and option side, leaving expiry and tradability to each mode."""
+    from common.enums import FyersSegment
+
+    from .models import Instrument
+
+    if underlying.fy_token in (None, '', '0'):
+        raise ValueError(f'{underlying.name}: sync the underlying provider identity before selecting contracts.')
+    rows = Instrument.objects.filter(
+        exchange=underlying.exchange, segment=FyersSegment.EQUITY_DERIVATIVES,
+        underlying_fy_token=underlying.fy_token, instrument_type=policy.instrument_type,
+    )
+    if policy.instrument_type == InstrumentType.OPTION:
+        rows = rows.filter(option_type=policy.option_type)
+    return rows
+
+
 def prepare_current_selector(underlying, policy, *, allow_empty=False):
     """Prepare current Paper/Live candidates; historical discovery is separate.
 
     Exact underlying tokens avoid matching a similarly named contract on another
     exchange. Never parse derivative symbols or truncate a grid before selection.
     """
-    from common.enums import Exchange, FyersSegment
-    from .models import Instrument
+    from common.enums import Exchange
     from django.utils import timezone
     if underlying.exchange not in (Exchange.NSE, Exchange.BSE) or underlying.instrument_type not in (InstrumentType.STOCK, InstrumentType.INDEX):
         raise ValueError('Select an NSE/BSE stock or index underlying.')
-    if not underlying.fy_token or underlying.fy_token == '0':
-        raise ValueError('The underlying needs a qualified provider identity before selecting contracts.')
-    rows = Instrument.objects.filter(exchange=underlying.exchange, segment=FyersSegment.EQUITY_DERIVATIVES,
-        underlying_fy_token=underlying.fy_token, instrument_type=policy.instrument_type)
-    rows = rows.filter(is_active=True, is_tradeable=True, expiry_date__gte=timezone.localdate())
-    if policy.instrument_type == InstrumentType.OPTION:
-        rows = rows.filter(option_type=policy.option_type)
+    rows = contract_family(underlying, policy).filter(
+        is_active=True, is_tradeable=True, expiry_date__gte=timezone.localdate())
     if policy.expiry == ExpirySelection.FIXED:
         rows = rows.filter(expiry_date=policy.expiry_date)
     instruments = {row.pk: row for row in rows}

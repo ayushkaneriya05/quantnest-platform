@@ -10,10 +10,11 @@ logger = logging.getLogger(__name__)
 @shared_task(name="brokers.remind_expired_sessions")
 def remind_expired_broker_sessions():
     """Alert live traders before market open when their broker OAuth session has expired."""
-    from brokers.models import BrokerCredential
     from common.enums import NotificationType
     from live_trading.models import TradingSession
     from notifications.services import NotificationService
+
+    from brokers.models import BrokerCredential
 
     now = timezone.now()
     today_iso = timezone.localdate().isoformat()

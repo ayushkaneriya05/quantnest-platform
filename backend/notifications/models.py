@@ -1,8 +1,7 @@
-from django.conf import settings
-from django.db import models
-
 from common.enums import NotificationType
 from common.models import BaseTimestampModel
+from django.conf import settings
+from django.db import models
 
 
 class Notification(BaseTimestampModel):

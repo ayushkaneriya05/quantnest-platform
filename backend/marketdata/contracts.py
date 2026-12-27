@@ -8,6 +8,7 @@ from common.enums import ChartTimeframe
 
 if TYPE_CHECKING:
     from instruments.models import Instrument
+
     from .calendar import MarketSessionCalendar
 
 SOURCE_TIMEFRAMES = (ChartTimeframe.M1, ChartTimeframe.D1)

@@ -1,5 +1,6 @@
 """Owned, printable immutable invoices. Escape every stored customer value."""
 from html import escape
+
 from django.http import HttpResponse
 
 

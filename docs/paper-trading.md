@@ -146,6 +146,13 @@ History corrections and reconnect generations can require graph preparation.
 Replacing a graph does not append an old completed candle twice. Execution waits
 for the required source readiness and preserves owned financial exposure.
 
+After a disconnect, a strategy waits for a fresh quote from the interrupted
+source. This applies to the selected option as well as the underlying. A
+missing or replaced stream invalidates unfilled setups that depended on it.
+Captures for an owned position stay with that position. A worker that detects
+lost ticks on an active route reports an error for review. Check the position
+and any outstanding orders before resuming.
+
 There is **no fixed tick-age timeout** that rejects an otherwise valid price merely
 because an instrument trades infrequently. Missing observations, ring-buffer
 overrun, connection generation and source readiness remain correctness concerns.
@@ -233,6 +240,11 @@ python -m quantnest_runtime broker-events
 command delegates to it. There are no separate orders, Terminal or outbox daemons.
 One execution owner group must own the configured worker partition set. Provider
 services also use renewable singleton leases to prevent accidental duplicate feeds.
+The runtime renews each 15-second Redis lease every three seconds on a separate
+thread. A transient connection failure is retried within the lease budget. Losing
+the token or exhausting that budget requests shutdown and recovery. Execution
+also holds a host file lock. When the feed restarts, it reuses intact buffers
+and replaces interrupted writes with a new stream identity.
 
 ### Cold path versus hot path
 

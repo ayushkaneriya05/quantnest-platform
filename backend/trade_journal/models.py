@@ -1,7 +1,7 @@
+from common.models import BaseTimestampModel
 from django.conf import settings
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
-from common.models import BaseTimestampModel
 
 
 class JournalEntry(BaseTimestampModel):

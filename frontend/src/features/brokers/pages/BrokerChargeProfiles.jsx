@@ -102,7 +102,7 @@ export default function BrokerChargeProfiles() {
   return (
     <div className="page-content">
       <p className="text-sm text-muted-foreground">
-        New profiles use {specification?.basis}. Market rates select the exchange and contract automatically.
+        Market rates select the exchange and contract automatically.
         Edit your default profile, or choose another before deleting it.
       </p>
       <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
